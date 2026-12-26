@@ -1,0 +1,5952 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Runtime;
+using System.Text;
+using System.Threading;
+using System.Windows.Threading;
+using WinForms = System.Windows.Forms;
+
+namespace DeskDiveTray
+{
+    internal sealed class DarkTrayMenuColorTable : WinForms.ProfessionalColorTable
+    {
+        private static readonly System.Drawing.Color Bg = System.Drawing.Color.FromArgb(21, 23, 27);
+        private static readonly System.Drawing.Color Hover = System.Drawing.Color.FromArgb(42, 46, 53);
+        private static readonly System.Drawing.Color BorderClr = System.Drawing.Color.FromArgb(48, 52, 60);
+        private static readonly System.Drawing.Color CheckBg = System.Drawing.Color.FromArgb(26, 46, 40);
+
+        public override System.Drawing.Color MenuItemSelected { get { return Hover; } }
+        public override System.Drawing.Color MenuItemSelectedGradientBegin { get { return Hover; } }
+        public override System.Drawing.Color MenuItemSelectedGradientEnd { get { return Hover; } }
+        public override System.Drawing.Color MenuItemBorder { get { return Hover; } }
+        public override System.Drawing.Color MenuBorder { get { return BorderClr; } }
+        public override System.Drawing.Color ToolStripDropDownBackground { get { return Bg; } }
+        public override System.Drawing.Color ImageMarginGradientBegin { get { return Bg; } }
+        public override System.Drawing.Color ImageMarginGradientMiddle { get { return Bg; } }
+        public override System.Drawing.Color ImageMarginGradientEnd { get { return Bg; } }
+        public override System.Drawing.Color SeparatorDark { get { return BorderClr; } }
+        public override System.Drawing.Color SeparatorLight { get { return Bg; } }
+        public override System.Drawing.Color CheckBackground { get { return CheckBg; } }
+        public override System.Drawing.Color CheckSelectedBackground { get { return CheckBg; } }
+        public override System.Drawing.Color CheckPressedBackground { get { return CheckBg; } }
+    }
+
+    internal sealed class DarkTrayMenuRenderer : WinForms.ToolStripProfessionalRenderer
+    {
+        private static readonly System.Drawing.Color CheckAccent = System.Drawing.Color.FromArgb(45, 212, 154);
+        private static readonly System.Drawing.Color CheckBoxBg = System.Drawing.Color.FromArgb(24, 46, 39);
+        private static readonly System.Drawing.Color HoverBg = System.Drawing.Color.FromArgb(42, 46, 53);
+        private static readonly System.Drawing.Color ArrowInk = System.Drawing.Color.FromArgb(178, 184, 196);
+        private static readonly System.Drawing.Color EnabledInk = System.Drawing.Color.FromArgb(237, 238, 241);
+        private static readonly System.Drawing.Color DisabledInk = System.Drawing.Color.FromArgb(178, 184, 196); // #B2B8C4 (9.01:1 WCAG AAA on #15171B)
+
+        public DarkTrayMenuRenderer()
+            : base(new DarkTrayMenuColorTable())
+        {
+            RoundedEdges = false;
+        }
+
+        protected override void OnRenderMenuItemBackground(WinForms.ToolStripItemRenderEventArgs e)
+        {
+            if (!e.Item.Enabled) return;
+            if (e.Item.Selected)
+            {
+                var rc = new System.Drawing.Rectangle(3, 1, e.Item.Width - 6, e.Item.Height - 2);
+                using (var brush = new System.Drawing.SolidBrush(HoverBg))
+                {
+                    e.Graphics.FillRectangle(brush, rc);
+                }
+            }
+        }
+
+        protected override void OnRenderItemText(WinForms.ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextColor = e.Item.Enabled ? EnabledInk : DisabledInk;
+            base.OnRenderItemText(e);
+        }
+
+        protected override void OnRenderArrow(WinForms.ToolStripArrowRenderEventArgs e)
+        {
+            e.ArrowColor = ArrowInk;
+            base.OnRenderArrow(e);
+        }
+
+        protected override void OnRenderItemCheck(WinForms.ToolStripItemImageRenderEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var rc = e.ImageRectangle;
+
+            float dpiScale = g.DpiX > 0f ? (g.DpiX / 96.0f) : 1.0f;
+            if (dpiScale < 1.0f) dpiScale = 1.0f;
+
+            int pad = Math.Max(1, (int)Math.Round(1.0f * dpiScale));
+            int side = Math.Max(10, Math.Min(rc.Width, rc.Height) - pad * 2);
+            int bx = rc.X + (rc.Width - side) / 2;
+            int by = rc.Y + (rc.Height - side) / 2;
+            var box = new System.Drawing.Rectangle(bx, by, side, side);
+
+            using (var bg = new System.Drawing.SolidBrush(CheckBoxBg))
+            {
+                g.FillEllipse(bg, box);
+            }
+
+            float penWidth = Math.Max(1.6f, 1.65f * dpiScale);
+            using (var pen = new System.Drawing.Pen(CheckAccent, penWidth))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                float cx = box.X + box.Width * 0.5f;
+                float cy = box.Y + box.Height * 0.5f;
+                float r = side * 0.25f;
+                var pts = new System.Drawing.PointF[]
+                {
+                    new System.Drawing.PointF(cx - r * 1.00f, cy + r * 0.06f),
+                    new System.Drawing.PointF(cx - r * 0.24f, cy + r * 0.78f),
+                    new System.Drawing.PointF(cx + r * 1.05f, cy - r * 0.72f)
+                };
+                g.DrawLines(pen, pts);
+            }
+        }
+    }
+
+    internal sealed class SkydiveController : IDisposable
+    {
+        private const uint MB_OK = 0x00000000;
+        private const uint MB_ICONHAND = 0x00000010;
+        private const uint MB_ICONASTERISK = 0x00000040;
+
+        private const ulong DialogActiveFreezeFloorMs = 5000UL;
+        private const int DialogUnheardGraceSeconds = 15;
+        private const int DialogUnheardMinVoicedMs = 180;
+        private const ulong IdleWorkingSetTrimDelayMs = 90000UL;
+        private const ulong IdleLohCompactDelayMs = 30000UL;
+        private const ulong IdleOcrTrimDelayMs = 60000UL;
+        private const ulong IdleSidecarUnloadDelayMs = 180000UL;
+        private const long WorkingSetTrimThresholdBytes = 45L * 1024L * 1024L;
+        private const long LohCompactMemoryThresholdBytes = 12L * 1024L * 1024L;
+
+        private const int MaxPendingAsrQueue = 2;
+        private const ulong PendingAsrMaxAgeMs = 6000UL;
+        private const ulong AsrCoalesceGapMs = 700UL;
+        private const int AsrCoalesceSilenceMs = 150;
+        private const int AsrCoalesceMaxPcmBytes = 480000;
+        private const ulong BgApiErrorWindowMs = 60000UL;
+        private const int BgApiErrorStreakThreshold = 3;
+        private const ulong BgNetPauseBannerMs = 10000UL;
+
+        private const int MinStopBargeInBytes = 7600;
+        private const int MinCommandBargeInBytes = 14000;
+        private const ulong BargeInDuplicateWindowMs = 5000UL;
+        private const double BargeInDuplicateThreshold = 0.70;
+        private const double BargeInEchoThreshold = 0.85;
+        internal const ulong TtsEchoWindowMs = 2500UL;
+        private const int MaxMicReconnectAttempts = 3;
+        private const int HighRiskConfirmTimeoutMs = 20000;
+        private const ulong LiveAsrReconnectThrottleMs = 8000UL;
+        private const ulong LiveAsrSpecPreWarmThrottleMs = 2500UL;
+        private const ulong LiveAsrDedupWindowMs = 4500UL;
+        private const ulong LiveAsrLateFinalDedupMs = 2200UL;
+        private const ulong LiveInterimScrollDedupMs = 700UL;
+        internal const int LiveAsrWavGraceMs = 900;
+        private const int LiveAsrActivePartialDeferStepMs = 350;
+        private const int LiveAsrActivePartialMaxDeferMs = 2600;
+        private const int UpdateInitialCheckDelayMs = 15000;
+        private const int UpdateCheckIntervalMs = 6 * 60 * 60 * 1000;
+
+        private sealed class PendingAsrItem
+        {
+            public byte[] WavBytes;
+            public RecordedUtteranceMeta Meta;
+            public IntPtr TargetHwnd;
+        }
+
+        private sealed class HeldWavFallback
+        {
+            public byte[] WavBytes;
+            public RecordedUtteranceMeta Meta;
+            public bool IsExplicitPtt;
+            public IntPtr TargetHwnd;
+            public System.Threading.Timer Timer;
+            public int Completed;
+            public int DeferredMs;
+        }
+
+        private readonly CapsuleWindow _capsule;
+        private readonly Dispatcher _dispatcher;
+        private readonly GeminiClient _client;
+        private readonly SkydiveEngine _engine;
+        private LocalAsrSidecar _localAsr;
+        private readonly object _localAsrSwapLock = new object();
+        private volatile bool _localAsrInVadOnlyForLive = false;
+        private readonly LiveStreamingAsr _liveAsr;
+        private readonly WaveInRecorder _recorder;
+        private readonly AudioDuckingMonitor _duckingMonitor;
+        private readonly UserSettings _settings;
+        private readonly DispatcherTimer _dialogWindowTimer;
+        private readonly System.Threading.Timer _idleTrimTimer;
+        private readonly System.Threading.Timer _updateCheckTimer;
+        private readonly CancellationTokenSource _updateCts = new CancellationTokenSource();
+        private readonly object _updateLock = new object();
+        private UpdateManifestInfo _pendingUpdateInfo;
+        private bool _deferredUpdatePillPending = false;
+        private int _updateCheckInFlight = 0;
+        private int _updateInstallInFlight = 0;
+        private SettingsModalWindow _settingsWindow;
+        private readonly ManualResetEvent _disposeEvent = new ManualResetEvent(false);
+        private ScreenOverlayWindow _overlay;
+        private bool _rawPcmHooked = false;
+        private long _lastTtsEndTickMs = 0;
+
+        // Deferred Tray & Lazy ContextMenuStrip (initialized at ApplicationIdle / first Opening)
+        private bool _trayInitialized = false;
+        private bool _menuPopulated = false;
+        private System.Drawing.Font _menuFont;
+        private WinForms.ContextMenuStrip _menu;
+        private WinForms.NotifyIcon _tray;
+        private System.Drawing.Icon _iconReady;
+        private System.Drawing.Icon _iconListening;
+        private System.Drawing.Icon _iconWorking;
+        private System.Drawing.Icon _iconError;
+
+        private WinForms.ToolStripMenuItem _statusItem;
+        private WinForms.ToolStripMenuItem _apiCallsItem;
+        private WinForms.ToolStripMenuItem _installUpdateItem;
+        private WinForms.ToolStripMenuItem _listenItem;
+        private WinForms.ToolStripMenuItem _modeSmartHandsFreeItem;
+        private WinForms.ToolStripMenuItem _modeWakeWordItem;
+        private WinForms.ToolStripMenuItem _modePushToTalkItem;
+        private WinForms.ToolStripMenuItem _compactModeItem;
+        private WinForms.ToolStripMenuItem _anchorBottomCenterItem;
+        private WinForms.ToolStripMenuItem _anchorBottomRightItem;
+        private WinForms.ToolStripMenuItem _anchorBottomLeftItem;
+        private WinForms.ToolStripMenuItem _anchorTopRightItem;
+        private WinForms.ToolStripMenuItem _anchorTopCenterItem;
+        private WinForms.ToolStripMenuItem _resetPositionItem;
+        private WinForms.ToolStripMenuItem _clickThroughItem;
+        private WinForms.ToolStripMenuItem _excludeCaptureItem;
+        private WinForms.ToolStripMenuItem _screenOverlayItem;
+        private WinForms.ToolStripMenuItem _hkCtrlAltSpaceItem;
+        private WinForms.ToolStripMenuItem _hkCtrlShiftSpaceItem;
+        private WinForms.ToolStripMenuItem _hkAltSpaceItem;
+        private WinForms.ToolStripMenuItem _hkCtrlAltMItem;
+        private WinForms.ToolStripMenuItem _hkCtrlShiftDItem;
+        private WinForms.ToolStripMenuItem _typeHotkeyInfoItem;
+        private WinForms.ToolStripMenuItem _typeHkCtrlAltKItem;
+        private WinForms.ToolStripMenuItem _typeHkCtrlShiftKItem;
+        private WinForms.ToolStripMenuItem _autoHide8Item;
+        private WinForms.ToolStripMenuItem _autoHide16Item;
+        private WinForms.ToolStripMenuItem _autoHide30Item;
+        private WinForms.ToolStripMenuItem _autoHide60Item;
+        private WinForms.ToolStripMenuItem _autoHideNeverItem;
+        private WinForms.ToolStripMenuItem _dialogTimeout15Item;
+        private WinForms.ToolStripMenuItem _dialogTimeout30Item;
+        private WinForms.ToolStripMenuItem _dialogTimeout45Item;
+        private WinForms.ToolStripMenuItem _dialogTimeout60Item;
+        private WinForms.ToolStripMenuItem _modelSmartFastItem;
+        private WinForms.ToolStripMenuItem _modelTurboItem;
+        private WinForms.ToolStripMenuItem _modelDeepItem;
+        private WinForms.ToolStripMenuItem _soundCuesItem;
+
+        // Concurrency locks: _dispatchLock strictly serializes task launch & barge-in checks.
+        // Lock ordering: ALWAYS _dispatchLock -> _asrQueueLock (never reverse).
+        private readonly object _dispatchLock = new object();
+        private readonly object _asrQueueLock = new object();
+        private readonly List<PendingAsrItem> _pendingAsrQueue = new List<PendingAsrItem>(MaxPendingAsrQueue);
+        private readonly object _ctsLock = new object();
+        private CancellationTokenSource _cts;
+
+        private readonly object _bargeInLock = new object();
+        private CancellationTokenSource _bargeInCts;
+
+        private readonly object _lastCmdLock = new object();
+        private string _lastCompletedCommand = "";
+        private ulong _lastCompletedTickMs = 0UL;
+        private string _lastUserCommand = "";
+
+        private readonly object _bgApiErrLock = new object();
+        private readonly Queue<ulong> _bgApiErrTicks = new Queue<ulong>(8);
+        private ulong _bgNetPauseUntilTickMs = 0UL;
+
+        private readonly object _settingsSaveLock = new object();
+
+        // Leaf lock for active dialog lifecycle (NEVER acquire other locks or Dispatcher inside _dialogLock)
+        private readonly object _dialogLock = new object();
+        private ulong _dialogRemainingMs = 0UL;
+        private ulong _dialogLastRefTickMs = 0UL;
+        private bool _dialogFrozen = false;
+        private bool _dialogOpen = false;
+
+        // Leaf lock for live streaming ASR deduplication and throttling (NEVER acquire other locks inside _liveAsrLock)
+        private readonly object _liveAsrLock = new object();
+        private ulong _lastLiveAsrStartAttemptTickMs = 0UL;
+        private ulong _lastSpecPreWarmTickMs = 0UL;
+        private ulong _lastSpeechStartTickMs = 0UL;
+        private ulong _lastLiveFinalTickMs = 0UL;
+        private bool _lastLiveFinalConsumedByWav = true;
+        private ulong _lastLiveControlTickMs = 0UL;
+        private bool _lastLiveControlConsumedByWav = true;
+        private string _lastInterimScrollAct = "";
+        private ulong _lastInterimScrollTickMs = 0UL;
+        private ulong _lastWavDispatchTickMs = 0UL;
+        private bool _lastWavConsumedByLive = true;
+        private HeldWavFallback _heldWavFallback;
+
+        private volatile int _stateInt = (int)CapsuleState.Standby;
+        private volatile string _activeCommandText = "";
+        private volatile string _listeningMode = UserSettings.ModeWakeWord;
+        private volatile string _lastStatusText = "";
+        private volatile bool _soundCuesEnabled = false;
+        private volatile bool _handsFreeEnabled = true;
+        private volatile bool _userMuted = false;
+        private volatile bool _exiting = false;
+        private volatile bool _disposed = false;
+        private volatile bool _isAsrPreGateRunning = false;
+        private volatile bool _isTaskExecuting = false;
+        private volatile bool _trimmedDuringCurrentIdle = false;
+        private volatile bool _lohCompactedDuringCurrentIdle = false;
+        private volatile bool _ocrTrimmedDuringCurrentIdle = false;
+        private volatile bool _sidecarUnloadedDuringCurrentIdle = false;
+
+        private int _taskGen = 0;
+        private int _cancelGen = 0;
+        private int _runningGen = 0;
+        private int _bargeInGen = 0;
+        private int _wakeAckSeq = 0;
+        private int _bgPauseBannerSeq = 0;
+        private int _audioNotifyInitialized = 0;
+        private int _levelDispatchPending = 0;
+        private int _micReconnectAttempt = 0;
+        private long _latestAudioLevelBits = 0;
+        private long _lastActivityTickMs = 0;
+        private long _lastHeadphoneCheckTickMs = 0;
+        private long _cachedCapsuleHwndRaw = 0;
+
+        public SkydiveController(CapsuleWindow capsule)
+        {
+            var initSw = Stopwatch.StartNew();
+
+            _capsule = capsule;
+            _dispatcher = capsule.Dispatcher;
+            _settings = UserSettings.Load();
+            if (_settings.NeedsMigrationSave)
+            {
+                SaveSettingsAsync();
+            }
+
+            try { ProviderVault.RegisterAllSecretsForScrubbing(); } catch { }
+
+            _soundCuesEnabled = _settings.SoundCuesEnabled;
+            _listeningMode = _settings.ListeningMode;
+            _handsFreeEnabled = !string.Equals(_listeningMode, UserSettings.ModePushToTalk, StringComparison.OrdinalIgnoreCase);
+
+            _client = new GeminiClient();
+            _client.ActiveTier = _settings.GetModelTierEnum();
+            _client.EnableLiveBrainWs = _settings.EnableLiveBrainWs;
+            _client.ActiveSettings = CloneSettingsSnapshot();
+            _engine = new SkydiveEngine(_client);
+
+            bool hasGeminiKey = HasGeminiApiKeyAvailable();
+            bool hasAnyAiBrain = HasAnyAiBrainConfigured();
+
+            // v11 S20(4): When LiveStreamingAsr is enabled with a Gemini key, keep LocalAsrSidecar in
+            // lightweight 59MB Silero VAD v6 (vad_only) mode to skip the lazy 42.8s / 375MB Whisper load
+            // unless cloud ASR becomes unavailable.
+            string effectiveLocalAsrMode = ResolveEffectiveLocalAsrMode(_settings.LocalAsrMode, _settings.EnableLiveStreaming, hasGeminiKey);
+            _localAsrInVadOnlyForLive =
+                string.Equals(_settings.LocalAsrMode, UserSettings.LocalAsrAuto, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(effectiveLocalAsrMode, UserSettings.LocalAsrVadOnly, StringComparison.OrdinalIgnoreCase);
+            _localAsr = new LocalAsrSidecar(effectiveLocalAsrMode, _settings.LocalPythonPath);
+            _engine.AttachLocalAsrSidecar(_localAsr);
+            _localAsr.StartBackgroundWarmup();
+
+            _liveAsr = new LiveStreamingAsr();
+            _liveAsr.IsEnabled = (_settings.EnableLiveStreaming && hasGeminiKey);
+            _liveAsr.InterimTranscriptUpdated += OnLiveAsrInterimTranscript;
+            _liveAsr.FinalTranscriptReady += OnLiveAsrFinalTranscript;
+            _liveAsr.ServerVoiceActivityChanged += OnLiveAsrServerVadChanged;
+
+            _recorder = new WaveInRecorder();
+            _recorder.ContinuousMode = _handsFreeEnabled;
+            _recorder.FastBargeInMode = false;
+            _recorder.DialogActiveMode = false;
+            _recorder.StreamingAsrActive = false;
+            _recorder.UseSoftVadPreFilter = (_localAsr != null && _localAsr.IsVadReady);
+            _recorder.SpeechStarted += OnSpeechStarted;
+            _recorder.SpeechEnded += OnSpeechEnded;
+            _recorder.LevelChanged += OnAudioLevelChanged;
+            _recorder.RecordingFinishedEx += OnRecordingFinishedEx;
+            _recorder.DeviceOpened += OnRecorderDeviceOpened;
+            _recorder.ErrorOccurred += OnRecorderError;
+            _recorder.DeadMicDetected += OnDeadMicDetected;
+            if (_liveAsr.IsEnabled)
+            {
+                _recorder.RawPcmChunkCaptured += OnRawPcmChunkCaptured;
+                _rawPcmHooked = true;
+            }
+
+            DesktopOps.ConfirmHighRiskAction = OnConfirmHighRiskAction;
+
+            TrayLogger.Reset("DeskDive Skydive Engine v11 (Multi-Provider Hub + Live Streaming ASR + Precision Grounding + AutoUpdater)");
+            TrayLogger.Log(string.Format(
+                "INIT HasApiKey={0} HasAnyAiBrain={1} Strategy={2} Tier={3} Model={4} Mode={5} Anchor={6} Compact={7} ExcludeCapture={8} SettingsVer={9} LocalAsr={10} EffectiveLocalAsr={11} DialogTimeoutSec={12} LiveAsr={13} Overlay={14} LiveBrainWs={15} AutoUpdate={16}",
+                _client.HasApiKey,
+                hasAnyAiBrain,
+                _settings.ActiveProviderStrategy ?? "auto",
+                _client.ActiveTier,
+                _client.ActiveModelLabel,
+                _listeningMode,
+                _settings.AnchorPreset,
+                _settings.CompactMode,
+                _settings.ExcludeFromCapture,
+                _settings.SettingsVersion,
+                _localAsr != null ? (_localAsr.ActiveMode ?? _settings.LocalAsrMode ?? UserSettings.LocalAsrAuto) : "disabled",
+                effectiveLocalAsrMode,
+                _settings.DialogTimeoutSec,
+                _settings.EnableLiveStreaming,
+                _settings.EnableScreenOverlay,
+                _settings.EnableLiveBrainWs,
+                _settings.EnableAutoUpdateCheck));
+
+            if (_settings.NeedsMigrationSave)
+            {
+                TrayLogger.Log(string.Format(
+                    "SETTINGS_MIGRATION_QUEUED SettingsVer={0} ExcludeCapture={1} Mode={2} Anchor={3}",
+                    _settings.SettingsVersion,
+                    _settings.ExcludeFromCapture,
+                    _settings.ListeningMode,
+                    _settings.AnchorPreset));
+            }
+
+            // P0 STARTUP INVERSION (<200ms to MIC_START):
+            // Open microphone FIRST before any WPF Show(), GDI+ BuildTrayIcon(), WinForms ContextMenuStrip, or Shell_NotifyIconW IPC!
+            // NOTE (G12): Do NOT call eager _client.PreWarmConnectionAsync(1) at startup —
+            // avoids loading winhttp/schannel + WinHTTP proxy ThreadPool burst while local sidecar & WakeWord are idle.
+            ScreenAndUia.RememberExternalForeground(IntPtr.Zero);
+            bool startedMicEarly = false;
+            if (hasAnyAiBrain && _handsFreeEnabled)
+            {
+                if (_recorder.Start())
+                {
+                    startedMicEarly = true;
+                    MarkActivity();
+                    TrayLogger.Log(string.Format(
+                        "MIC_START continuous=True mode={0} reason=startup init_ms={1}",
+                        _listeningMode,
+                        initSw.ElapsedMilliseconds));
+                }
+            }
+
+            _capsule.CommandSubmitted += OnCommandSubmitted;
+            _capsule.MicToggled += OnCapsuleMicToggled;
+            _capsule.GlobalHotkeyPressed += OnGlobalHotkeyPressed;
+            _capsule.TypeHotkeyPressed += OnTypeHotkeyPressed;
+            _capsule.HideRequested += OnHideRequested;
+            _capsule.RetryRequested += OnRetryRequested;
+            _capsule.EditTranscriptRequested += OnEditTranscriptRequested;
+            _capsule.PositionChanged += OnCapsulePositionChanged;
+            _capsule.SettingsMenuRequested += OnSettingsMenuRequested;
+            _capsule.SettingsHubRequested += OnSettingsHubRequested;
+            _capsule.ListeningModeSelected += OnCapsuleListeningModeSelected;
+            _capsule.ResetPositionRequested += OnCapsuleResetPositionRequested;
+            _capsule.OnboardingDismissed += OnCapsuleOnboardingDismissed;
+
+            _dialogWindowTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher);
+            _dialogWindowTimer.Interval = TimeSpan.FromSeconds(1.0);
+            _dialogWindowTimer.Tick += OnDialogWindowTimerTick;
+
+            ApplySettingsToCapsule();
+            _capsule.ShowAtPreferredAnchor(false);
+            SetCachedCapsuleHwnd(_capsule.WindowHandle);
+
+            MarkActivity();
+
+            if (!hasAnyAiBrain)
+            {
+                UpdateUi(CapsuleState.Error, "Ключ ИИ не задан");
+                _capsule.ShowAnswer(ErrorHumanizer.HumanizeApiError("missing_api_key", false), "", AnswerCardSeverity.Error);
+            }
+            else if (startedMicEarly)
+            {
+                PlayCue(MB_OK);
+                UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+            }
+            else if (_handsFreeEnabled)
+            {
+                StartListening(true, "startup_fallback");
+            }
+            else
+            {
+                UpdateUi(CapsuleState.Standby, "По кнопке · " + _capsule.HotkeyLabel);
+            }
+
+            if (_settings.EnableScreenOverlay)
+            {
+                SafeBeginInvoke(DispatcherPriority.Loaded, InitializeOverlayDeferred);
+            }
+
+            if (!_settings.OnboardingSeen && hasAnyAiBrain)
+            {
+                SafeBeginInvoke(DispatcherPriority.Loaded, delegate
+                {
+                    if (_exiting || _disposed) return;
+                    _capsule.ShowQuickGuide(true);
+                });
+            }
+
+            _duckingMonitor = new AudioDuckingMonitor();
+            _duckingMonitor.SpeakerActivityChanged += OnSpeakerActivityChanged;
+            bool shouldRunDucking = _handsFreeEnabled || _recorder.IsRecording;
+            _duckingMonitor.SetPaused(!shouldRunDucking);
+            if (shouldRunDucking)
+            {
+                _duckingMonitor.Start();
+            }
+
+            // First tick at +2s performs lightweight 1-shot Core Audio notifications + sidecar VAD sync (0 extra startup ThreadPool burst!)
+            _idleTrimTimer = new System.Threading.Timer(OnIdleTrimTimerTick, null, 2000, 15000);
+
+            // Non-blocking AutoUpdater background check (+15s startup delay, then every 6h)
+            _updateCheckTimer = new System.Threading.Timer(OnUpdateCheckTimerTick, null, UpdateInitialCheckDelayMs, UpdateCheckIntervalMs);
+
+            TrayLogger.Log("INIT_TIMING ui_ready_ms=" + initSw.ElapsedMilliseconds);
+
+            // Defer Tray Icon + GDI+ bitmaps + NotifyIcon IPC + Live ASR session warmup to ApplicationIdle (zero startup stall)
+            SafeBeginInvoke(DispatcherPriority.ApplicationIdle, delegate
+            {
+                InitializeTrayDeferred();
+                if (_liveAsr != null && _liveAsr.IsEnabled && _handsFreeEnabled && !_userMuted)
+                {
+                    TryEnsureLiveAsrStartedThrottled();
+                }
+            });
+        }
+
+        private CapsuleState CurrentState
+        {
+            get { return (CapsuleState)_stateInt; }
+            set { _stateInt = (int)value; }
+        }
+
+        private IntPtr GetCachedCapsuleHwnd()
+        {
+            long raw = Interlocked.Read(ref _cachedCapsuleHwndRaw);
+            return new IntPtr(raw);
+        }
+
+        private void SetCachedCapsuleHwnd(IntPtr hwnd)
+        {
+            if (hwnd != IntPtr.Zero)
+            {
+                Interlocked.Exchange(ref _cachedCapsuleHwndRaw, hwnd.ToInt64());
+            }
+        }
+
+        private void InitializeOverlayDeferred()
+        {
+            if (_exiting || _disposed || !_settings.EnableScreenOverlay || _overlay != null) return;
+            try
+            {
+                _overlay = new ScreenOverlayWindow();
+                _overlay.EnsureHandleInitialized();
+                ScreenOverlayHost.AttachWindow(_overlay);
+                TrayLogger.Log(string.Format(
+                    "OVERLAY_ATTACHED click_through={0} capture_excluded={1}",
+                    _overlay.IsClickThroughVerified,
+                    _overlay.IsCaptureExcluded));
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("OVERLAY_INIT_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+            }
+        }
+
+        private void CloseOverlaySafe()
+        {
+            try { ScreenOverlayHost.ClearAll(); } catch { }
+            try { ScreenOverlayHost.AttachWindow(null); } catch { }
+            ScreenOverlayWindow ov = _overlay;
+            _overlay = null;
+            if (ov == null) return;
+            try
+            {
+                if (_dispatcher != null && _dispatcher.CheckAccess())
+                {
+                    ov.Close();
+                }
+                else if (_dispatcher != null && !_dispatcher.HasShutdownStarted && !_dispatcher.HasShutdownFinished)
+                {
+                    _dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(delegate
+                    {
+                        try { ov.Close(); } catch { }
+                    }));
+                }
+            }
+            catch { }
+        }
+
+        public void ShowCapsuleFromSignal()
+        {
+            if (_exiting || _disposed) return;
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+                _capsule.ShowAtPreferredAnchor(false);
+                SetCachedCapsuleHwnd(_capsule.WindowHandle);
+            });
+        }
+
+        private void EnsureAudioNotificationsInitializedOnce()
+        {
+            if (_exiting || _disposed) return;
+            if (Interlocked.CompareExchange(ref _audioNotifyInitialized, 1, 0) != 0) return;
+
+            try
+            {
+                NativeMethods.DefaultCaptureDeviceChanged += OnDefaultCaptureDeviceChanged;
+                NativeMethods.DefaultRenderDeviceChanged += OnDefaultRenderDeviceChanged;
+                NativeMethods.EnsureAudioDeviceNotificationRegistered();
+            }
+            catch { }
+
+            try
+            {
+                bool isHeadphones = NativeMethods.IsHeadphonesRenderEndpoint();
+                Interlocked.Exchange(ref _lastHeadphoneCheckTickMs, (long)NativeMethods.GetTickCount64());
+                _recorder.SetHeadphonesMode(isHeadphones);
+            }
+            catch { }
+        }
+
+        private void SyncSoftVadPreFilter()
+        {
+            try
+            {
+                bool vadReady = (_localAsr != null && _localAsr.IsVadReady);
+                if (_recorder.UseSoftVadPreFilter != vadReady)
+                {
+                    _recorder.UseSoftVadPreFilter = vadReady;
+                    TrayLogger.Log(string.Format(
+                        "LOCAL_ASR_VAD_SYNC use_soft_vad={0} mode={1}",
+                        vadReady,
+                        _localAsr != null ? (_localAsr.ActiveMode ?? "") : "none"));
+                }
+            }
+            catch { }
+        }
+
+        private void OnRecorderDeviceOpened(string deviceName)
+        {
+            if (_exiting || _disposed) return;
+            string cleanName = (deviceName ?? "").Trim();
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                _capsule.SetActiveMicDeviceName(cleanName);
+            });
+        }
+
+        private void OnCapsuleListeningModeSelected(string mode)
+        {
+            if (_exiting || _disposed) return;
+            SetListeningMode(mode);
+        }
+
+        private void OnCapsuleResetPositionRequested()
+        {
+            if (_exiting || _disposed) return;
+            SetAnchorPreset(UserSettings.AnchorBottomCenter);
+        }
+
+        private void OnCapsuleOnboardingDismissed()
+        {
+            if (_exiting || _disposed) return;
+            if (!_settings.OnboardingSeen)
+            {
+                _settings.OnboardingSeen = true;
+                SaveSettingsAsync();
+                TrayLogger.Log("ONBOARDING_DISMISSED");
+            }
+        }
+
+        private bool OnConfirmHighRiskAction(string title, string detail)
+        {
+            if (_exiting || _disposed) return false;
+            try
+            {
+                return _capsule.PromptHighRiskConfirmationSync(
+                    title ?? "Подтверждение действия",
+                    detail ?? "",
+                    HighRiskConfirmTimeoutMs);
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("HIGH_RISK_CONFIRM_ERR: " + ex.Message);
+                return false;
+            }
+        }
+
+        private void InitializeTrayDeferred()
+        {
+            if (_trayInitialized || _exiting || _disposed) return;
+            _trayInitialized = true;
+
+            try
+            {
+                _menuFont = new System.Drawing.Font("Segoe UI", 9.2f);
+
+                _menu = new WinForms.ContextMenuStrip
+                {
+                    Renderer = new DarkTrayMenuRenderer(),
+                    ShowImageMargin = false,
+                    ShowCheckMargin = true,
+                    Font = _menuFont,
+                    BackColor = System.Drawing.Color.FromArgb(21, 23, 27),
+                    ForeColor = System.Drawing.Color.FromArgb(237, 238, 241)
+                };
+                _menu.Opening += OnTrayMenuOpening;
+
+                _tray = new WinForms.NotifyIcon
+                {
+                    Icon = GetTrayIconForState(CurrentState),
+                    Text = Truncate("Skydive (" + _capsule.HotkeyLabel + ")", 63),
+                    ContextMenuStrip = _menu,
+                    Visible = true
+                };
+                _tray.MouseClick += OnTrayMouseClick;
+
+                SyncTrayVisualsForState(CurrentState);
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("TRAY_INIT_ERR: " + ex.Message);
+            }
+        }
+
+        private void OnTrayMouseClick(object sender, WinForms.MouseEventArgs e)
+        {
+            if (e != null && e.Button == WinForms.MouseButtons.Left)
+            {
+                SafeBeginInvoke(ToggleVisibility);
+            }
+        }
+
+        private void OnTrayMenuOpening(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            if (_exiting || _disposed) return;
+            EnsureTrayMenuPopulated();
+            if (_statusItem != null && !string.IsNullOrEmpty(_lastStatusText))
+            {
+                _statusItem.Text = _lastStatusText;
+            }
+            if (_apiCallsItem != null)
+            {
+                _apiCallsItem.Text = "Запросов к ИИ: " + TrayLogger.SessionApiCalls;
+            }
+            if (_listenItem != null)
+            {
+                _listenItem.Text = "Микрофон (" + _capsule.HotkeyLabel + ")";
+            }
+            if (_typeHotkeyInfoItem != null)
+            {
+                _typeHotkeyInfoItem.Text = "Ввод текста: " + FormatHotkeyCombo(_settings.TypeHotkeyMods, _settings.TypeHotkeyVk);
+            }
+            SyncInstallUpdateMenuItem();
+            UpdateAllMenuChecks();
+        }
+
+        private void EnsureTrayMenuPopulated()
+        {
+            if (_menuPopulated || _menu == null || _exiting || _disposed) return;
+            _menuPopulated = true;
+
+            string initialStatus = !string.IsNullOrEmpty(_lastStatusText)
+                ? _lastStatusText
+                : ("Статус: готов (" + GetFriendlyModelTierName(_client.ActiveTier) + ")");
+
+            _statusItem = new WinForms.ToolStripMenuItem(initialStatus) { Enabled = false };
+            _apiCallsItem = new WinForms.ToolStripMenuItem("Запросов к ИИ: " + TrayLogger.SessionApiCalls) { Enabled = false };
+
+            var settingsHubItem = new WinForms.ToolStripMenuItem("Настройки AI, ключи и обновления…", null, delegate
+            {
+                SafeBeginInvoke(OpenSettingsHub);
+            });
+            _installUpdateItem = new WinForms.ToolStripMenuItem("Установить обновление", null, delegate
+            {
+                OnUpdateInstallClicked();
+            }) { Visible = false };
+            var checkUpdatesItem = new WinForms.ToolStripMenuItem("Проверить обновления", null, delegate
+            {
+                TriggerUpdateCheckAsync(true);
+            });
+
+            var quickGuideItem = new WinForms.ToolStripMenuItem("Как пользоваться (?)", null, delegate
+            {
+                SafeBeginInvoke(delegate
+                {
+                    if (_exiting || _disposed) return;
+                    if (!_capsule.IsVisible)
+                    {
+                        ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+                        _capsule.ShowAtPreferredAnchor(false);
+                        SetCachedCapsuleHwnd(_capsule.WindowHandle);
+                    }
+                    _capsule.ShowQuickGuide(false);
+                });
+            });
+            var togglePanelItem = new WinForms.ToolStripMenuItem("Показать / скрыть панель", null, delegate { SafeBeginInvoke(ToggleVisibility); });
+            _listenItem = new WinForms.ToolStripMenuItem("Микрофон (" + _capsule.HotkeyLabel + ")", null, delegate
+            {
+                SafeBeginInvoke(delegate { HandleMicToggle("tray"); });
+            });
+            var hideAnswerItem = new WinForms.ToolStripMenuItem("Скрыть карточку ответа", null, delegate
+            {
+                SafeBeginInvoke(delegate
+                {
+                    if (!_exiting) _capsule.HideAnswer();
+                });
+            });
+            var clearHistoryItem = new WinForms.ToolStripMenuItem("Очистить память диалога", null, delegate
+            {
+                _engine.ClearHistory();
+                try { _client.ResetLiveBrainSession(); } catch { }
+                try { ScreenOverlayHost.ClearAll(); } catch { }
+                CloseConversationWindow();
+                TrayLogger.Log("HISTORY_CLEARED");
+                SafeBeginInvoke(delegate
+                {
+                    if (_exiting) return;
+                    _lastStatusText = "Статус: память диалога очищена";
+                    if (_statusItem != null) _statusItem.Text = _lastStatusText;
+                    if (CurrentState == CapsuleState.Listening)
+                    {
+                        _capsule.ApplyState(CapsuleState.Listening, GetListeningDetailText());
+                    }
+                });
+            });
+
+            var listeningMenu = new WinForms.ToolStripMenuItem("Режим прослушивания");
+            _modeSmartHandsFreeItem = new WinForms.ToolStripMenuItem("Свободные руки", null, delegate { SetListeningMode(UserSettings.ModeSmartHandsFree); });
+            _modeWakeWordItem = new WinForms.ToolStripMenuItem("По слову «Скайдайв»", null, delegate { SetListeningMode(UserSettings.ModeWakeWord); });
+            _modePushToTalkItem = new WinForms.ToolStripMenuItem("По кнопке", null, delegate { SetListeningMode(UserSettings.ModePushToTalk); });
+            AddSubMenuItems(listeningMenu, new WinForms.ToolStripItem[]
+            {
+                _modeSmartHandsFreeItem,
+                _modeWakeWordItem,
+                _modePushToTalkItem
+            });
+
+            var layoutMenu = new WinForms.ToolStripMenuItem("Расположение и вид");
+            _compactModeItem = new WinForms.ToolStripMenuItem("Компактная пилюля в покое", null, delegate { ToggleCompactMode(); });
+            _anchorBottomCenterItem = new WinForms.ToolStripMenuItem("Снизу по центру", null, delegate { SetAnchorPreset(UserSettings.AnchorBottomCenter); });
+            _anchorBottomRightItem = new WinForms.ToolStripMenuItem("Снизу справа", null, delegate { SetAnchorPreset(UserSettings.AnchorBottomRight); });
+            _anchorBottomLeftItem = new WinForms.ToolStripMenuItem("Снизу слева", null, delegate { SetAnchorPreset(UserSettings.AnchorBottomLeft); });
+            _anchorTopRightItem = new WinForms.ToolStripMenuItem("Сверху справа", null, delegate { SetAnchorPreset(UserSettings.AnchorTopRight); });
+            _anchorTopCenterItem = new WinForms.ToolStripMenuItem("Сверху по центру", null, delegate { SetAnchorPreset(UserSettings.AnchorTopCenter); });
+            _resetPositionItem = new WinForms.ToolStripMenuItem("Сбросить позицию", null, delegate { SetAnchorPreset(UserSettings.AnchorBottomCenter); });
+            _clickThroughItem = new WinForms.ToolStripMenuItem("Пропускать клики в покое", null, delegate { ToggleClickThroughIdle(); });
+            _excludeCaptureItem = new WinForms.ToolStripMenuItem("Скрыть с записи экрана", null, delegate { ToggleExcludeFromCapture(); });
+            _screenOverlayItem = new WinForms.ToolStripMenuItem("Экранные подсказки (оверлей)", null, delegate { ToggleScreenOverlay(); });
+            AddSubMenuItems(layoutMenu, new WinForms.ToolStripItem[]
+            {
+                _compactModeItem,
+                new WinForms.ToolStripSeparator(),
+                _anchorBottomCenterItem,
+                _anchorBottomRightItem,
+                _anchorBottomLeftItem,
+                _anchorTopRightItem,
+                _anchorTopCenterItem,
+                _resetPositionItem,
+                new WinForms.ToolStripSeparator(),
+                _clickThroughItem,
+                _excludeCaptureItem,
+                _screenOverlayItem
+            });
+
+            var hotkeyMenu = new WinForms.ToolStripMenuItem("Горячая клавиша");
+            _hkCtrlAltSpaceItem = new WinForms.ToolStripMenuItem("Микрофон: Ctrl + Alt + Space", null, delegate { SetMicHotkey(0x0003u, 0x20u); });
+            _hkCtrlShiftSpaceItem = new WinForms.ToolStripMenuItem("Микрофон: Ctrl + Shift + Space", null, delegate { SetMicHotkey(0x0006u, 0x20u); });
+            _hkAltSpaceItem = new WinForms.ToolStripMenuItem("Микрофон: Alt + Space", null, delegate { SetMicHotkey(0x0001u, 0x20u); });
+            _hkCtrlAltMItem = new WinForms.ToolStripMenuItem("Микрофон: Ctrl + Alt + M", null, delegate { SetMicHotkey(0x0003u, 0x4Du); });
+            _hkCtrlShiftDItem = new WinForms.ToolStripMenuItem("Микрофон: Ctrl + Shift + D", null, delegate { SetMicHotkey(0x0006u, 0x44u); });
+            _typeHotkeyInfoItem = new WinForms.ToolStripMenuItem("Ввод текста: " + FormatHotkeyCombo(_settings.TypeHotkeyMods, _settings.TypeHotkeyVk)) { Enabled = false };
+            _typeHkCtrlAltKItem = new WinForms.ToolStripMenuItem("Ввод текста: Ctrl + Alt + K", null, delegate { SetTypeHotkey(0x0003u, 0x4Bu); });
+            _typeHkCtrlShiftKItem = new WinForms.ToolStripMenuItem("Ввод текста: Ctrl + Shift + K", null, delegate { SetTypeHotkey(0x0006u, 0x4Bu); });
+            AddSubMenuItems(hotkeyMenu, new WinForms.ToolStripItem[]
+            {
+                _hkCtrlAltSpaceItem,
+                _hkCtrlShiftSpaceItem,
+                _hkAltSpaceItem,
+                _hkCtrlAltMItem,
+                _hkCtrlShiftDItem,
+                new WinForms.ToolStripSeparator(),
+                _typeHotkeyInfoItem,
+                _typeHkCtrlAltKItem,
+                _typeHkCtrlShiftKItem
+            });
+
+            var autoHideMenu = new WinForms.ToolStripMenuItem("Автоскрытие ответа");
+            _autoHide8Item = new WinForms.ToolStripMenuItem("8 секунд", null, delegate { SetAnswerAutoHideSec(8); });
+            _autoHide16Item = new WinForms.ToolStripMenuItem("16 секунд", null, delegate { SetAnswerAutoHideSec(16); });
+            _autoHide30Item = new WinForms.ToolStripMenuItem("30 секунд", null, delegate { SetAnswerAutoHideSec(30); });
+            _autoHide60Item = new WinForms.ToolStripMenuItem("60 секунд", null, delegate { SetAnswerAutoHideSec(60); });
+            _autoHideNeverItem = new WinForms.ToolStripMenuItem("Не скрывать", null, delegate { SetAnswerAutoHideSec(0); });
+            AddSubMenuItems(autoHideMenu, new WinForms.ToolStripItem[]
+            {
+                _autoHide8Item,
+                _autoHide16Item,
+                _autoHide30Item,
+                _autoHide60Item,
+                _autoHideNeverItem
+            });
+
+            var dialogTimeoutMenu = new WinForms.ToolStripMenuItem("Окно диалога");
+            _dialogTimeout15Item = new WinForms.ToolStripMenuItem("15 секунд", null, delegate { SetDialogTimeoutSec(15); });
+            _dialogTimeout30Item = new WinForms.ToolStripMenuItem("30 секунд", null, delegate { SetDialogTimeoutSec(30); });
+            _dialogTimeout45Item = new WinForms.ToolStripMenuItem("45 секунд", null, delegate { SetDialogTimeoutSec(45); });
+            _dialogTimeout60Item = new WinForms.ToolStripMenuItem("60 секунд", null, delegate { SetDialogTimeoutSec(60); });
+            AddSubMenuItems(dialogTimeoutMenu, new WinForms.ToolStripItem[]
+            {
+                _dialogTimeout15Item,
+                _dialogTimeout30Item,
+                _dialogTimeout45Item,
+                _dialogTimeout60Item
+            });
+
+            var modelMenu = new WinForms.ToolStripMenuItem("Модель ИИ");
+            _modelSmartFastItem = new WinForms.ToolStripMenuItem("Умная и быстрая", null, delegate { SetModelTier(ModelTier.SmartFast); });
+            _modelTurboItem = new WinForms.ToolStripMenuItem("Максимальная скорость", null, delegate { SetModelTier(ModelTier.TurboLite); });
+            _modelDeepItem = new WinForms.ToolStripMenuItem("Глубокий анализ", null, delegate { SetModelTier(ModelTier.DeepSmart); });
+            AddSubMenuItems(modelMenu, new WinForms.ToolStripItem[]
+            {
+                _modelSmartFastItem,
+                _modelTurboItem,
+                _modelDeepItem
+            });
+
+            _soundCuesItem = new WinForms.ToolStripMenuItem("Звуковые сигналы", null, delegate { ToggleSoundCues(); });
+
+            var openLogItem = new WinForms.ToolStripMenuItem("Открыть журнал", null, delegate { OpenLog(); });
+            var restartItem = new WinForms.ToolStripMenuItem("Перезапустить Skydive", null, delegate { SafeBeginInvoke(RestartApp); });
+            var exitItem = new WinForms.ToolStripMenuItem("Выход", null, delegate { SafeBeginInvoke(ExitApp); });
+
+            WinForms.ToolStripItem[] items = new WinForms.ToolStripItem[]
+            {
+                _statusItem,
+                _apiCallsItem,
+                new WinForms.ToolStripSeparator(),
+                settingsHubItem,
+                _installUpdateItem,
+                checkUpdatesItem,
+                new WinForms.ToolStripSeparator(),
+                quickGuideItem,
+                togglePanelItem,
+                _listenItem,
+                hideAnswerItem,
+                clearHistoryItem,
+                new WinForms.ToolStripSeparator(),
+                listeningMenu,
+                layoutMenu,
+                hotkeyMenu,
+                autoHideMenu,
+                dialogTimeoutMenu,
+                modelMenu,
+                new WinForms.ToolStripSeparator(),
+                _soundCuesItem,
+                new WinForms.ToolStripSeparator(),
+                openLogItem,
+                restartItem,
+                exitItem
+            };
+
+            for (int i = 0; i < items.Length; i++)
+            {
+                bool isReadout = (items[i] == _statusItem || items[i] == _apiCallsItem);
+                items[i].ForeColor = isReadout
+                    ? System.Drawing.Color.FromArgb(178, 184, 196)
+                    : System.Drawing.Color.FromArgb(237, 238, 241);
+                _menu.Items.Add(items[i]);
+            }
+
+            SyncInstallUpdateMenuItem();
+            UpdateAllMenuChecks();
+        }
+
+        private void AddSubMenuItems(WinForms.ToolStripMenuItem parent, WinForms.ToolStripItem[] children)
+        {
+            var dropDown = parent.DropDown as WinForms.ToolStripDropDownMenu;
+            if (dropDown != null)
+            {
+                dropDown.Renderer = new DarkTrayMenuRenderer();
+                dropDown.ShowImageMargin = false;
+                dropDown.ShowCheckMargin = true;
+                dropDown.Font = _menuFont;
+                dropDown.BackColor = System.Drawing.Color.FromArgb(21, 23, 27);
+                dropDown.ForeColor = System.Drawing.Color.FromArgb(237, 238, 241);
+            }
+            for (int i = 0; i < children.Length; i++)
+            {
+                children[i].ForeColor = children[i].Enabled
+                    ? System.Drawing.Color.FromArgb(237, 238, 241)
+                    : System.Drawing.Color.FromArgb(178, 184, 196);
+                parent.DropDownItems.Add(children[i]);
+            }
+        }
+
+        private void ApplySettingsToCapsule()
+        {
+            _capsule.ApplySettings(
+                _settings.CompactMode,
+                _settings.AnchorPreset,
+                _settings.CustomLeft,
+                _settings.CustomTop,
+                _settings.ClickThroughIdle,
+                _settings.ExcludeFromCapture,
+                _settings.HotkeyMods,
+                _settings.HotkeyVk,
+                _settings.TypeHotkeyMods,
+                _settings.TypeHotkeyVk,
+                _settings.AnswerAutoHideSec,
+                _listeningMode);
+            _capsule.SetAnchorPresetHint(_settings.AnchorPreset);
+            _capsule.SetDialogTimeoutSeconds(_settings.DialogTimeoutSec);
+        }
+
+        private void UpdateAllMenuChecks()
+        {
+            if (!_menuPopulated) return;
+
+            ModelTier active = _client.ActiveTier;
+            _modelSmartFastItem.Checked = (active == ModelTier.SmartFast);
+            _modelTurboItem.Checked = (active == ModelTier.TurboLite);
+            _modelDeepItem.Checked = (active == ModelTier.DeepSmart);
+
+            string mode = _listeningMode ?? UserSettings.ModeSmartHandsFree;
+            _modeSmartHandsFreeItem.Checked = string.Equals(mode, UserSettings.ModeSmartHandsFree, StringComparison.OrdinalIgnoreCase);
+            _modeWakeWordItem.Checked = string.Equals(mode, UserSettings.ModeWakeWord, StringComparison.OrdinalIgnoreCase);
+            _modePushToTalkItem.Checked = string.Equals(mode, UserSettings.ModePushToTalk, StringComparison.OrdinalIgnoreCase);
+
+            _compactModeItem.Checked = _settings.CompactMode;
+            _anchorBottomCenterItem.Checked = string.Equals(_settings.AnchorPreset, UserSettings.AnchorBottomCenter, StringComparison.Ordinal);
+            _anchorBottomRightItem.Checked = string.Equals(_settings.AnchorPreset, UserSettings.AnchorBottomRight, StringComparison.Ordinal);
+            _anchorBottomLeftItem.Checked = string.Equals(_settings.AnchorPreset, UserSettings.AnchorBottomLeft, StringComparison.Ordinal);
+            _anchorTopRightItem.Checked = string.Equals(_settings.AnchorPreset, UserSettings.AnchorTopRight, StringComparison.Ordinal);
+            _anchorTopCenterItem.Checked = string.Equals(_settings.AnchorPreset, UserSettings.AnchorTopCenter, StringComparison.Ordinal);
+            _resetPositionItem.Enabled = string.Equals(_settings.AnchorPreset, UserSettings.AnchorCustom, StringComparison.Ordinal);
+            _clickThroughItem.Checked = _settings.ClickThroughIdle;
+            _excludeCaptureItem.Checked = _settings.ExcludeFromCapture;
+            _screenOverlayItem.Checked = _settings.EnableScreenOverlay;
+
+            uint hkMods = _settings.HotkeyMods & 0x000Fu;
+            uint hkVk = _settings.HotkeyVk;
+            _hkCtrlAltSpaceItem.Checked = (hkMods == 0x0003u && hkVk == 0x20u);
+            _hkCtrlShiftSpaceItem.Checked = (hkMods == 0x0006u && hkVk == 0x20u);
+            _hkAltSpaceItem.Checked = (hkMods == 0x0001u && hkVk == 0x20u);
+            _hkCtrlAltMItem.Checked = (hkMods == 0x0003u && hkVk == 0x4Du);
+            _hkCtrlShiftDItem.Checked = (hkMods == 0x0006u && hkVk == 0x44u);
+
+            uint thkMods = _settings.TypeHotkeyMods & 0x000Fu;
+            uint thkVk = _settings.TypeHotkeyVk;
+            _typeHkCtrlAltKItem.Checked = (thkMods == 0x0003u && thkVk == 0x4Bu);
+            _typeHkCtrlShiftKItem.Checked = (thkMods == 0x0006u && thkVk == 0x4Bu);
+
+            int autoHide = _settings.AnswerAutoHideSec;
+            _autoHide8Item.Checked = (autoHide == 8);
+            _autoHide16Item.Checked = (autoHide == 16);
+            _autoHide30Item.Checked = (autoHide == 30);
+            _autoHide60Item.Checked = (autoHide == 60);
+            _autoHideNeverItem.Checked = (autoHide == 0);
+
+            int dialogSec = _settings.DialogTimeoutSec;
+            _dialogTimeout15Item.Checked = (dialogSec == 15);
+            _dialogTimeout30Item.Checked = (dialogSec == 30);
+            _dialogTimeout45Item.Checked = (dialogSec == 45);
+            _dialogTimeout60Item.Checked = (dialogSec == 60);
+
+            _soundCuesItem.Checked = _soundCuesEnabled;
+        }
+
+        private void SaveSettingsAsync()
+        {
+            UserSettings snapshot = CloneSettingsSnapshot();
+            if (_client != null)
+            {
+                _client.ActiveSettings = snapshot;
+            }
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                lock (_settingsSaveLock)
+                {
+                    try { snapshot.Save(); } catch { }
+                }
+            });
+        }
+
+        private UserSettings CloneSettingsSnapshot()
+        {
+            var copy = new UserSettings();
+            copy.SettingsVersion = _settings.SettingsVersion;
+            copy.AnchorPreset = _settings.AnchorPreset;
+            copy.CustomLeft = _settings.CustomLeft;
+            copy.CustomTop = _settings.CustomTop;
+            copy.CompactMode = _settings.CompactMode;
+            copy.ListeningMode = _settings.ListeningMode;
+            copy.ModelTier = _settings.ModelTier;
+            copy.SoundCuesEnabled = _settings.SoundCuesEnabled;
+            copy.ClickThroughIdle = _settings.ClickThroughIdle;
+            copy.ExcludeFromCapture = _settings.ExcludeFromCapture;
+            copy.HotkeyMods = _settings.HotkeyMods;
+            copy.HotkeyVk = _settings.HotkeyVk;
+            copy.TypeHotkeyMods = _settings.TypeHotkeyMods;
+            copy.TypeHotkeyVk = _settings.TypeHotkeyVk;
+            copy.AnswerAutoHideSec = _settings.AnswerAutoHideSec;
+            copy.DialogTimeoutSec = _settings.DialogTimeoutSec;
+            copy.OnboardingSeen = _settings.OnboardingSeen;
+            copy.LocalAsrMode = _settings.LocalAsrMode;
+            copy.LocalPythonPath = _settings.LocalPythonPath;
+            copy.EnableLiveStreaming = _settings.EnableLiveStreaming;
+            copy.EnableScreenOverlay = _settings.EnableScreenOverlay;
+            copy.EnableLiveBrainWs = _settings.EnableLiveBrainWs;
+            copy.ActiveProviderStrategy = _settings.ActiveProviderStrategy;
+            copy.EnableClaudeCliBridge = _settings.EnableClaudeCliBridge;
+            copy.EnableCodexCliBridge = _settings.EnableCodexCliBridge;
+            copy.EnableAutoUpdateCheck = _settings.EnableAutoUpdateCheck;
+            copy.UpdateManifestUrl = _settings.UpdateManifestUrl;
+            copy.GitHubRepoSlug = _settings.GitHubRepoSlug;
+            copy.PreferredSmartModel = _settings.PreferredSmartModel;
+            copy.PreferredFastModel = _settings.PreferredFastModel;
+            return copy;
+        }
+
+        private void OnSpeechStarted()
+        {
+            if (_exiting || _disposed) return;
+
+            ulong now = NativeMethods.GetTickCount64();
+            lock (_liveAsrLock)
+            {
+                _lastSpeechStartTickMs = now;
+            }
+
+            SyncSoftVadPreFilter();
+            SyncLiveStreamingRecorderFlag();
+            if (_liveAsr != null && _liveAsr.IsEnabled && !_liveAsr.IsConnected && !_userMuted)
+            {
+                TryEnsureLiveAsrStartedThrottled();
+            }
+
+            // Freeze active dialog clock immediately on speech onset & keep recorder DialogActiveMode synced
+            bool convOpen = SyncDialogStateAndRecorderMode();
+
+            bool localAsrReady = (_localAsr != null && _localAsr.IsReady);
+            bool isExplicitPtt = string.Equals(_listeningMode, UserSettings.ModePushToTalk, StringComparison.OrdinalIgnoreCase);
+            if (!localAsrReady || isExplicitPtt || convOpen)
+            {
+                try { _client.PreWarmConnectionAsync(1); } catch { }
+            }
+
+            long prev = Interlocked.Read(ref _lastHeadphoneCheckTickMs);
+            if (prev <= 0 || now < (ulong)prev || (now - (ulong)prev) >= 10000UL)
+            {
+                Interlocked.Exchange(ref _lastHeadphoneCheckTickMs, (long)now);
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    if (_exiting || _disposed) return;
+                    try
+                    {
+                        bool hp = NativeMethods.IsHeadphonesRenderEndpoint();
+                        _recorder.SetHeadphonesMode(hp);
+                    }
+                    catch { }
+                });
+            }
+        }
+
+        private void OnSpeechEnded()
+        {
+            if (_exiting || _disposed) return;
+            SyncDialogStateAndRecorderMode();
+            SyncLiveStreamingRecorderFlag();
+            if (_liveAsr != null && _liveAsr.IsEnabled && _liveAsr.IsConnected && !_userMuted)
+            {
+                try { _liveAsr.NotifySpeechEnded(); } catch { }
+            }
+        }
+
+        private void SyncLiveStreamingRecorderFlag()
+        {
+            try
+            {
+                bool active = (_liveAsr != null && _liveAsr.IsEnabled && _liveAsr.IsConnected && !_userMuted);
+                if (_recorder != null && _recorder.StreamingAsrActive != active)
+                {
+                    _recorder.StreamingAsrActive = active;
+                }
+            }
+            catch { }
+        }
+
+        private void StopLiveAsrSessionSafe()
+        {
+            CancelHeldWavFallback("stop_live_asr");
+            try
+            {
+                if (_recorder != null) _recorder.StreamingAsrActive = false;
+            }
+            catch { }
+            try
+            {
+                if (_liveAsr != null) _liveAsr.StopSession();
+            }
+            catch { }
+        }
+
+        private void TryEnsureLiveAsrStartedThrottled()
+        {
+            if (_exiting || _disposed || _userMuted || _liveAsr == null || !_liveAsr.IsEnabled || _liveAsr.IsConnected)
+            {
+                return;
+            }
+
+            ulong now = NativeMethods.GetTickCount64();
+            lock (_liveAsrLock)
+            {
+                if (_lastLiveAsrStartAttemptTickMs > 0UL &&
+                    now >= _lastLiveAsrStartAttemptTickMs &&
+                    (now - _lastLiveAsrStartAttemptTickMs) < LiveAsrReconnectThrottleMs)
+                {
+                    return;
+                }
+                _lastLiveAsrStartAttemptTickMs = now;
+            }
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                if (_exiting || _disposed || _userMuted || _liveAsr == null || !_liveAsr.IsEnabled || _liveAsr.IsConnected)
+                {
+                    return;
+                }
+                try
+                {
+                    string apiKey = ProviderVault.GetPrimaryGeminiKey();
+                    if (string.IsNullOrEmpty(apiKey))
+                    {
+                        apiKey = GeminiClient.LoadApiKey();
+                    }
+                    if (!string.IsNullOrEmpty(apiKey))
+                    {
+                        _liveAsr.StartSessionAsync(apiKey);
+                    }
+                    else
+                    {
+                        PromoteLocalAsrToAutoWhisperIfNeeded("no_gemini_key_for_live_asr");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    TrayLogger.Log("LIVE_ASR_START_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+                }
+            });
+        }
+
+        private void OnRawPcmChunkCaptured(byte[] pcm16kMono, int lengthBytes, bool isSpeechChunk, bool isDialogOrTaskActive)
+        {
+            if (_exiting || _disposed || _userMuted || _liveAsr == null || !_liveAsr.IsEnabled)
+            {
+                return;
+            }
+            if (pcm16kMono == null || lengthBytes <= 0)
+            {
+                return;
+            }
+
+            bool connected = _liveAsr.IsConnected;
+            if (_recorder.StreamingAsrActive != connected)
+            {
+                _recorder.StreamingAsrActive = connected;
+            }
+
+            if (!connected && (isSpeechChunk || isDialogOrTaskActive))
+            {
+                TryEnsureLiveAsrStartedThrottled();
+            }
+
+            // C2 FIX: ALWAYS forward PushPcmChunk even when !IsConnected so LiveStreamingAsr buffers
+            // pre-roll speech and wakes immediately from idle close (_waitForSpeechBeforeReconnect).
+            try
+            {
+                _liveAsr.PushPcmChunk(pcm16kMono, lengthBytes, isSpeechChunk);
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("LIVE_ASR_PUSH_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+            }
+        }
+
+        private void OnLiveAsrServerVadChanged(bool speechActive)
+        {
+            if (_exiting || _disposed) return;
+            SyncLiveStreamingRecorderFlag();
+            if (speechActive)
+            {
+                ulong now = NativeMethods.GetTickCount64();
+                lock (_liveAsrLock)
+                {
+                    if (_lastSpeechStartTickMs == 0UL || now > _lastSpeechStartTickMs + 300UL)
+                    {
+                        _lastSpeechStartTickMs = now;
+                    }
+                }
+            }
+        }
+
+        private void TriggerSpeculativePreWarmCapture()
+        {
+            if (_exiting || _disposed || _isTaskExecuting) return;
+
+            ulong now = NativeMethods.GetTickCount64();
+            lock (_liveAsrLock)
+            {
+                if (_lastSpecPreWarmTickMs > 0UL &&
+                    now >= _lastSpecPreWarmTickMs &&
+                    (now - _lastSpecPreWarmTickMs) < LiveAsrSpecPreWarmThrottleMs)
+                {
+                    return;
+                }
+                _lastSpecPreWarmTickMs = now;
+            }
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                if (_exiting || _disposed || _isTaskExecuting) return;
+                try
+                {
+                    ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+                    ScreenAndUia.WarmUpOcrAsync();
+                    ScreenAndUia.GetForegroundProcessAndTitle();
+                    ScreenAndUia.GetTaskbarAppsSummary(180);
+                    _client.PreWarmConnectionAsync(1);
+                }
+                catch { }
+            });
+        }
+
+        private void MarkLiveControlActed(ulong nowTickMs)
+        {
+            HeldWavFallback toCancel;
+            lock (_liveAsrLock)
+            {
+                _lastLiveControlTickMs = nowTickMs;
+                _lastLiveControlConsumedByWav = false;
+                toCancel = _heldWavFallback;
+                _heldWavFallback = null;
+            }
+            DisposeCancelledHeldWav(toCancel, "live_control");
+        }
+
+        private void MarkLiveUtteranceDispatched(ulong nowTickMs)
+        {
+            HeldWavFallback toCancel;
+            lock (_liveAsrLock)
+            {
+                _lastLiveFinalTickMs = nowTickMs;
+                _lastLiveFinalConsumedByWav = false;
+                toCancel = _heldWavFallback;
+                _heldWavFallback = null;
+            }
+            DisposeCancelledHeldWav(toCancel, "live_final");
+        }
+
+        private void CancelHeldWavFallback(string reason)
+        {
+            HeldWavFallback toCancel;
+            lock (_liveAsrLock)
+            {
+                toCancel = _heldWavFallback;
+                _heldWavFallback = null;
+            }
+            DisposeCancelledHeldWav(toCancel, reason);
+        }
+
+        private static void DisposeCancelledHeldWav(HeldWavFallback held, string reason)
+        {
+            if (held == null) return;
+            if (Interlocked.Exchange(ref held.Completed, 1) == 0)
+            {
+                try { if (held.Timer != null) held.Timer.Dispose(); } catch { }
+                TrayLogger.Log(string.Format(
+                    "WAV_GRACE_CANCELLED reason={0} wav_bytes={1}",
+                    reason ?? "unknown",
+                    held.WavBytes != null ? held.WavBytes.Length : 0));
+            }
+        }
+
+        private void HoldWavForLiveAsrGrace(byte[] wavBytes, RecordedUtteranceMeta safeMeta, bool isExplicitPtt)
+        {
+            ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+            IntPtr capturedHwnd = ScreenAndUia.LastExternalHwnd;
+
+            var item = new HeldWavFallback
+            {
+                WavBytes = wavBytes,
+                Meta = safeMeta,
+                IsExplicitPtt = isExplicitPtt,
+                TargetHwnd = capturedHwnd,
+                Completed = 0
+            };
+
+            var timer = new System.Threading.Timer(OnHeldWavGraceTimerFired, item, Timeout.Infinite, Timeout.Infinite);
+            item.Timer = timer;
+
+            HeldWavFallback prev = null;
+            bool alreadyHandledByLive = false;
+            ulong now = NativeMethods.GetTickCount64();
+            ulong wavStart = (safeMeta != null) ? safeMeta.StartTickMs : 0UL;
+            ulong wavEnd = (safeMeta != null) ? safeMeta.EndTickMs : now;
+
+            lock (_liveAsrLock)
+            {
+                if (ShouldDeduplicateLiveVsWav(_lastLiveFinalTickMs, wavStart, wavEnd, now, _lastLiveFinalConsumedByWav))
+                {
+                    _lastLiveFinalConsumedByWav = true;
+                    alreadyHandledByLive = true;
+                }
+                else if (ShouldDeduplicateLiveVsWav(_lastLiveControlTickMs, wavStart, wavEnd, now, _lastLiveControlConsumedByWav))
+                {
+                    _lastLiveControlConsumedByWav = true;
+                    alreadyHandledByLive = true;
+                }
+                else
+                {
+                    prev = _heldWavFallback;
+                    _heldWavFallback = item;
+                }
+            }
+
+            if (alreadyHandledByLive)
+            {
+                Interlocked.Exchange(ref item.Completed, 1);
+                try { timer.Dispose(); } catch { }
+                TrayLogger.Log("WAV_DEDUP_LIVE_ASR wav_bytes=" + wavBytes.Length + " voiced_ms=" + safeMeta.VoicedMs);
+                return;
+            }
+
+            // If an older WAV was still pending when a new utterance arrived:
+            // while LiveStreamingAsr is connected & actively streaming partial speech, coalesce into the new held item
+            // instead of firing a premature REST ASR call on a sentence shard!
+            if (prev != null && Interlocked.Exchange(ref prev.Completed, 1) == 0)
+            {
+                try { if (prev.Timer != null) prev.Timer.Dispose(); } catch { }
+                bool liveActivePartial = (_liveAsr != null && _liveAsr.IsEnabled && _liveAsr.IsConnected && _liveAsr.HasActivePartialSpeech);
+                if (liveActivePartial && !TryConsumeWavDuplicateOfLiveAsr(prev.Meta))
+                {
+                    byte[] mergedHeld = CoalesceWavClips(prev.WavBytes, item.WavBytes, AsrCoalesceSilenceMs, AsrCoalesceMaxPcmBytes);
+                    if (mergedHeld != null)
+                    {
+                        item.WavBytes = mergedHeld;
+                        if (prev.Meta != null && item.Meta != null)
+                        {
+                            item.Meta.VoicedMs += prev.Meta.VoicedMs;
+                            if (prev.Meta.StartTickMs > 0UL && (item.Meta.StartTickMs == 0UL || prev.Meta.StartTickMs < item.Meta.StartTickMs))
+                            {
+                                item.Meta.StartTickMs = prev.Meta.StartTickMs;
+                            }
+                            if (prev.Meta.PeakBandRms > item.Meta.PeakBandRms)
+                            {
+                                item.Meta.PeakBandRms = prev.Meta.PeakBandRms;
+                            }
+                        }
+                        TrayLogger.Log("WAV_GRACE_COALESCED_ACTIVE_PARTIAL wav_bytes=" + item.WavBytes.Length);
+                    }
+                }
+                else
+                {
+                    HeldWavFallback flushPrev = prev;
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        if (_exiting || _disposed || _userMuted) return;
+                        if (TryConsumeWavDuplicateOfLiveAsr(flushPrev.Meta)) return;
+                        DispatchWavUtteranceNow(flushPrev.WavBytes, flushPrev.Meta, flushPrev.IsExplicitPtt, flushPrev.TargetHwnd);
+                    });
+                }
+            }
+
+            if (Interlocked.CompareExchange(ref item.Completed, 0, 0) == 0)
+            {
+                try
+                {
+                    timer.Change(LiveAsrWavGraceMs, Timeout.Infinite);
+                    TrayLogger.Log("WAV_GRACE_HOLD ms=" + LiveAsrWavGraceMs + " wav_bytes=" + item.WavBytes.Length);
+                }
+                catch
+                {
+                    if (Interlocked.Exchange(ref item.Completed, 1) == 0)
+                    {
+                        try { timer.Dispose(); } catch { }
+                        DispatchWavUtteranceNow(item.WavBytes, item.Meta, isExplicitPtt, capturedHwnd);
+                    }
+                }
+            }
+        }
+
+        private void OnHeldWavGraceTimerFired(object state)
+        {
+            var item = state as HeldWavFallback;
+            if (item == null) return;
+            if (Interlocked.CompareExchange(ref item.Completed, 0, 0) != 0) return;
+
+            // v11 S20(1): While LiveStreamingAsr is connected and actively receiving partial speech,
+            // hold/defer WAV fallback cleanly so Live final finishes without wasted REST ASR calls!
+            bool liveConnected = (_liveAsr != null && _liveAsr.IsEnabled && _liveAsr.IsConnected);
+            bool hasActivePartial = (liveConnected && _liveAsr.HasActivePartialSpeech);
+
+            lock (_liveAsrLock)
+            {
+                if (!object.ReferenceEquals(_heldWavFallback, item)) return;
+                if (Interlocked.CompareExchange(ref item.Completed, 0, 0) != 0) return;
+
+                if (!_exiting && !_disposed &&
+                    ShouldDeferWavFallbackForLivePartial(liveConnected, hasActivePartial, item.DeferredMs))
+                {
+                    item.DeferredMs += LiveAsrActivePartialDeferStepMs;
+                    try
+                    {
+                        if (item.Timer != null)
+                        {
+                            item.Timer.Change(LiveAsrActivePartialDeferStepMs, Timeout.Infinite);
+                            TrayLogger.Log(string.Format(
+                                "WAV_GRACE_DEFERRED_ACTIVE_PARTIAL deferred_ms={0} wav_bytes={1}",
+                                item.DeferredMs,
+                                item.WavBytes != null ? item.WavBytes.Length : 0));
+                            return;
+                        }
+                    }
+                    catch { }
+                }
+
+                if (Interlocked.Exchange(ref item.Completed, 1) != 0) return;
+                _heldWavFallback = null;
+            }
+
+            try { if (item.Timer != null) item.Timer.Dispose(); } catch { }
+
+            if (_exiting || _disposed) return;
+            if (_userMuted && !item.IsExplicitPtt) return;
+
+            if (TryConsumeWavDuplicateOfLiveAsr(item.Meta))
+            {
+                TrayLogger.Log("WAV_DEDUP_LIVE_ASR_AFTER_GRACE wav_bytes=" + (item.WavBytes != null ? item.WavBytes.Length : 0));
+                return;
+            }
+
+            TrayLogger.Log(string.Format(
+                "WAV_GRACE_FALLBACK_DISPATCH grace_ms={0} deferred_ms={1} wav_bytes={2}",
+                LiveAsrWavGraceMs,
+                item.DeferredMs,
+                item.WavBytes != null ? item.WavBytes.Length : 0));
+            DispatchWavUtteranceNow(item.WavBytes, item.Meta, item.IsExplicitPtt, item.TargetHwnd);
+        }
+
+        private bool TryConsumeWavDuplicateOfLiveAsr(RecordedUtteranceMeta safeMeta)
+        {
+            ulong now = NativeMethods.GetTickCount64();
+            ulong wavStart = (safeMeta != null) ? safeMeta.StartTickMs : 0UL;
+            ulong wavEnd = (safeMeta != null) ? safeMeta.EndTickMs : now;
+
+            lock (_liveAsrLock)
+            {
+                if (ShouldDeduplicateLiveVsWav(_lastLiveFinalTickMs, wavStart, wavEnd, now, _lastLiveFinalConsumedByWav))
+                {
+                    _lastLiveFinalConsumedByWav = true;
+                    return true;
+                }
+                if (ShouldDeduplicateLiveVsWav(_lastLiveControlTickMs, wavStart, wavEnd, now, _lastLiveControlConsumedByWav))
+                {
+                    _lastLiveControlConsumedByWav = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void RecordWavUtteranceDispatched()
+        {
+            ulong now = NativeMethods.GetTickCount64();
+            lock (_liveAsrLock)
+            {
+                _lastWavDispatchTickMs = now;
+                _lastWavConsumedByLive = false;
+            }
+        }
+
+        private bool TryConsumeLateLiveFinalDuplicate(ulong nowTickMs)
+        {
+            lock (_liveAsrLock)
+            {
+                if (_lastLiveControlTickMs > 0UL &&
+                    nowTickMs >= _lastLiveControlTickMs &&
+                    (nowTickMs - _lastLiveControlTickMs) <= 1800UL &&
+                    _lastSpeechStartTickMs <= _lastLiveControlTickMs)
+                {
+                    return true;
+                }
+
+                if (ShouldSuppressLateLiveFinalAfterWav(_lastWavDispatchTickMs, _lastSpeechStartTickMs, nowTickMs, _lastWavConsumedByLive))
+                {
+                    _lastWavConsumedByLive = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void OnLiveAsrInterimTranscript(string partial)
+        {
+            if (_exiting || _disposed || _userMuted) return;
+
+            SyncLiveStreamingRecorderFlag();
+            string text = (partial ?? "").Trim();
+            if (string.IsNullOrEmpty(text))
+            {
+                SafeBeginInvoke(delegate
+                {
+                    if (!_exiting && !_disposed) _capsule.SetLivePartialTranscript("");
+                });
+                return;
+            }
+
+            if (VoicePolicy.IsPromptEchoOrTimestampHallucination(text))
+            {
+                return;
+            }
+
+            ulong now = NativeMethods.GetTickCount64();
+            bool readingActive = DesktopOps.IsReadingScrollActive;
+            bool taskActive = _isTaskExecuting || IsTaskRunning();
+
+            // (a) Active reading-scroll or active task -> instant (<150ms) scroll control or Stop!
+            if (readingActive)
+            {
+                string scrollText = text;
+                string strippedScroll;
+                if (VoicePolicy.TryStripWakeWord(scrollText, out strippedScroll) && !string.IsNullOrWhiteSpace(strippedScroll))
+                {
+                    scrollText = strippedScroll.Trim();
+                }
+                string trailingCheck;
+                bool hasTrailing = VoicePolicy.TrySplitStopAndCommand(scrollText, out trailingCheck) && !string.IsNullOrWhiteSpace(trailingCheck);
+                string scrollAct;
+                if (!hasTrailing && VoicePolicy.TryParseLiveScrollControl(scrollText, out scrollAct))
+                {
+                    bool duplicateScroll = false;
+                    lock (_liveAsrLock)
+                    {
+                        if (string.Equals(_lastInterimScrollAct, scrollAct, StringComparison.OrdinalIgnoreCase) &&
+                            _lastInterimScrollTickMs > 0UL &&
+                            now >= _lastInterimScrollTickMs &&
+                            (now - _lastInterimScrollTickMs) < LiveInterimScrollDedupMs)
+                        {
+                            duplicateScroll = true;
+                        }
+                        else
+                        {
+                            _lastInterimScrollAct = scrollAct;
+                            _lastInterimScrollTickMs = now;
+                        }
+                    }
+
+                    if (!duplicateScroll)
+                    {
+                        string ctrlRes = DesktopOps.ControlReadingScroll(scrollAct);
+                        MarkLiveControlActed(now);
+                        string pulseLabel = FormatScrollControlPulseLabel(scrollAct, text);
+                        TrayLogger.Log(string.Format(
+                            "LIVE_INTERIM_SCROLL_CTRL action={0} res={1} text={2}",
+                            scrollAct,
+                            ctrlRes ?? "",
+                            SecurityPolicy.ScrubSpokenCredentialsForLog(text)));
+                        SafeBeginInvoke(delegate
+                        {
+                            if (_exiting || _disposed) return;
+                            _capsule.SetLivePartialTranscript("");
+                            _capsule.ShowSteeringPulse(pulseLabel);
+                        });
+                    }
+                    return;
+                }
+            }
+
+            if (taskActive)
+            {
+                string trailingCheck;
+                bool hasTrailing = VoicePolicy.TrySplitStopAndCommand(text, out trailingCheck) && !string.IsNullOrWhiteSpace(trailingCheck);
+                if (!hasTrailing && VoicePolicy.IsStopCommand(text))
+                {
+                    if (readingActive)
+                    {
+                        try { DesktopOps.ControlReadingScroll("stop"); } catch { }
+                    }
+                    CancelWorkTokenOnly();
+                    try { ScreenOverlayHost.HideReadingHud(); } catch { }
+                    _recorder.FastBargeInMode = false;
+                    MarkLiveControlActed(now);
+                    TrayLogger.Log("LIVE_INTERIM_INSTANT_STOP text=" + SecurityPolicy.ScrubSpokenCredentialsForLog(text));
+                    SafeBeginInvoke(delegate
+                    {
+                        if (_exiting || _disposed) return;
+                        _activeCommandText = "";
+                        _capsule.SetLivePartialTranscript("");
+                        _capsule.SetRecognizingPulse(false);
+                        if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
+                        {
+                            UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                        }
+                        else
+                        {
+                            UpdateUi(CapsuleState.Standby, "Остановлено · " + _capsule.HotkeyLabel);
+                        }
+                    });
+                    return;
+                }
+            }
+
+            // (b) Idle / dialog open (or wake word / PTT / SmartHandsFree): show calm live partial + speculatively pre-warm capture!
+            if (!taskActive)
+            {
+                bool convOpen = IsConversationWindowOpen();
+                bool isPtt = string.Equals(_listeningMode, UserSettings.ModePushToTalk, StringComparison.OrdinalIgnoreCase);
+                bool isSmartHandsFree = string.Equals(_listeningMode, UserSettings.ModeSmartHandsFree, StringComparison.OrdinalIgnoreCase);
+                string wakeStripped;
+                bool hasWake = VoicePolicy.TryStripWakeWord(text, out wakeStripped);
+
+                if (isPtt || isSmartHandsFree || convOpen || hasWake)
+                {
+                    string displayPartial = (hasWake && !string.IsNullOrWhiteSpace(wakeStripped)) ? wakeStripped.Trim() : text;
+                    SafeBeginInvoke(delegate
+                    {
+                        if (_exiting || _disposed || _isTaskExecuting) return;
+                        _capsule.SetLivePartialTranscript(displayPartial);
+                    });
+
+                    if (displayPartial.Length >= 4)
+                    {
+                        TriggerSpeculativePreWarmCapture();
+                    }
+                }
+            }
+        }
+
+        private void OnLiveAsrFinalTranscript(string finalText, string langCode, long latencyMs)
+        {
+            if (_exiting || _disposed || _userMuted) return;
+
+            SyncLiveStreamingRecorderFlag();
+            SafeBeginInvoke(delegate
+            {
+                if (!_exiting && !_disposed)
+                {
+                    _capsule.SetLivePartialTranscript("");
+                }
+            });
+
+            string raw = (finalText ?? "").Trim();
+            if (string.IsNullOrEmpty(raw)) return;
+
+            string norm = VoicePolicy.NormalizeNoisyRussianTranscript(raw);
+            if (string.IsNullOrWhiteSpace(norm)) return;
+            if (VoicePolicy.IsPromptEchoOrTimestampHallucination(norm)) return;
+
+            ulong now = NativeMethods.GetTickCount64();
+            if (TryConsumeLateLiveFinalDuplicate(now))
+            {
+                TrayLogger.Log("LIVE_ASR_FINAL_DEDUP_SKIPPED latency_ms=" + latencyMs + " text=" + SecurityPolicy.RedactIgnoredTranscriptForLog(norm));
+                return;
+            }
+
+            bool readingActive = DesktopOps.IsReadingScrollActive;
+            bool isTaskActive = _isTaskExecuting || IsTaskRunning();
+
+            // Branch A: Active reading scroll or active task -> live scroll control, instant stop, or mid-task steering!
+            if (readingActive || isTaskActive)
+            {
+                string taskNorm = norm;
+                string wakeStrippedTop;
+                bool hadWakeTop = VoicePolicy.TryStripWakeWord(taskNorm, out wakeStrippedTop);
+                if (hadWakeTop && !string.IsNullOrWhiteSpace(wakeStrippedTop))
+                {
+                    taskNorm = wakeStrippedTop.Trim();
+                }
+
+                string trailingCmd;
+                bool hasCompoundStopAndCmd = VoicePolicy.TrySplitStopAndCommand(taskNorm, out trailingCmd) && !string.IsNullOrWhiteSpace(trailingCmd);
+
+                string scrollAct;
+                if (!hasCompoundStopAndCmd && readingActive && VoicePolicy.TryParseLiveScrollControl(taskNorm, out scrollAct))
+                {
+                    MarkLiveUtteranceDispatched(now);
+                    string ctrlRes = DesktopOps.ControlReadingScroll(scrollAct);
+                    string pulseLabel = FormatScrollControlPulseLabel(scrollAct, taskNorm);
+                    TrayLogger.Log(string.Format(
+                        "LIVE_STEERING_SCROLL_CTRL src=live_ws action={0} res={1} latency_ms={2} text={3}",
+                        scrollAct,
+                        ctrlRes ?? "",
+                        latencyMs,
+                        SecurityPolicy.ScrubSpokenCredentialsForLog(taskNorm)));
+                    SafeBeginInvoke(delegate
+                    {
+                        if (_exiting || _disposed) return;
+                        _capsule.ShowSteeringPulse(pulseLabel);
+                    });
+                    return;
+                }
+
+                if (!hasCompoundStopAndCmd && VoicePolicy.IsStopCommand(taskNorm))
+                {
+                    MarkLiveUtteranceDispatched(now);
+                    if (readingActive)
+                    {
+                        try { DesktopOps.ControlReadingScroll("stop"); } catch { }
+                    }
+                    CancelWorkTokenOnly();
+                    try { ScreenOverlayHost.HideReadingHud(); } catch { }
+                    _recorder.FastBargeInMode = false;
+                    TrayLogger.Log("LIVE_ASR_STOP latency_ms=" + latencyMs + " text=" + SecurityPolicy.ScrubSpokenCredentialsForLog(taskNorm));
+                    SafeBeginInvoke(delegate
+                    {
+                        if (_exiting || _disposed) return;
+                        _activeCommandText = "";
+                        _capsule.SetRecognizingPulse(false);
+                        if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
+                        {
+                            UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                        }
+                        else
+                        {
+                            UpdateUi(CapsuleState.Standby, "Остановлено · " + _capsule.HotkeyLabel);
+                        }
+                    });
+                    return;
+                }
+
+                string cleanHeard = hasCompoundStopAndCmd ? trailingCmd.Trim() : taskNorm;
+                bool hadWakeInTask = hadWakeTop;
+                if (string.IsNullOrEmpty(cleanHeard)) return;
+
+                string activeCmd = _activeCommandText ?? "";
+                bool isSteeringPhrase = !hasCompoundStopAndCmd && VoicePolicy.LooksLikeMidTaskSteering(cleanHeard);
+                bool stillSameActiveTask = _isTaskExecuting && IsTaskRunning();
+
+                if (!isSteeringPhrase && !hasCompoundStopAndCmd && VoicePolicy.IsLikelyAmbientNoiseTranscript(cleanHeard, true))
+                {
+                    return;
+                }
+                if (!isSteeringPhrase && VoicePolicy.IsProfanityWithoutAction(cleanHeard, stillSameActiveTask))
+                {
+                    return;
+                }
+
+                // v11 S20(2): ONLY drop repeated phrases as acoustic echo within <2500ms of actual TTS output!
+                // When TTS is off (or >=2500ms after TTS), repeating a command during a failed task is urgent user steering.
+                ulong lastTtsTick = (ulong)Interlocked.Read(ref _lastTtsEndTickMs);
+                if (ShouldDropRepeatedPhraseAsEcho(cleanHeard, activeCmd, stillSameActiveTask, lastTtsTick, now))
+                {
+                    TrayLogger.Log("LIVE_ASR_BARGE_ECHO_DROPPED text=" + SecurityPolicy.RedactIgnoredTranscriptForLog(cleanHeard));
+                    return;
+                }
+                bool isUrgentRepeatSteering = stillSameActiveTask &&
+                                              !hasCompoundStopAndCmd &&
+                                              !string.IsNullOrEmpty(activeCmd) &&
+                                              ComputeTextSimilarity(cleanHeard, activeCmd) >= BargeInEchoThreshold;
+
+                if (stillSameActiveTask && !hasCompoundStopAndCmd && VoicePolicy.IsPureCancellationNotSteering(cleanHeard))
+                {
+                    MarkLiveUtteranceDispatched(now);
+                    if (readingActive)
+                    {
+                        try { DesktopOps.ControlReadingScroll("stop"); } catch { }
+                    }
+                    CancelWorkTokenOnly();
+                    try { ScreenOverlayHost.HideReadingHud(); } catch { }
+                    _recorder.FastBargeInMode = false;
+                    TrayLogger.Log("LIVE_ASR_PURE_CANCEL latency_ms=" + latencyMs + " text=" + SecurityPolicy.ScrubSpokenCredentialsForLog(cleanHeard));
+                    SafeBeginInvoke(delegate
+                    {
+                        if (_exiting || _disposed) return;
+                        _activeCommandText = "";
+                        _capsule.SetRecognizingPulse(false);
+                        if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
+                        {
+                            UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                        }
+                        else
+                        {
+                            UpdateUi(CapsuleState.Standby, "Остановлено · " + _capsule.HotkeyLabel);
+                        }
+                    });
+                    return;
+                }
+
+                // True live mid-task voice steering: inject directly into running engine WITHOUT cancelling!
+                if (stillSameActiveTask &&
+                    !hasCompoundStopAndCmd &&
+                    !VoicePolicy.IsPureCancellationNotSteering(cleanHeard) &&
+                    (isSteeringPhrase || isUrgentRepeatSteering || ShouldWrapBargeInRefinement(cleanHeard, activeCmd, stillSameActiveTask, _engine)))
+                {
+                    MarkLiveUtteranceDispatched(now);
+                    MarkConversationCommand();
+                    _engine.InjectLiveSteering(cleanHeard);
+                    TrayLogger.Log(string.Format(
+                        "LIVE_STEERING_INJECTED src=live_ws latency_ms={0} lang={1} text={2}",
+                        latencyMs,
+                        langCode ?? "",
+                        SecurityPolicy.ScrubSpokenCredentialsForLog(cleanHeard)));
+                    SafeBeginInvoke(delegate
+                    {
+                        if (_exiting || _disposed) return;
+                        _capsule.ShowSteeringPulse(cleanHeard);
+                    });
+                    return;
+                }
+
+                // Unrelated new command or compound "Стоп, <cmd>" during active task
+                bool isPttModeInTask = string.Equals(_listeningMode, UserSettings.ModePushToTalk, StringComparison.OrdinalIgnoreCase);
+                if (!hasCompoundStopAndCmd &&
+                    !hadWakeInTask &&
+                    !isPttModeInTask &&
+                    IsWakeWordRequired(IsConversationWindowOpen()))
+                {
+                    TrayLogger.Log("LIVE_ASR_TASK_WAKE_REQUIRED_DROPPED text=" + SecurityPolicy.RedactIgnoredTranscriptForLog(cleanHeard));
+                    return;
+                }
+                if (!hasCompoundStopAndCmd &&
+                    !hadWakeInTask &&
+                    !VoicePolicy.IsActionableCommand(cleanHeard) &&
+                    !VoicePolicy.LooksLikeDirectAssistantUtterance(cleanHeard))
+                {
+                    return;
+                }
+
+                MarkLiveUtteranceDispatched(now);
+                if (readingActive)
+                {
+                    try { DesktopOps.ControlReadingScroll("stop"); } catch { }
+                }
+                if (stillSameActiveTask)
+                {
+                    CancelWorkTokenOnly();
+                }
+                TrayLogger.Log(string.Format(
+                    "LIVE_ASR_NEW_TASK_BARGEIN latency_ms={0} lang={1} text={2}",
+                    latencyMs,
+                    langCode ?? "",
+                    SecurityPolicy.ScrubSpokenCredentialsForLog(cleanHeard)));
+                SafeBeginInvoke(delegate
+                {
+                    if (_exiting || _disposed) return;
+                    _capsule.SetRecognizingPulse(false);
+                    ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+                    ClearPendingAsrQueue();
+                    RunAgentAsync(cleanHeard, null, false, null);
+                });
+                return;
+            }
+
+            // Branch B: Idle / dialog open -> WakeWord & Directness gate -> RunAgentAsync directly!
+            bool convOpen = IsConversationWindowOpen();
+            bool wakeReq = IsWakeWordRequired(convOpen);
+            bool isPtt = string.Equals(_listeningMode, UserSettings.ModePushToTalk, StringComparison.OrdinalIgnoreCase);
+
+            string strippedCmd;
+            bool hadWake = VoicePolicy.TryStripWakeWord(norm, out strippedCmd);
+            if (wakeReq && !isPtt)
+            {
+                if (!hadWake)
+                {
+                    return;
+                }
+            }
+
+            if (hadWake && string.IsNullOrWhiteSpace(strippedCmd))
+            {
+                MarkLiveUtteranceDispatched(now);
+                ClearBgApiErrorStreak();
+                MarkConversationCommand();
+                TrayLogger.Log("LIVE_ASR_WAKE_ONLY latency_ms=" + latencyMs);
+                bool isSmartHandsFree = string.Equals(_listeningMode, UserSettings.ModeSmartHandsFree, StringComparison.OrdinalIgnoreCase);
+                SafeBeginInvoke(delegate
+                {
+                    if (_exiting || _disposed) return;
+                    _capsule.SetRecognizingPulse(false);
+                    PlayCue(MB_OK);
+                    if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
+                    {
+                        UpdateUi(CapsuleState.Listening, isSmartHandsFree ? "Слушаю вас" : GetListeningDetailText());
+                    }
+                    else
+                    {
+                        UpdateUi(CapsuleState.Standby, "Готов · " + _capsule.HotkeyLabel);
+                    }
+                });
+                return;
+            }
+
+            string cleanCmd = (hadWake && !string.IsNullOrWhiteSpace(strippedCmd)) ? strippedCmd.Trim() : norm;
+            if (string.IsNullOrEmpty(cleanCmd)) return;
+
+            if (VoicePolicy.IsStopCommand(cleanCmd))
+            {
+                return;
+            }
+            if (!isPtt && VoicePolicy.IsLikelyAmbientNoiseTranscript(cleanCmd, convOpen))
+            {
+                return;
+            }
+            if (VoicePolicy.IsProfanityWithoutAction(cleanCmd))
+            {
+                return;
+            }
+            if (!isPtt && !hadWake && !convOpen && !VoicePolicy.LooksLikeDirectAssistantUtterance(cleanCmd))
+            {
+                return;
+            }
+
+            string lastCompleted;
+            ulong lastCompletedTick;
+            lock (_lastCmdLock)
+            {
+                lastCompleted = _lastCompletedCommand;
+                lastCompletedTick = _lastCompletedTickMs;
+            }
+            if (lastCompletedTick > 0UL &&
+                now >= lastCompletedTick &&
+                (now - lastCompletedTick) < 2500UL &&
+                !string.IsNullOrEmpty(lastCompleted) &&
+                ComputeTextSimilarity(cleanCmd, lastCompleted) >= BargeInEchoThreshold)
+            {
+                TrayLogger.Log("LIVE_ASR_DUP_COMPLETED_DROPPED text=" + SecurityPolicy.RedactIgnoredTranscriptForLog(cleanCmd));
+                return;
+            }
+
+            MarkLiveUtteranceDispatched(now);
+            TrayLogger.Log(string.Format(
+                "LIVE_ASR_FINAL_DISPATCH latency_ms={0} lang={1} wake={2} conv={3} text={4}",
+                latencyMs,
+                langCode ?? "",
+                hadWake,
+                convOpen,
+                SecurityPolicy.ScrubSpokenCredentialsForLog(cleanCmd)));
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                _capsule.SetLivePartialTranscript("");
+                _capsule.SetRecognizingPulse(false);
+                ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+                ClearPendingAsrQueue();
+                RunAgentAsync(cleanCmd, null, isPtt, null);
+            });
+        }
+
+        private static string FormatScrollControlPulseLabel(string scrollAction, string fallbackText)
+        {
+            if (string.Equals(scrollAction, "slower", StringComparison.OrdinalIgnoreCase)) return "медленнее";
+            if (string.Equals(scrollAction, "faster", StringComparison.OrdinalIgnoreCase)) return "быстрее";
+            if (string.Equals(scrollAction, "pause", StringComparison.OrdinalIgnoreCase)) return "пауза";
+            if (string.Equals(scrollAction, "resume", StringComparison.OrdinalIgnoreCase)) return "продолжаю";
+            if (string.Equals(scrollAction, "reverse_up", StringComparison.OrdinalIgnoreCase)) return "вверх";
+            if (string.Equals(scrollAction, "reverse_down", StringComparison.OrdinalIgnoreCase)) return "вниз";
+            if (string.Equals(scrollAction, "stop", StringComparison.OrdinalIgnoreCase)) return "стоп прокрутки";
+            return (fallbackText ?? "").Trim();
+        }
+
+        private void OnDefaultCaptureDeviceChanged()
+        {
+            if (_exiting || _disposed) return;
+            if (_userMuted || !_handsFreeEnabled || !_recorder.IsRecording)
+            {
+                TrayLogger.Log(string.Format(
+                    "AUDIO_CAPTURE_DEVICE_CHANGED ignored user_muted={0} hands_free={1} recording={2}",
+                    _userMuted,
+                    _handsFreeEnabled,
+                    _recorder.IsRecording));
+                return;
+            }
+
+            TrayLogger.Log("AUDIO_CAPTURE_DEVICE_CHANGED -> requesting reconnect");
+            try { _recorder.RequestReconnect(); } catch { }
+        }
+
+        private void OnDefaultRenderDeviceChanged()
+        {
+            if (_exiting || _disposed) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                if (_exiting || _disposed) return;
+                try
+                {
+                    bool hp = NativeMethods.IsHeadphonesRenderEndpoint();
+                    Interlocked.Exchange(ref _lastHeadphoneCheckTickMs, (long)NativeMethods.GetTickCount64());
+                    _recorder.SetHeadphonesMode(hp);
+                }
+                catch { }
+            });
+        }
+
+        private void OnDeadMicDetected(string info)
+        {
+            if (_exiting || _disposed) return;
+            string safeInfo = (info ?? "").Trim();
+            TrayLogger.Log("MIC_DEAD_DETECTED: " + SecurityPolicy.ScrubSecretsForLog(safeInfo));
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                string msg = ErrorHumanizer.HumanizeDeadMic(safeInfo);
+                _capsule.ShowAnswer(msg, "", AnswerCardSeverity.Warning);
+            });
+        }
+
+        private void OnSpeakerActivityChanged(bool active)
+        {
+            if (_exiting || _disposed) return;
+            try
+            {
+                _recorder.SetSpeakerActive(active);
+            }
+            catch { }
+        }
+
+        private void OnRecorderError(string err)
+        {
+            TrayLogger.Log("MIC_ERR: " + SecurityPolicy.ScrubSecretsForLog(err ?? ""));
+            if (_exiting || _disposed) return;
+
+            if (_handsFreeEnabled && !_userMuted)
+            {
+                int attempt = Interlocked.Increment(ref _micReconnectAttempt);
+                if (attempt <= MaxMicReconnectAttempts)
+                {
+                    int delayMs = (attempt == 1) ? 1500 : ((attempt == 2) ? 3000 : 5000);
+                    TrayLogger.Log(string.Format("MIC_AUTO_RECONNECT attempt={0}/{1} delay_ms={2}", attempt, MaxMicReconnectAttempts, delayMs));
+                    SafeBeginInvoke(delegate
+                    {
+                        if (_exiting || _disposed || _userMuted) return;
+                        _capsule.UpdateAudioLevel(0.0);
+                        UpdateUi(CapsuleState.Retrying, "Переподключение микрофона (" + attempt + "/" + MaxMicReconnectAttempts + ")…");
+                    });
+
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        if (_disposeEvent.WaitOne(delayMs)) return;
+                        if (_exiting || _disposed || _userMuted || !_handsFreeEnabled) return;
+                        SafeBeginInvoke(delegate
+                        {
+                            if (_exiting || _disposed || _userMuted || !_handsFreeEnabled) return;
+                            if (_recorder.IsRecording)
+                            {
+                                _recorder.RequestReconnect();
+                                UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                            }
+                            else
+                            {
+                                StartListening(true, "auto_reconnect");
+                            }
+                        });
+                    });
+                    return;
+                }
+            }
+
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                _capsule.UpdateAudioLevel(0.0);
+                PlayCue(MB_ICONHAND);
+                string humanErr = FormatHumanMicError(err);
+                _capsule.ShowAnswer(humanErr, "", AnswerCardSeverity.Error);
+                if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
+                {
+                    UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                }
+                else
+                {
+                    if (!_handsFreeEnabled || _userMuted) _duckingMonitor.SetPaused(true);
+                    UpdateUi(CapsuleState.Error, Truncate(humanErr, 58));
+                }
+            });
+        }
+
+        private static string FormatHumanMicError(string err)
+        {
+            string trimmed = (err ?? "").Trim();
+            if (string.IsNullOrEmpty(trimmed) ||
+                trimmed.IndexOf("(код ", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                trimmed.IndexOf("waveIn", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                trimmed.IndexOf("MMSYSERR", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                trimmed.IndexOf("error:", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return ErrorHumanizer.HumanizeMicError(0, trimmed);
+            }
+            return trimmed;
+        }
+
+        private void OnDialogWindowTimerTick(object sender, EventArgs e)
+        {
+            if (_exiting || _disposed)
+            {
+                _dialogWindowTimer.Stop();
+                try { _recorder.DialogActiveMode = false; } catch { }
+                return;
+            }
+
+            bool isWakeWordMode = string.Equals(_listeningMode, UserSettings.ModeWakeWord, StringComparison.OrdinalIgnoreCase);
+            bool isPttMode = string.Equals(_listeningMode, UserSettings.ModePushToTalk, StringComparison.OrdinalIgnoreCase);
+
+            // GetConversationWindowRemainingSeconds enforces the Dialog Freeze/Hold Invariant:
+            // while _recorder.IsSpeechActive || _isAsrPreGateRunning || _isTaskExecuting,
+            // remaining seconds stay frozen (>= 5s floor) and NEVER decrement or expire mid-turn.
+            int remSec = GetConversationWindowRemainingSeconds();
+            bool convOpen = (remSec > 0);
+
+            if (!isWakeWordMode)
+            {
+                _capsule.SetWakeDialogCountdown(0);
+                _capsule.SetWakeDialogHint(false);
+                if (!convOpen || isPttMode)
+                {
+                    _dialogWindowTimer.Stop();
+                    try { _recorder.DialogActiveMode = false; } catch { }
+                }
+                else
+                {
+                    try { _recorder.DialogActiveMode = true; } catch { }
+                }
+                return;
+            }
+
+            if (!convOpen)
+            {
+                _dialogWindowTimer.Stop();
+                try { _recorder.DialogActiveMode = false; } catch { }
+                _capsule.SetWakeDialogCountdown(0);
+                _capsule.SetWakeDialogHint(false);
+                if (CurrentState == CapsuleState.Listening)
+                {
+                    UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                }
+            }
+            else
+            {
+                try { _recorder.DialogActiveMode = true; } catch { }
+                _capsule.SetWakeDialogHint(true);
+                _capsule.SetWakeDialogCountdown(remSec);
+            }
+        }
+
+        private void OnHideRequested()
+        {
+            if (_exiting || _disposed) return;
+            // Non-canceling minimize/hide: NEVER call CancelWork() here (use Stop button for cancellation)
+            if (CurrentState == CapsuleState.Working || CurrentState == CapsuleState.Retrying || _isTaskExecuting)
+            {
+                if (_settings.CompactMode)
+                {
+                    _capsule.SetCompactExpanded(false, false);
+                }
+                else
+                {
+                    _capsule.Hide();
+                }
+            }
+            else
+            {
+                _capsule.Hide();
+            }
+        }
+
+        private void OnRetryRequested(string command)
+        {
+            if (_exiting || _disposed) return;
+            string cmd = (command ?? "").Trim();
+            if (string.IsNullOrEmpty(cmd)) return;
+
+            ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+            TrayLogger.Log("RETRY_CMD: " + SecurityPolicy.ScrubSpokenCredentialsForLog(cmd));
+            ClearPendingAsrQueue();
+            RunAgentAsync(cmd, null, false, null);
+        }
+
+        private void OnEditTranscriptRequested(string transcript)
+        {
+            if (_exiting || _disposed) return;
+            string text = (transcript ?? "").Trim();
+            if (string.IsNullOrEmpty(text))
+            {
+                lock (_lastCmdLock)
+                {
+                    text = _lastUserCommand;
+                }
+            }
+            _capsule.FocusInputWithText(text, true);
+        }
+
+        private void OnCapsulePositionChanged(double left, double top)
+        {
+            if (_exiting || double.IsNaN(left) || double.IsNaN(top) || double.IsInfinity(left) || double.IsInfinity(top)) return;
+            _settings.AnchorPreset = UserSettings.AnchorCustom;
+            _settings.CustomLeft = left;
+            _settings.CustomTop = top;
+            _capsule.SetAnchorPresetHint(UserSettings.AnchorCustom);
+            SaveSettingsAsync();
+            UpdateAllMenuChecks();
+        }
+
+        private void OnSettingsMenuRequested()
+        {
+            if (_exiting || _disposed) return;
+            try
+            {
+                if (!_trayInitialized)
+                {
+                    InitializeTrayDeferred();
+                }
+                if (_menu == null) return;
+                EnsureTrayMenuPopulated();
+
+                IntPtr fgTarget = _menu.Handle;
+                if (fgTarget == IntPtr.Zero) fgTarget = GetCachedCapsuleHwnd();
+                if (fgTarget != IntPtr.Zero)
+                {
+                    try { NativeMethods.SetForegroundWindow(fgTarget); } catch { }
+                }
+
+                NativeMethods.POINT pt;
+                if (NativeMethods.GetCursorPos(out pt))
+                {
+                    _menu.Show(pt.X, pt.Y);
+                }
+                else
+                {
+                    _menu.Show(WinForms.Cursor.Position);
+                }
+            }
+            catch { }
+        }
+
+        private void OnAudioLevelChanged(double level01)
+        {
+            if (_exiting || _disposed) return;
+            double clamped = level01;
+            if (clamped < 0.0) clamped = 0.0;
+            else if (clamped > 1.0) clamped = 1.0;
+
+            Interlocked.Exchange(ref _latestAudioLevelBits, BitConverter.DoubleToInt64Bits(clamped));
+            if (Interlocked.CompareExchange(ref _levelDispatchPending, 1, 0) == 0)
+            {
+                SafeBeginInvoke(DispatcherPriority.Render, delegate
+                {
+                    Interlocked.Exchange(ref _levelDispatchPending, 0);
+                    if (_exiting || _disposed || CurrentState != CapsuleState.Listening) return;
+                    double lvl = BitConverter.Int64BitsToDouble(Interlocked.Read(ref _latestAudioLevelBits));
+                    _capsule.UpdateAudioLevel(lvl);
+                });
+            }
+        }
+
+        private void SetListeningMode(string mode)
+        {
+            if (string.IsNullOrEmpty(mode)) mode = UserSettings.ModeWakeWord;
+            _listeningMode = mode;
+            _settings.ListeningMode = mode;
+            SaveSettingsAsync();
+
+            bool wantContinuous = !string.Equals(mode, UserSettings.ModePushToTalk, StringComparison.OrdinalIgnoreCase);
+            _handsFreeEnabled = wantContinuous && !_userMuted;
+            _recorder.ContinuousMode = wantContinuous && !_userMuted;
+
+            TrayLogger.Log("LISTENING_MODE=" + mode + " user_muted=" + _userMuted);
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                ApplySettingsToCapsule();
+                UpdateAllMenuChecks();
+
+                int remSec = GetConversationWindowRemainingSeconds();
+                if (!string.Equals(mode, UserSettings.ModeWakeWord, StringComparison.OrdinalIgnoreCase))
+                {
+                    _capsule.SetWakeDialogCountdown(0);
+                    _capsule.SetWakeDialogHint(false);
+                    if (!wantContinuous || remSec <= 0)
+                    {
+                        _dialogWindowTimer.Stop();
+                        try { _recorder.DialogActiveMode = false; } catch { }
+                    }
+                    else
+                    {
+                        try { _recorder.DialogActiveMode = true; } catch { }
+                        _dialogWindowTimer.Stop();
+                        _dialogWindowTimer.Interval = TimeSpan.FromSeconds(1.0);
+                        _dialogWindowTimer.Start();
+                    }
+                }
+                else
+                {
+                    try { _recorder.DialogActiveMode = (remSec > 0); } catch { }
+                    _capsule.SetWakeDialogHint(remSec > 0);
+                    _capsule.SetWakeDialogCountdown(remSec);
+                    if (remSec > 0)
+                    {
+                        _dialogWindowTimer.Stop();
+                        _dialogWindowTimer.Interval = TimeSpan.FromSeconds(1.0);
+                        _dialogWindowTimer.Start();
+                    }
+                    else
+                    {
+                        _dialogWindowTimer.Stop();
+                    }
+                }
+
+                if (wantContinuous)
+                {
+                    if (_userMuted)
+                    {
+                        _duckingMonitor.SetPaused(true);
+                        TrayLogger.Log("LISTENING_MODE_KEPT_MUTED mode=" + mode);
+                        if (CurrentState == CapsuleState.Listening || CurrentState == CapsuleState.Standby)
+                        {
+                            UpdateUi(CapsuleState.Standby, "Микрофон выкл · " + _capsule.HotkeyLabel);
+                        }
+                    }
+                    else
+                    {
+                        _duckingMonitor.SetPaused(false);
+                        if (!_recorder.IsRecording && HasAnyAiBrainConfigured())
+                        {
+                            StartListening(true, "mode_switch");
+                        }
+                        else
+                        {
+                            if (_liveAsr != null && _settings.EnableLiveStreaming && HasGeminiApiKeyAvailable())
+                            {
+                                _liveAsr.IsEnabled = true;
+                                TryEnsureLiveAsrStartedThrottled();
+                            }
+                            if (CurrentState == CapsuleState.Listening)
+                            {
+                                UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    if (_recorder.IsRecording)
+                    {
+                        _recorder.Stop(false);
+                    }
+                    StopLiveAsrSessionSafe();
+                    _duckingMonitor.SetPaused(true);
+                    if (CurrentState == CapsuleState.Listening || CurrentState == CapsuleState.Standby)
+                    {
+                        UpdateUi(CapsuleState.Standby, "По кнопке · " + _capsule.HotkeyLabel);
+                    }
+                }
+            });
+        }
+
+        private void ToggleCompactMode()
+        {
+            _settings.CompactMode = !_settings.CompactMode;
+            SaveSettingsAsync();
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                ApplySettingsToCapsule();
+                UpdateAllMenuChecks();
+            });
+        }
+
+        private void SetAnchorPreset(string preset)
+        {
+            _settings.AnchorPreset = preset;
+            _settings.CustomLeft = double.NaN;
+            _settings.CustomTop = double.NaN;
+            SaveSettingsAsync();
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                ApplySettingsToCapsule();
+                _capsule.ShowAtPreferredAnchor(false);
+                SetCachedCapsuleHwnd(_capsule.WindowHandle);
+                UpdateAllMenuChecks();
+            });
+        }
+
+        private void ToggleClickThroughIdle()
+        {
+            _settings.ClickThroughIdle = !_settings.ClickThroughIdle;
+            SaveSettingsAsync();
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                ApplySettingsToCapsule();
+                UpdateAllMenuChecks();
+            });
+        }
+
+        private void ToggleExcludeFromCapture()
+        {
+            _settings.ExcludeFromCapture = !_settings.ExcludeFromCapture;
+            SaveSettingsAsync();
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                ApplySettingsToCapsule();
+                UpdateAllMenuChecks();
+            });
+        }
+
+        private void ToggleScreenOverlay()
+        {
+            _settings.EnableScreenOverlay = !_settings.EnableScreenOverlay;
+            SaveSettingsAsync();
+            TrayLogger.Log("SCREEN_OVERLAY_ENABLED=" + _settings.EnableScreenOverlay);
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                if (_settings.EnableScreenOverlay)
+                {
+                    InitializeOverlayDeferred();
+                }
+                else
+                {
+                    CloseOverlaySafe();
+                }
+                UpdateAllMenuChecks();
+            });
+        }
+
+        private void SetMicHotkey(uint mods, uint vk)
+        {
+            _settings.HotkeyMods = mods;
+            _settings.HotkeyVk = vk;
+            _settings.Normalize();
+            SaveSettingsAsync();
+            TrayLogger.Log("HOTKEY_MIC=" + FormatHotkeyCombo(_settings.HotkeyMods, _settings.HotkeyVk));
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                ApplySettingsToCapsule();
+                if (_listenItem != null) _listenItem.Text = "Микрофон (" + _capsule.HotkeyLabel + ")";
+                UpdateAllMenuChecks();
+                if (CurrentState == CapsuleState.Standby)
+                {
+                    string prefix = string.Equals(_listeningMode, UserSettings.ModePushToTalk, StringComparison.OrdinalIgnoreCase)
+                        ? "По кнопке · "
+                        : "Готов · ";
+                    UpdateUi(CapsuleState.Standby, prefix + _capsule.HotkeyLabel);
+                }
+            });
+        }
+
+        private void SetTypeHotkey(uint mods, uint vk)
+        {
+            _settings.TypeHotkeyMods = mods;
+            _settings.TypeHotkeyVk = vk;
+            _settings.Normalize();
+            SaveSettingsAsync();
+            TrayLogger.Log("HOTKEY_TYPE=" + FormatHotkeyCombo(_settings.TypeHotkeyMods, _settings.TypeHotkeyVk));
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                ApplySettingsToCapsule();
+                if (_typeHotkeyInfoItem != null)
+                {
+                    _typeHotkeyInfoItem.Text = "Ввод текста: " + FormatHotkeyCombo(_settings.TypeHotkeyMods, _settings.TypeHotkeyVk);
+                }
+                UpdateAllMenuChecks();
+            });
+        }
+
+        private void SetAnswerAutoHideSec(int seconds)
+        {
+            _settings.AnswerAutoHideSec = seconds;
+            _settings.Normalize();
+            SaveSettingsAsync();
+            TrayLogger.Log("ANSWER_AUTOHIDE_SEC=" + _settings.AnswerAutoHideSec);
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                ApplySettingsToCapsule();
+                UpdateAllMenuChecks();
+            });
+        }
+
+        private void SetDialogTimeoutSec(int seconds)
+        {
+            _settings.DialogTimeoutSec = seconds;
+            _settings.Normalize();
+            SaveSettingsAsync();
+            TrayLogger.Log("DIALOG_TIMEOUT_SEC=" + _settings.DialogTimeoutSec);
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                _capsule.SetDialogTimeoutSeconds(_settings.DialogTimeoutSec);
+                UpdateAllMenuChecks();
+                if (string.Equals(_listeningMode, UserSettings.ModeWakeWord, StringComparison.OrdinalIgnoreCase))
+                {
+                    int remSec = GetConversationWindowRemainingSeconds();
+                    _capsule.SetWakeDialogHint(remSec > 0);
+                    _capsule.SetWakeDialogCountdown(remSec);
+                }
+            });
+        }
+
+        private void SetModelTier(ModelTier tier)
+        {
+            _client.ActiveTier = tier;
+            _settings.SetModelTierEnum(tier);
+            SaveSettingsAsync();
+            string friendly = GetFriendlyModelTierName(tier);
+            TrayLogger.Log("MODEL_SWITCH: Tier=" + tier + " (" + _client.ActiveModelLabel + ")");
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                UpdateAllMenuChecks();
+                if (CurrentState == CapsuleState.Standby)
+                {
+                    UpdateUi(CapsuleState.Standby, "Модель: " + friendly);
+                }
+                else
+                {
+                    _lastStatusText = "Статус: " + friendly;
+                    if (_statusItem != null) _statusItem.Text = _lastStatusText;
+                }
+            });
+        }
+
+        private void ToggleSoundCues()
+        {
+            _soundCuesEnabled = !_soundCuesEnabled;
+            _settings.SoundCuesEnabled = _soundCuesEnabled;
+            SaveSettingsAsync();
+            if (_soundCuesItem != null) _soundCuesItem.Checked = _soundCuesEnabled;
+            TrayLogger.Log("SOUND_CUES=" + _soundCuesEnabled);
+            if (_soundCuesEnabled) PlayCue(MB_OK);
+        }
+
+        private void PlayCue(uint beepType)
+        {
+            if (!_soundCuesEnabled) return;
+            try { NativeMethods.MessageBeep(beepType); } catch { }
+        }
+
+        private void ToggleVisibility()
+        {
+            if (_exiting || _disposed) return;
+            if (_capsule.IsVisible)
+            {
+                _capsule.Hide();
+            }
+            else
+            {
+                ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+                _capsule.ShowAtPreferredAnchor(false);
+                SetCachedCapsuleHwnd(_capsule.WindowHandle);
+            }
+        }
+
+        private void OnGlobalHotkeyPressed()
+        {
+            if (_exiting || _disposed) return;
+            ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+            if (!_capsule.IsVisible)
+            {
+                _capsule.ShowAtPreferredAnchor(false);
+                SetCachedCapsuleHwnd(_capsule.WindowHandle);
+                if (_userMuted)
+                {
+                    TrayLogger.Log("HOTKEY_SHOW_KEPT_MUTED user_muted=True");
+                    return;
+                }
+                if (!_recorder.IsRecording)
+                {
+                    bool continuous = !string.Equals(_listeningMode, UserSettings.ModePushToTalk, StringComparison.OrdinalIgnoreCase);
+                    StartListening(continuous, "hotkey_show");
+                }
+                return;
+            }
+            HandleMicToggle("hotkey");
+        }
+
+        private void OnTypeHotkeyPressed()
+        {
+            if (_exiting || _disposed) return;
+            ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+            if (!_capsule.IsVisible)
+            {
+                _capsule.ShowAtPreferredAnchor(false);
+                SetCachedCapsuleHwnd(_capsule.WindowHandle);
+            }
+            _capsule.SetCompactExpanded(true, true);
+        }
+
+        private void OnCapsuleMicToggled()
+        {
+            HandleMicToggle("button");
+        }
+
+        private void HandleMicToggle(string reason)
+        {
+            if (_exiting || _disposed) return;
+            string safeReason = string.IsNullOrEmpty(reason) ? "unknown" : reason;
+            bool isPtt = string.Equals(_listeningMode, UserSettings.ModePushToTalk, StringComparison.OrdinalIgnoreCase);
+
+            if (CurrentState == CapsuleState.Working || CurrentState == CapsuleState.Retrying || _isTaskExecuting)
+            {
+                TrayLogger.Log("MIC_STOP_WORK reason=" + safeReason);
+                CancelWork(false);
+                if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
+                {
+                    UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                }
+                else
+                {
+                    UpdateUi(CapsuleState.Standby, "Остановлено · " + _capsule.HotkeyLabel);
+                }
+            }
+            else if (CurrentState == CapsuleState.Listening || _recorder.IsRecording)
+            {
+                if (isPtt)
+                {
+                    TrayLogger.Log("MIC_PTT_SUBMIT reason=" + safeReason);
+                    if (_liveAsr != null && _liveAsr.IsEnabled && _liveAsr.IsConnected)
+                    {
+                        try { _liveAsr.NotifySpeechEnded(); } catch { }
+                    }
+                    _recorder.Stop(true);
+                }
+                else
+                {
+                    _userMuted = true;
+                    TrayLogger.Log("MIC_STOP_USER reason=" + safeReason + " mode=" + _listeningMode + " user_muted=True");
+                    CancelWork(false);
+                    StopLiveAsrSessionSafe();
+                    _handsFreeEnabled = false;
+                    _recorder.ContinuousMode = false;
+                    _recorder.Stop(false);
+                    _duckingMonitor.SetPaused(true);
+                    CloseConversationWindow();
+                    UpdateUi(CapsuleState.Standby, "Микрофон выкл · " + _capsule.HotkeyLabel);
+                }
+            }
+            else
+            {
+                Interlocked.Exchange(ref _micReconnectAttempt, 0);
+                if (string.Equals(safeReason, "button", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(safeReason, "hotkey", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(safeReason, "tray", StringComparison.OrdinalIgnoreCase))
+                {
+                    _userMuted = false;
+                }
+                if (isPtt)
+                {
+                    _handsFreeEnabled = false;
+                    StartListening(false, safeReason);
+                }
+                else
+                {
+                    _handsFreeEnabled = true;
+                    StartListening(true, safeReason);
+                }
+            }
+        }
+
+        private void StartListening(bool continuous, string reason)
+        {
+            if (_exiting || _disposed) return;
+            string safeReason = string.IsNullOrEmpty(reason) ? "unknown" : reason;
+            bool isExplicitUserReason =
+                string.Equals(safeReason, "button", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(safeReason, "hotkey", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(safeReason, "tray", StringComparison.OrdinalIgnoreCase);
+
+            if (isExplicitUserReason)
+            {
+                _userMuted = false;
+            }
+            else if (_userMuted)
+            {
+                TrayLogger.Log("MIC_START_BLOCKED_USER_MUTED reason=" + safeReason);
+                return;
+            }
+
+            ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+            if (!_capsule.IsVisible)
+            {
+                _capsule.ShowAtPreferredAnchor(false);
+                SetCachedCapsuleHwnd(_capsule.WindowHandle);
+            }
+
+            _handsFreeEnabled = continuous;
+            _recorder.ContinuousMode = continuous;
+            _recorder.FastBargeInMode = false;
+            _duckingMonitor.Start();
+            _duckingMonitor.SetPaused(false);
+
+            if (_recorder.Start())
+            {
+                MarkActivity();
+                if (_liveAsr != null && _settings.EnableLiveStreaming && HasGeminiApiKeyAvailable() && !_userMuted)
+                {
+                    _liveAsr.IsEnabled = true;
+                    TryEnsureLiveAsrStartedThrottled();
+                }
+                TrayLogger.Log(string.Format(
+                    "MIC_START continuous={0} mode={1} reason={2}",
+                    continuous,
+                    _listeningMode,
+                    safeReason));
+                PlayCue(MB_OK);
+                UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+            }
+        }
+
+        private string GetListeningDetailText()
+        {
+            if (string.Equals(_listeningMode, UserSettings.ModeWakeWord, StringComparison.OrdinalIgnoreCase))
+            {
+                int remSec = GetConversationWindowRemainingSeconds();
+                return remSec > 0 ? ("Диалог · " + remSec + "с") : "Скажи «Скайдайв»";
+            }
+            if (string.Equals(_listeningMode, UserSettings.ModePushToTalk, StringComparison.OrdinalIgnoreCase))
+            {
+                return "Говорите…";
+            }
+            return "Слушаю всё";
+        }
+
+        private int GetConversationWindowMaxSeconds()
+        {
+            int sec = (_settings != null) ? _settings.DialogTimeoutSec : UserSettings.DefaultDialogTimeoutSec;
+            if (sec < UserSettings.MinDialogTimeoutSec) sec = UserSettings.MinDialogTimeoutSec;
+            else if (sec > UserSettings.MaxDialogTimeoutSec) sec = UserSettings.MaxDialogTimeoutSec;
+            return sec;
+        }
+
+        private ulong GetConversationWindowMs()
+        {
+            return (ulong)GetConversationWindowMaxSeconds() * 1000UL;
+        }
+
+        private bool IsDialogActivityHeld()
+        {
+            bool speechActive = false;
+            try { speechActive = (_recorder != null && _recorder.IsSpeechActive); } catch { }
+            return speechActive || _isAsrPreGateRunning || _isTaskExecuting;
+        }
+
+        private int ComputeRemainingSecondsFromMs(ulong remMs)
+        {
+            if (remMs == 0UL) return 0;
+            int maxSec = GetConversationWindowMaxSeconds();
+            int remSec = (int)((remMs + 999UL) / 1000UL);
+            if (remSec < 1) remSec = 1;
+            if (remSec > maxSec) remSec = maxSec;
+            return remSec;
+        }
+
+        internal static ulong ComputeNextDialogRemainingMs(
+            bool dialogOpen,
+            ulong currentRemainingMs,
+            ulong lastRefTickMs,
+            bool wasFrozen,
+            ulong nowTickMs,
+            bool isHeld,
+            ulong maxWindowMs,
+            out bool nextOpen,
+            out bool nextFrozen)
+        {
+            if (!dialogOpen || maxWindowMs == 0UL)
+            {
+                nextOpen = false;
+                nextFrozen = false;
+                return 0UL;
+            }
+
+            ulong rem = currentRemainingMs;
+            if (rem > maxWindowMs) rem = maxWindowMs;
+
+            if (isHeld)
+            {
+                if (!wasFrozen && lastRefTickMs > 0UL && nowTickMs >= lastRefTickMs)
+                {
+                    ulong elapsed = nowTickMs - lastRefTickMs;
+                    if (elapsed >= rem)
+                    {
+                        nextOpen = false;
+                        nextFrozen = false;
+                        return 0UL;
+                    }
+                    rem -= elapsed;
+                }
+
+                ulong floorMs = DialogActiveFreezeFloorMs < maxWindowMs ? DialogActiveFreezeFloorMs : maxWindowMs;
+                if (rem < floorMs) rem = floorMs;
+                nextOpen = true;
+                nextFrozen = true;
+                return rem;
+            }
+
+            if (wasFrozen)
+            {
+                // Resuming countdown after speech/ASR/task completes: preserve full remaining ms from nowTickMs
+                nextOpen = (rem > 0UL);
+                nextFrozen = false;
+                return nextOpen ? rem : 0UL;
+            }
+
+            if (lastRefTickMs > 0UL && nowTickMs >= lastRefTickMs)
+            {
+                ulong elapsed = nowTickMs - lastRefTickMs;
+                if (elapsed >= rem)
+                {
+                    nextOpen = false;
+                    nextFrozen = false;
+                    return 0UL;
+                }
+                rem -= elapsed;
+            }
+
+            nextOpen = (rem > 0UL);
+            nextFrozen = false;
+            return nextOpen ? rem : 0UL;
+        }
+
+        private int GetConversationWindowRemainingSeconds()
+        {
+            ulong maxMs = GetConversationWindowMs();
+            ulong remMs;
+            lock (_dialogLock)
+            {
+                ulong now = NativeMethods.GetTickCount64();
+                bool isHeld = IsDialogActivityHeld();
+                bool nextOpen;
+                bool nextFrozen;
+                remMs = ComputeNextDialogRemainingMs(
+                    _dialogOpen,
+                    _dialogRemainingMs,
+                    _dialogLastRefTickMs,
+                    _dialogFrozen,
+                    now,
+                    isHeld,
+                    maxMs,
+                    out nextOpen,
+                    out nextFrozen);
+                _dialogOpen = nextOpen;
+                _dialogRemainingMs = remMs;
+                _dialogFrozen = nextFrozen;
+                _dialogLastRefTickMs = now;
+            }
+
+            int remSec = ComputeRemainingSecondsFromMs(remMs);
+            try { _recorder.DialogActiveMode = (remSec > 0); } catch { }
+            return remSec;
+        }
+
+        private bool SyncDialogStateAndRecorderMode()
+        {
+            return GetConversationWindowRemainingSeconds() > 0;
+        }
+
+        private bool IsConversationWindowOpen()
+        {
+            return GetConversationWindowRemainingSeconds() > 0;
+        }
+
+        private bool IsWakeWordRequired(bool conversationWindowOpen)
+        {
+            return string.Equals(_listeningMode, UserSettings.ModeWakeWord, StringComparison.OrdinalIgnoreCase) &&
+                   !conversationWindowOpen;
+        }
+
+        private void CloseConversationWindow()
+        {
+            lock (_dialogLock)
+            {
+                _dialogOpen = false;
+                _dialogRemainingMs = 0UL;
+                _dialogLastRefTickMs = 0UL;
+                _dialogFrozen = false;
+            }
+            try { _recorder.DialogActiveMode = false; } catch { }
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                _dialogWindowTimer.Stop();
+                _capsule.SetWakeDialogCountdown(0);
+                _capsule.SetWakeDialogHint(false);
+            });
+        }
+
+        private int EnsureMinConversationRemainingSeconds(int minSeconds)
+        {
+            int maxSec = GetConversationWindowMaxSeconds();
+            int targetSec = minSeconds < maxSec ? minSeconds : maxSec;
+            if (targetSec < 1) targetSec = 1;
+            ulong targetMs = (ulong)targetSec * 1000UL;
+            ulong maxMs = (ulong)maxSec * 1000UL;
+
+            ulong now;
+            ulong remMs;
+            lock (_dialogLock)
+            {
+                now = NativeMethods.GetTickCount64();
+                bool isHeld = IsDialogActivityHeld();
+                bool nextOpen;
+                bool nextFrozen;
+                remMs = ComputeNextDialogRemainingMs(
+                    _dialogOpen,
+                    _dialogRemainingMs,
+                    _dialogLastRefTickMs,
+                    _dialogFrozen,
+                    now,
+                    isHeld,
+                    maxMs,
+                    out nextOpen,
+                    out nextFrozen);
+                if (!nextOpen || remMs < targetMs)
+                {
+                    remMs = targetMs;
+                }
+                _dialogOpen = true;
+                _dialogRemainingMs = remMs;
+                _dialogLastRefTickMs = now;
+                _dialogFrozen = isHeld || nextFrozen;
+            }
+
+            Interlocked.Exchange(ref _lastActivityTickMs, (long)now);
+            _trimmedDuringCurrentIdle = false;
+            _lohCompactedDuringCurrentIdle = false;
+            _ocrTrimmedDuringCurrentIdle = false;
+            _sidecarUnloadedDuringCurrentIdle = false;
+
+            int remSec = ComputeRemainingSecondsFromMs(remMs);
+            try { _recorder.DialogActiveMode = (remSec > 0); } catch { }
+
+            if (!string.Equals(_listeningMode, UserSettings.ModePushToTalk, StringComparison.OrdinalIgnoreCase))
+            {
+                SafeBeginInvoke(delegate
+                {
+                    if (_exiting || _disposed) return;
+                    if (string.Equals(_listeningMode, UserSettings.ModeWakeWord, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _capsule.SetWakeDialogHint(true);
+                        _capsule.SetWakeDialogCountdown(remSec);
+                    }
+                    _dialogWindowTimer.Stop();
+                    _dialogWindowTimer.Interval = TimeSpan.FromSeconds(1.0);
+                    _dialogWindowTimer.Start();
+                });
+            }
+
+            return remSec;
+        }
+
+        private void MarkActivity()
+        {
+            Interlocked.Exchange(ref _lastActivityTickMs, (long)NativeMethods.GetTickCount64());
+            _trimmedDuringCurrentIdle = false;
+            _lohCompactedDuringCurrentIdle = false;
+            _ocrTrimmedDuringCurrentIdle = false;
+            _sidecarUnloadedDuringCurrentIdle = false;
+        }
+
+        private void MarkConversationCommand()
+        {
+            ulong fullMs = GetConversationWindowMs();
+            ulong now;
+
+            lock (_dialogLock)
+            {
+                now = NativeMethods.GetTickCount64();
+                bool isHeld = IsDialogActivityHeld();
+                _dialogOpen = true;
+                _dialogRemainingMs = fullMs;
+                _dialogLastRefTickMs = now;
+                _dialogFrozen = isHeld;
+            }
+
+            Interlocked.Exchange(ref _lastActivityTickMs, (long)now);
+            _trimmedDuringCurrentIdle = false;
+            _lohCompactedDuringCurrentIdle = false;
+            _ocrTrimmedDuringCurrentIdle = false;
+            _sidecarUnloadedDuringCurrentIdle = false;
+
+            int remSec = ComputeRemainingSecondsFromMs(fullMs);
+            try { _recorder.DialogActiveMode = (remSec > 0); } catch { }
+
+            if (!string.Equals(_listeningMode, UserSettings.ModePushToTalk, StringComparison.OrdinalIgnoreCase))
+            {
+                SafeBeginInvoke(delegate
+                {
+                    if (_exiting || _disposed) return;
+                    int curRem = GetConversationWindowRemainingSeconds();
+                    if (string.Equals(_listeningMode, UserSettings.ModeWakeWord, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _capsule.SetWakeDialogHint(curRem > 0);
+                        _capsule.SetWakeDialogCountdown(curRem);
+                        if (CurrentState == CapsuleState.Listening)
+                        {
+                            _capsule.ApplyState(CapsuleState.Listening, GetListeningDetailText());
+                        }
+                    }
+                    _dialogWindowTimer.Stop();
+                    _dialogWindowTimer.Interval = TimeSpan.FromSeconds(1.0);
+                    _dialogWindowTimer.Start();
+                });
+            }
+        }
+
+        private void OnRecordingFinishedEx(byte[] wavBytes, bool hadSpeech, RecordedUtteranceMeta meta)
+        {
+            if (_exiting || _disposed) return;
+
+            SyncSoftVadPreFilter();
+            SyncDialogStateAndRecorderMode();
+
+            if (!hadSpeech || wavBytes == null || wavBytes.Length < 4000)
+            {
+                if (!_handsFreeEnabled)
+                {
+                    _duckingMonitor.SetPaused(true);
+                    TrayLogger.Log("MIC_SILENT_CANCEL bytes=" + (wavBytes != null ? wavBytes.Length : 0));
+                    SafeBeginInvoke(delegate
+                    {
+                        if (!_exiting && !_disposed && CurrentState == CapsuleState.Listening)
+                        {
+                            _capsule.UpdateAudioLevel(0.0);
+                            UpdateUi(CapsuleState.Standby, "Готов · " + _capsule.HotkeyLabel);
+                        }
+                    });
+                }
+                return;
+            }
+
+            if (_userMuted && !string.Equals(_listeningMode, UserSettings.ModePushToTalk, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            Interlocked.Exchange(ref _micReconnectAttempt, 0);
+
+            RecordedUtteranceMeta safeMeta = EnsureMeta(meta, wavBytes.Length);
+            bool isExplicitPtt = string.Equals(_listeningMode, UserSettings.ModePushToTalk, StringComparison.OrdinalIgnoreCase);
+
+            // v10 Streaming ASR deduplication: NEVER double-execute an utterance already handled by LiveStreamingAsr!
+            if (TryConsumeWavDuplicateOfLiveAsr(safeMeta))
+            {
+                TrayLogger.Log("WAV_DEDUP_LIVE_ASR wav_bytes=" + wavBytes.Length + " voiced_ms=" + safeMeta.VoicedMs);
+                return;
+            }
+
+            // C4 FIX: When LiveStreamingAsr is active & connected, hold WAV fallback for a 450ms cancellable grace
+            // window so LiveStreamingAsr.FinalTranscriptReady (~150-360ms) wins cleanly with zero double execution!
+            if (_liveAsr != null && _liveAsr.IsEnabled && _liveAsr.IsConnected)
+            {
+                HoldWavForLiveAsrGrace(wavBytes, safeMeta, isExplicitPtt);
+                return;
+            }
+
+            DispatchWavUtteranceNow(wavBytes, safeMeta, isExplicitPtt, IntPtr.Zero);
+        }
+
+        private void DispatchWavUtteranceNow(byte[] wavBytes, RecordedUtteranceMeta safeMeta, bool isExplicitPtt, IntPtr targetHwndOverride)
+        {
+            if (_exiting || _disposed || wavBytes == null || wavBytes.Length < 4000) return;
+
+            bool shouldBargeIn = false;
+            bool queuedPending = false;
+            int originGen = 0;
+            int myBargeGen = 0;
+            string prevCmd = "";
+            CancellationTokenSource bargeCts = null;
+            CancellationTokenSource oldBargeCts = null;
+
+            lock (_dispatchLock)
+            {
+                if (_exiting || _disposed) return;
+
+                // Strictly distinguish confirmed task execution from in-flight ASR pre-gate
+                bool isConfirmedExecuting = _isTaskExecuting ||
+                                            (!_isAsrPreGateRunning &&
+                                             (CurrentState == CapsuleState.Working || CurrentState == CapsuleState.Retrying));
+
+                if (isConfirmedExecuting && IsTaskRunning())
+                {
+                    if (wavBytes.Length < MinStopBargeInBytes)
+                    {
+                        TrayLogger.Log("BARGE_IN_TOO_SHORT wav_bytes=" + wavBytes.Length);
+                        return;
+                    }
+
+                    shouldBargeIn = true;
+                    originGen = CurrentTaskGen();
+                    myBargeGen = Interlocked.Increment(ref _bargeInGen);
+                    prevCmd = _activeCommandText ?? "";
+                    bargeCts = new CancellationTokenSource();
+                    lock (_bargeInLock)
+                    {
+                        oldBargeCts = _bargeInCts;
+                        _bargeInCts = bargeCts;
+                    }
+                }
+                else if (_isAsrPreGateRunning && !isConfirmedExecuting && !isExplicitPtt)
+                {
+                    // P0 FIX (66/147 self-cancel): NEVER cancel in-flight ASR for non-PTT clips!
+                    // Queue into bounded _pendingAsrQueue (cap=2) with <=700ms PCM coalescing & weak-drop.
+                    IntPtr queueHwnd = targetHwndOverride;
+                    if (queueHwnd == IntPtr.Zero)
+                    {
+                        ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+                        queueHwnd = ScreenAndUia.LastExternalHwnd;
+                    }
+                    EnqueuePendingAsrLocked(wavBytes, safeMeta, queueHwnd);
+                    queuedPending = true;
+                }
+            }
+
+            if (queuedPending)
+            {
+                MarkActivity();
+                return;
+            }
+
+            if (shouldBargeIn)
+            {
+                if (oldBargeCts != null)
+                {
+                    try { oldBargeCts.Cancel(); } catch { }
+                }
+
+                RecordWavUtteranceDispatched();
+                TrayLogger.Log("MIC_BARGE_IN wav_bytes=" + wavBytes.Length + " origin_gen=" + originGen);
+                bool queued = false;
+                try
+                {
+                    queued = ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        RunBargeInWorker(wavBytes, safeMeta, originGen, myBargeGen, prevCmd, bargeCts);
+                    });
+                }
+                catch (Exception ex)
+                {
+                    TrayLogger.Log("BARGE_IN_QUEUE_ERR: " + ex.Message);
+                }
+                if (!queued)
+                {
+                    lock (_bargeInLock)
+                    {
+                        if (object.ReferenceEquals(_bargeInCts, bargeCts)) _bargeInCts = null;
+                    }
+                    try { bargeCts.Dispose(); } catch { }
+                }
+                return;
+            }
+
+            if (isExplicitPtt)
+            {
+                ClearPendingAsrQueue();
+                if (!_recorder.IsRecording)
+                {
+                    _duckingMonitor.SetPaused(true);
+                }
+            }
+
+            RecordWavUtteranceDispatched();
+            TrayLogger.Log(string.Format(
+                "MIC_CAPTURED wav_bytes={0} ptt={1} voiced_ms={2} peak={3:0.0}",
+                wavBytes.Length,
+                isExplicitPtt,
+                safeMeta.VoicedMs,
+                safeMeta.PeakBandRms));
+            MarkActivity();
+            if (targetHwndOverride == IntPtr.Zero)
+            {
+                ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+            }
+            RunAgentAsync(null, wavBytes, isExplicitPtt, safeMeta, targetHwndOverride);
+        }
+
+        private static RecordedUtteranceMeta EnsureMeta(RecordedUtteranceMeta meta, int wavBytesLen)
+        {
+            if (meta != null) return meta;
+            ulong now = NativeMethods.GetTickCount64();
+            int pcmBytes = wavBytesLen > 44 ? (wavBytesLen - 44) : 0;
+            int estMs = pcmBytes / 32;
+            var fallback = new RecordedUtteranceMeta();
+            fallback.VoicedMs = estMs;
+            fallback.PeakBandRms = 400.0;
+            fallback.MeanBandRms = 250.0;
+            fallback.NoiseFloor = 50.0;
+            fallback.EndTickMs = now;
+            fallback.StartTickMs = (now >= (ulong)estMs) ? (now - (ulong)estMs) : 0UL;
+            return fallback;
+        }
+
+        private void EnqueuePendingAsrLocked(byte[] wavBytes, RecordedUtteranceMeta newMeta, IntPtr targetHwnd)
+        {
+            lock (_asrQueueLock)
+            {
+                // 1. Check PCM coalescing with the most recent queued clip (gap <= 700ms)
+                if (_pendingAsrQueue.Count > 0)
+                {
+                    PendingAsrItem tail = _pendingAsrQueue[_pendingAsrQueue.Count - 1];
+                    ulong gapMs = (newMeta.StartTickMs >= tail.Meta.EndTickMs)
+                        ? (newMeta.StartTickMs - tail.Meta.EndTickMs)
+                        : 0UL;
+                    int tailPcmLen = (tail.WavBytes != null && tail.WavBytes.Length > 44) ? (tail.WavBytes.Length - 44) : 0;
+
+                    if (gapMs <= AsrCoalesceGapMs && tailPcmLen < AsrCoalesceMaxPcmBytes)
+                    {
+                        byte[] merged = CoalesceWavClips(tail.WavBytes, wavBytes, AsrCoalesceSilenceMs, AsrCoalesceMaxPcmBytes);
+                        if (merged != null)
+                        {
+                            tail.WavBytes = merged;
+                            int combinedVoiced = tail.Meta.VoicedMs + newMeta.VoicedMs;
+                            if (combinedVoiced > 0)
+                            {
+                                tail.Meta.MeanBandRms =
+                                    ((tail.Meta.MeanBandRms * Math.Max(1, tail.Meta.VoicedMs)) +
+                                     (newMeta.MeanBandRms * Math.Max(1, newMeta.VoicedMs))) /
+                                    (double)(Math.Max(1, tail.Meta.VoicedMs) + Math.Max(1, newMeta.VoicedMs));
+                            }
+                            tail.Meta.VoicedMs = combinedVoiced;
+                            if (newMeta.PeakBandRms > tail.Meta.PeakBandRms) tail.Meta.PeakBandRms = newMeta.PeakBandRms;
+                            if (newMeta.EndTickMs > tail.Meta.EndTickMs) tail.Meta.EndTickMs = newMeta.EndTickMs;
+                            tail.TargetHwnd = targetHwnd;
+                            TrayLogger.Log(string.Format(
+                                "ASR_COALESCE_MERGED gap_ms={0} wav_bytes={1} voiced_ms={2} peak={3:0.0} q_len={4}",
+                                gapMs,
+                                merged.Length,
+                                tail.Meta.VoicedMs,
+                                tail.Meta.PeakBandRms,
+                                _pendingAsrQueue.Count));
+                            return;
+                        }
+                    }
+                }
+
+                var incoming = new PendingAsrItem
+                {
+                    WavBytes = wavBytes,
+                    Meta = newMeta,
+                    TargetHwnd = targetHwnd
+                };
+
+                // 2. Bounded queue (cap=2): drop weakest by PeakBandRms * VoicedMs, NEVER kill in-flight ASR
+                if (_pendingAsrQueue.Count >= MaxPendingAsrQueue)
+                {
+                    double incomingScore = ComputeClipStrengthScore(newMeta);
+                    int weakestIdx = 0;
+                    double weakestScore = ComputeClipStrengthScore(_pendingAsrQueue[0].Meta);
+                    for (int i = 1; i < _pendingAsrQueue.Count; i++)
+                    {
+                        double sc = ComputeClipStrengthScore(_pendingAsrQueue[i].Meta);
+                        if (sc < weakestScore)
+                        {
+                            weakestScore = sc;
+                            weakestIdx = i;
+                        }
+                    }
+
+                    if (incomingScore <= weakestScore)
+                    {
+                        TrayLogger.Log(string.Format(
+                            "ASR_QUEUE_DROP_WEAK dropped=incoming score={0:0} keep_min={1:0} wav_bytes={2}",
+                            incomingScore,
+                            weakestScore,
+                            wavBytes.Length));
+                        return;
+                    }
+
+                    PendingAsrItem removed = _pendingAsrQueue[weakestIdx];
+                    _pendingAsrQueue.RemoveAt(weakestIdx);
+                    _pendingAsrQueue.Add(incoming);
+                    TrayLogger.Log(string.Format(
+                        "ASR_QUEUE_DROP_WEAK dropped=queued score={0:0} kept_new={1:0} dropped_bytes={2} new_bytes={3}",
+                        weakestScore,
+                        incomingScore,
+                        removed.WavBytes != null ? removed.WavBytes.Length : 0,
+                        wavBytes.Length));
+                    return;
+                }
+
+                _pendingAsrQueue.Add(incoming);
+                TrayLogger.Log(string.Format(
+                    "ASR_QUEUE_ENQUEUED q_len={0} wav_bytes={1} voiced_ms={2} peak={3:0.0}",
+                    _pendingAsrQueue.Count,
+                    wavBytes.Length,
+                    newMeta.VoicedMs,
+                    newMeta.PeakBandRms));
+            }
+        }
+
+        private static double ComputeClipStrengthScore(RecordedUtteranceMeta meta)
+        {
+            if (meta == null) return 0.0;
+            double peak = meta.PeakBandRms > 0.0 ? meta.PeakBandRms : 1.0;
+            double voiced = meta.VoicedMs > 0 ? (double)meta.VoicedMs : 1.0;
+            return peak * voiced;
+        }
+
+        private int ClearPendingAsrQueueCount()
+        {
+            lock (_asrQueueLock)
+            {
+                int n = _pendingAsrQueue.Count;
+                if (n > 0) _pendingAsrQueue.Clear();
+                return n;
+            }
+        }
+
+        private void ClearPendingAsrQueue()
+        {
+            ClearPendingAsrQueueCount();
+        }
+
+        private void QueuePendingAsrDispatchFromUi()
+        {
+            if (_exiting || _disposed || _userMuted)
+            {
+                ClearPendingAsrQueue();
+                return;
+            }
+            try
+            {
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    TryDispatchNextPendingAsr();
+                });
+            }
+            catch { }
+        }
+
+        private void TryDispatchNextPendingAsr()
+        {
+            if (_exiting || _disposed || _userMuted)
+            {
+                ClearPendingAsrQueue();
+                return;
+            }
+
+            ulong now = NativeMethods.GetTickCount64();
+            PendingAsrItem nextItem = null;
+            int droppedStale = 0;
+            lock (_dispatchLock)
+            {
+                if (_exiting || _disposed || _userMuted || IsTaskRunning() || _isAsrPreGateRunning || _isTaskExecuting)
+                {
+                    return;
+                }
+                lock (_asrQueueLock)
+                {
+                    while (_pendingAsrQueue.Count > 0)
+                    {
+                        PendingAsrItem candidate = _pendingAsrQueue[0];
+                        _pendingAsrQueue.RemoveAt(0);
+                        if (candidate == null || candidate.WavBytes == null || candidate.WavBytes.Length < 4000)
+                        {
+                            continue;
+                        }
+                        if (candidate.Meta != null &&
+                            candidate.Meta.EndTickMs > 0UL &&
+                            now >= candidate.Meta.EndTickMs &&
+                            (now - candidate.Meta.EndTickMs) > PendingAsrMaxAgeMs)
+                        {
+                            droppedStale++;
+                            continue;
+                        }
+                        nextItem = candidate;
+                        break;
+                    }
+                }
+            }
+
+            if (droppedStale > 0)
+            {
+                TrayLogger.Log("ASR_QUEUE_DROP_STALE count=" + droppedStale);
+            }
+
+            if (nextItem != null)
+            {
+                TrayLogger.Log(string.Format(
+                    "ASR_QUEUE_DEQUEUED wav_bytes={0} voiced_ms={1} peak={2:0.0}",
+                    nextItem.WavBytes.Length,
+                    nextItem.Meta != null ? nextItem.Meta.VoicedMs : 0,
+                    nextItem.Meta != null ? nextItem.Meta.PeakBandRms : 0.0));
+                RunAgentAsync(null, nextItem.WavBytes, false, nextItem.Meta, nextItem.TargetHwnd);
+            }
+        }
+
+        internal static byte[] CoalesceWavClips(byte[] firstWav, byte[] secondWav, int silenceMs, int maxPcmBytes)
+        {
+            if (firstWav == null || secondWav == null || firstWav.Length <= 44 || secondWav.Length <= 44)
+            {
+                return null;
+            }
+            int cap = maxPcmBytes > 0 ? (maxPcmBytes & ~1) : AsrCoalesceMaxPcmBytes;
+            int pcm1Len = Math.Min(firstWav.Length - 44, cap) & ~1;
+            int silBytes = Math.Max(0, silenceMs) * 32; // 16kHz * 16-bit mono = 32 bytes/ms
+            silBytes = silBytes & ~1;
+            if (pcm1Len + silBytes > cap)
+            {
+                silBytes = Math.Max(0, cap - pcm1Len) & ~1;
+            }
+            int remaining = Math.Max(0, cap - pcm1Len - silBytes) & ~1;
+            int pcm2Len = Math.Min(secondWav.Length - 44, remaining) & ~1;
+            int totalPcm = pcm1Len + silBytes + pcm2Len;
+
+            byte[] merged = new byte[44 + totalPcm];
+            // Write canonical 16kHz 16-bit mono PCM WAV header
+            merged[0] = (byte)'R'; merged[1] = (byte)'I'; merged[2] = (byte)'F'; merged[3] = (byte)'F';
+            WriteInt32Le(merged, 4, 36 + totalPcm);
+            merged[8] = (byte)'W'; merged[9] = (byte)'A'; merged[10] = (byte)'V'; merged[11] = (byte)'E';
+            merged[12] = (byte)'f'; merged[13] = (byte)'m'; merged[14] = (byte)'t'; merged[15] = (byte)' ';
+            WriteInt32Le(merged, 16, 16);        // Subchunk1Size (PCM)
+            WriteInt16Le(merged, 20, 1);         // AudioFormat = 1 (PCM)
+            WriteInt16Le(merged, 22, 1);         // NumChannels = 1
+            WriteInt32Le(merged, 24, 16000);     // SampleRate = 16000
+            WriteInt32Le(merged, 28, 32000);     // ByteRate = 16000 * 1 * 2
+            WriteInt16Le(merged, 32, 2);         // BlockAlign = 2
+            WriteInt16Le(merged, 34, 16);        // BitsPerSample = 16
+            merged[36] = (byte)'d'; merged[37] = (byte)'a'; merged[38] = (byte)'t'; merged[39] = (byte)'a';
+            WriteInt32Le(merged, 40, totalPcm);
+
+            Buffer.BlockCopy(firstWav, 44, merged, 44, pcm1Len);
+            // Silence gap [44 + pcm1Len .. 44 + pcm1Len + silBytes) is already zero-initialized
+            if (pcm2Len > 0)
+            {
+                Buffer.BlockCopy(secondWav, 44, merged, 44 + pcm1Len + silBytes, pcm2Len);
+            }
+            return merged;
+        }
+
+        private static void WriteInt32Le(byte[] buf, int offset, int value)
+        {
+            buf[offset] = (byte)(value & 0xFF);
+            buf[offset + 1] = (byte)((value >> 8) & 0xFF);
+            buf[offset + 2] = (byte)((value >> 16) & 0xFF);
+            buf[offset + 3] = (byte)((value >> 24) & 0xFF);
+        }
+
+        private static void WriteInt16Le(byte[] buf, int offset, short value)
+        {
+            buf[offset] = (byte)(value & 0xFF);
+            buf[offset + 1] = (byte)((value >> 8) & 0xFF);
+        }
+
+        private void RunBargeInWorker(byte[] wavBytes, RecordedUtteranceMeta audioMeta, int originGen, int myBargeGen, string prevCmd, CancellationTokenSource bargeCts)
+        {
+            try
+            {
+                if (_exiting || _disposed || bargeCts.IsCancellationRequested) return;
+
+                bool convOpen = IsConversationWindowOpen();
+                bool wakeReq = IsWakeWordRequired(convOpen);
+                int voicedMs = audioMeta != null ? audioMeta.VoicedMs : 0;
+                double peakBandRms = audioMeta != null ? audioMeta.PeakBandRms : 0.0;
+
+                // Lightweight Silero VAD v6 pre-gate on barge-in clips (allowWhisper=false, ~4-15ms)
+                // stops 100-150ms clicks/breaths from ever burning cloud REST ASR quota.
+                LocalAsrSidecar sidecarSnapshot = _localAsr;
+                if (sidecarSnapshot != null && sidecarSnapshot.IsVadReady)
+                {
+                    LocalAsrResult vadOnlyRes = sidecarSnapshot.ProcessAudioWav(wavBytes, false, convOpen, bargeCts.Token);
+                    if (bargeCts.IsCancellationRequested || _exiting || _disposed) return;
+                    if (vadOnlyRes != null && vadOnlyRes.SidecarHandled && !vadOnlyRes.SpeechDetected)
+                    {
+                        TrayLogger.Log(string.Format(
+                            "BARGE_IN_VAD_SILENCE_DROPPED bytes={0} vad_ms={1} max_prob={2:0.00}",
+                            wavBytes.Length,
+                            vadOnlyRes.VadMs,
+                            vadOnlyRes.MaxVadProb));
+                        return;
+                    }
+                }
+
+                long asrMs;
+                string heard;
+                string asrError;
+                VoiceIntent intent = _client.TranscribeAndClassifyIntent(
+                    wavBytes,
+                    true,
+                    convOpen,
+                    wakeReq,
+                    false,
+                    voicedMs,
+                    peakBandRms,
+                    bargeCts.Token,
+                    out heard,
+                    out asrMs,
+                    out asrError);
+
+                if (_exiting || _disposed || bargeCts.IsCancellationRequested) return;
+
+                if (intent != VoiceIntent.Ignore &&
+                    !string.IsNullOrEmpty(heard) &&
+                    VoicePolicy.IsPromptEchoOrTimestampHallucination(heard))
+                {
+                    intent = VoiceIntent.Ignore;
+                }
+
+                string logText = (intent == VoiceIntent.Ignore)
+                    ? SecurityPolicy.RedactIgnoredTranscriptForLog(heard)
+                    : SecurityPolicy.ScrubSpokenCredentialsForLog(heard ?? "");
+                TrayLogger.Log(string.Format(
+                    "BARGE_IN_INTENT intent={0} ms={1} bytes={2} text={3}",
+                    intent, asrMs, wavBytes.Length, logText));
+
+                if (intent == VoiceIntent.Ignore)
+                {
+                    return;
+                }
+
+                if (intent == VoiceIntent.ApiError)
+                {
+                    TrayLogger.Log("BARGE_IN_API_ERR: " + SecurityPolicy.ScrubSecretsForLog(asrError ?? "unknown"));
+                    return;
+                }
+
+                if (intent == VoiceIntent.WakeOnly)
+                {
+                    MarkConversationCommand();
+                    return;
+                }
+
+                // Handle compound "Стоп, открой Оперу" BEFORE pure Stop / reading scroll control!
+                string trailingCmd = "";
+                bool hasCompoundStopAndCmd = !string.IsNullOrEmpty(heard) &&
+                                             VoicePolicy.TrySplitStopAndCommand(heard, out trailingCmd) &&
+                                             !string.IsNullOrWhiteSpace(trailingCmd);
+
+                string cleanHeard = hasCompoundStopAndCmd ? trailingCmd.Trim() : (heard ?? "").Trim();
+                if (!hasCompoundStopAndCmd && !string.IsNullOrEmpty(cleanHeard))
+                {
+                    string strippedBarge;
+                    if (VoicePolicy.TryStripWakeWord(cleanHeard, out strippedBarge) && !string.IsNullOrWhiteSpace(strippedBarge))
+                    {
+                        cleanHeard = strippedBarge.Trim();
+                    }
+                }
+
+                // S12(a) + C3 FIX: Live 0ms voice control of active reading scroll BEFORE IsStopCommand!
+                if (!hasCompoundStopAndCmd && !string.IsNullOrEmpty(cleanHeard) && DesktopOps.IsReadingScrollActive)
+                {
+                    string scrollAct;
+                    if (VoicePolicy.TryParseLiveScrollControl(cleanHeard, out scrollAct))
+                    {
+                        string ctrlRes = DesktopOps.ControlReadingScroll(scrollAct);
+                        string pulseLabel = FormatScrollControlPulseLabel(scrollAct, cleanHeard);
+                        TrayLogger.Log(string.Format(
+                            "LIVE_STEERING_SCROLL_CTRL src=bargein action={0} res={1} bytes={2} text={3}",
+                            scrollAct,
+                            ctrlRes ?? "",
+                            wavBytes.Length,
+                            SecurityPolicy.ScrubSpokenCredentialsForLog(cleanHeard)));
+                        SafeBeginInvoke(delegate
+                        {
+                            if (_exiting || _disposed) return;
+                            _capsule.ShowSteeringPulse(pulseLabel);
+                        });
+                        return;
+                    }
+                }
+
+                if (!hasCompoundStopAndCmd &&
+                    (intent == VoiceIntent.Stop || (!string.IsNullOrEmpty(heard) && VoicePolicy.IsStopCommand(heard))))
+                {
+                    if (originGen == CurrentTaskGen() && IsTaskRunning())
+                    {
+                        if (DesktopOps.IsReadingScrollActive)
+                        {
+                            try { DesktopOps.ControlReadingScroll("stop"); } catch { }
+                        }
+                        CancelWorkTokenOnly();
+                        try { ScreenOverlayHost.HideReadingHud(); } catch { }
+                        _recorder.FastBargeInMode = false;
+                        SafeBeginInvoke(delegate
+                        {
+                            if (_exiting || _disposed) return;
+                            _activeCommandText = "";
+                            _capsule.SetLivePartialTranscript("");
+                            _capsule.SetRecognizingPulse(false);
+                            if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
+                            {
+                                UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                            }
+                            else
+                            {
+                                UpdateUi(CapsuleState.Standby, "Остановлено · " + _capsule.HotkeyLabel);
+                            }
+                        });
+                    }
+                    return;
+                }
+
+                if (string.IsNullOrEmpty(cleanHeard)) return;
+
+                bool stillSameActiveTask = (originGen == CurrentTaskGen() && IsTaskRunning());
+
+                // Pure cancellation phrase (not steering) -> cancel cleanly without starting a new task
+                if (stillSameActiveTask && !hasCompoundStopAndCmd && VoicePolicy.IsPureCancellationNotSteering(cleanHeard))
+                {
+                    if (DesktopOps.IsReadingScrollActive)
+                    {
+                        try { DesktopOps.ControlReadingScroll("stop"); } catch { }
+                    }
+                    CancelWorkTokenOnly();
+                    try { ScreenOverlayHost.HideReadingHud(); } catch { }
+                    _recorder.FastBargeInMode = false;
+                    TrayLogger.Log("BARGE_IN_PURE_CANCEL bytes=" + wavBytes.Length + " text=" + SecurityPolicy.ScrubSpokenCredentialsForLog(cleanHeard));
+                    SafeBeginInvoke(delegate
+                    {
+                        if (_exiting || _disposed) return;
+                        _activeCommandText = "";
+                        _capsule.SetLivePartialTranscript("");
+                        _capsule.SetRecognizingPulse(false);
+                        if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
+                        {
+                            UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                        }
+                        else
+                        {
+                            UpdateUi(CapsuleState.Standby, "Остановлено · " + _capsule.HotkeyLabel);
+                        }
+                    });
+                    return;
+                }
+
+                ulong bargeNowTick = NativeMethods.GetTickCount64();
+                ulong lastTtsTick = (ulong)Interlocked.Read(ref _lastTtsEndTickMs);
+                bool withinTtsEchoWindow = IsWithinTtsEchoWindow(lastTtsTick, bargeNowTick);
+                bool isTtsEcho = ShouldDropRepeatedPhraseAsEcho(cleanHeard, prevCmd, stillSameActiveTask, lastTtsTick, bargeNowTick);
+                bool isUrgentRepeatSteering = stillSameActiveTask &&
+                                              !hasCompoundStopAndCmd &&
+                                              !isTtsEcho &&
+                                              !string.IsNullOrEmpty(prevCmd) &&
+                                              ComputeTextSimilarity(cleanHeard, prevCmd) >= BargeInEchoThreshold;
+
+                // S12(b): TRUE live mid-task voice steering -> inject directly into running task WITHOUT CancelWorkTokenOnly()!
+                bool looksLikeSteering = !hasCompoundStopAndCmd && VoicePolicy.LooksLikeMidTaskSteering(cleanHeard);
+                bool isShortRefinement = !hasCompoundStopAndCmd && ShouldWrapBargeInRefinement(cleanHeard, prevCmd, stillSameActiveTask, _engine);
+                if (stillSameActiveTask &&
+                    !hasCompoundStopAndCmd &&
+                    !VoicePolicy.IsPureCancellationNotSteering(cleanHeard) &&
+                    (looksLikeSteering || isUrgentRepeatSteering || isShortRefinement))
+                {
+                    bool steeringValid =
+                        !GeminiClient.IsHallucinatedSpeechRate(wavBytes.Length, voicedMs, cleanHeard) &&
+                        !VoicePolicy.IsPromptEchoOrTimestampHallucination(cleanHeard) &&
+                        !isTtsEcho;
+                    if (steeringValid && !looksLikeSteering && !isUrgentRepeatSteering)
+                    {
+                        steeringValid = (wavBytes.Length >= MinCommandBargeInBytes) &&
+                                        !VoicePolicy.IsProfanityWithoutAction(cleanHeard, true);
+                    }
+
+                    if (!steeringValid)
+                    {
+                        TrayLogger.Log("LIVE_STEERING_DROPPED bytes=" + wavBytes.Length + " text=" + SecurityPolicy.RedactIgnoredTranscriptForLog(cleanHeard));
+                        return;
+                    }
+
+                    MarkConversationCommand();
+                    _engine.InjectLiveSteering(cleanHeard);
+                    TrayLogger.Log(string.Format(
+                        "LIVE_STEERING_INJECTED src=bargein origin_gen={0} bytes={1} text={2}",
+                        originGen,
+                        wavBytes.Length,
+                        SecurityPolicy.ScrubSpokenCredentialsForLog(cleanHeard)));
+                    SafeBeginInvoke(delegate
+                    {
+                        if (_exiting || _disposed) return;
+                        _capsule.ShowSteeringPulse(cleanHeard);
+                    });
+                    return;
+                }
+
+                string lastCompleted;
+                ulong lastCompletedTick;
+                lock (_lastCmdLock)
+                {
+                    lastCompleted = _lastCompletedCommand;
+                    lastCompletedTick = _lastCompletedTickMs;
+                }
+
+                ulong nowTick = bargeNowTick;
+                ulong msSinceCompleted = (lastCompletedTick > 0UL && nowTick >= lastCompletedTick)
+                    ? (nowTick - lastCompletedTick)
+                    : ulong.MaxValue;
+
+                string dropReason = "";
+                if (!hasCompoundStopAndCmd &&
+                    !EvaluateBargeInCommand(
+                        wavBytes.Length,
+                        voicedMs,
+                        cleanHeard,
+                        stillSameActiveTask ? prevCmd : lastCompleted,
+                        !stillSameActiveTask,
+                        stillSameActiveTask,
+                        msSinceCompleted,
+                        withinTtsEchoWindow,
+                        out dropReason))
+                {
+                    TrayLogger.Log(dropReason + " bytes=" + wavBytes.Length + " text=" + SecurityPolicy.RedactIgnoredTranscriptForLog(cleanHeard));
+                    return;
+                }
+
+                if (hasCompoundStopAndCmd)
+                {
+                    if (GeminiClient.IsHallucinatedSpeechRate(wavBytes.Length, voicedMs, heard) ||
+                        VoicePolicy.IsProfanityWithoutAction(cleanHeard, stillSameActiveTask))
+                    {
+                        TrayLogger.Log("BARGE_IN_SPLIT_DROPPED bytes=" + wavBytes.Length + " text=" + SecurityPolicy.RedactIgnoredTranscriptForLog(cleanHeard));
+                        return;
+                    }
+                }
+
+                if (DesktopOps.IsReadingScrollActive)
+                {
+                    try { DesktopOps.ControlReadingScroll("stop"); } catch { }
+                }
+                if (stillSameActiveTask)
+                {
+                    CancelWorkTokenOnly();
+                    try { ScreenOverlayHost.HideReadingHud(); } catch { }
+                }
+
+                string finalCommand = cleanHeard;
+
+                SafeBeginInvoke(delegate
+                {
+                    if (_exiting || _disposed || myBargeGen != CurrentBargeInGen()) return;
+                    _capsule.SetLivePartialTranscript("");
+                    _capsule.SetRecognizingPulse(false);
+                    ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+                    ClearPendingAsrQueue();
+                    RunAgentAsync(finalCommand, null, false, null);
+                });
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("BARGE_IN_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+            }
+            finally
+            {
+                lock (_bargeInLock)
+                {
+                    if (object.ReferenceEquals(_bargeInCts, bargeCts))
+                    {
+                        _bargeInCts = null;
+                    }
+                }
+                try { bargeCts.Dispose(); } catch { }
+            }
+        }
+
+        private void OnCommandSubmitted(string cmd)
+        {
+            if (_exiting || _disposed) return;
+            ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+            TrayLogger.Log("TEXT_CMD: " + SecurityPolicy.ScrubSpokenCredentialsForLog(cmd ?? ""));
+            ClearPendingAsrQueue();
+            RunAgentAsync(cmd, null, false, null);
+        }
+
+        private void RunAgentAsync(string textCmd, byte[] audioWav, bool isExplicitPtt, RecordedUtteranceMeta audioMeta)
+        {
+            RunAgentAsync(textCmd, audioWav, isExplicitPtt, audioMeta, IntPtr.Zero);
+        }
+
+        private void RunAgentAsync(string textCmd, byte[] audioWav, bool isExplicitPtt, RecordedUtteranceMeta audioMeta, IntPtr targetHwndOverride)
+        {
+            string trimmedText = (textCmd ?? "").Trim();
+            bool isTextTask = !string.IsNullOrEmpty(trimmedText);
+
+            CancellationTokenSource oldCts = null;
+            CancellationTokenSource oldBargeCts = null;
+            var newCts = new CancellationTokenSource();
+            int myGen;
+
+            // P0 Split-Brain Fix: serialize CancelWork -> _taskGen++ -> _runningGen -> swap _cts under _dispatchLock
+            lock (_dispatchLock)
+            {
+                if (_exiting || _disposed)
+                {
+                    try { newCts.Dispose(); } catch { }
+                    return;
+                }
+
+                Interlocked.Increment(ref _bargeInGen);
+                lock (_bargeInLock)
+                {
+                    oldBargeCts = _bargeInCts;
+                    _bargeInCts = null;
+                }
+
+                lock (_ctsLock)
+                {
+                    oldCts = _cts;
+                    _cts = newCts;
+                }
+
+                myGen = Interlocked.Increment(ref _taskGen);
+                Interlocked.Exchange(ref _runningGen, myGen);
+                _isAsrPreGateRunning = !isTextTask;
+                _isTaskExecuting = isTextTask;
+                _activeCommandText = trimmedText;
+                _recorder.FastBargeInMode = isTextTask;
+                if (isTextTask)
+                {
+                    ClearPendingAsrQueueCount();
+                }
+            }
+
+            if (oldCts != null)
+            {
+                try { oldCts.Cancel(); } catch { }
+            }
+            if (oldBargeCts != null)
+            {
+                try { oldBargeCts.Cancel(); } catch { }
+            }
+
+            if (isTextTask)
+            {
+                lock (_lastCmdLock)
+                {
+                    _lastUserCommand = trimmedText;
+                }
+                // C3 FIX: Open the 30s dialog window immediately at task launch even on the first task in WakeWord mode!
+                MarkConversationCommand();
+            }
+            else
+            {
+                MarkActivity();
+            }
+
+            IntPtr targetHwnd = (targetHwndOverride != IntPtr.Zero) ? targetHwndOverride : ScreenAndUia.LastExternalHwnd;
+            bool convOpen = IsConversationWindowOpen();
+            bool wakeReq = IsWakeWordRequired(convOpen);
+
+            if (isTextTask)
+            {
+                SafeBeginInvoke(delegate
+                {
+                    if (_exiting || _disposed || myGen != CurrentTaskGen()) return;
+                    _capsule.UpdateAudioLevel(0.0);
+                    _capsule.SetLivePartialTranscript("");
+                    _capsule.SetRecognizingPulse(false);
+                    UpdateUi(CapsuleState.Working, "Выполняю: " + Truncate(trimmedText, 44));
+                });
+            }
+            else
+            {
+                bool isOpenWakeDialog =
+                    string.Equals(_listeningMode, UserSettings.ModeWakeWord, StringComparison.OrdinalIgnoreCase) &&
+                    convOpen && !wakeReq;
+                if (isExplicitPtt || isOpenWakeDialog)
+                {
+                    SafeBeginInvoke(delegate
+                    {
+                        if (_exiting || _disposed || myGen != CurrentTaskGen()) return;
+                        _capsule.UpdateAudioLevel(0.0);
+                        _capsule.SetRecognizingPulse(true);
+                    });
+                }
+            }
+
+            bool queued = false;
+            try
+            {
+                queued = ThreadPool.QueueUserWorkItem(delegate
+                {
+                    RunAgentWorker(myGen, trimmedText, audioWav, audioMeta, targetHwnd, convOpen, wakeReq, isExplicitPtt, newCts);
+                });
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("TASK_QUEUE_ERR: " + ex.Message);
+            }
+
+            if (!queued)
+            {
+                lock (_dispatchLock)
+                {
+                    if (Interlocked.CompareExchange(ref _runningGen, 0, myGen) == myGen)
+                    {
+                        _isAsrPreGateRunning = false;
+                        _isTaskExecuting = false;
+                        _recorder.FastBargeInMode = false;
+                    }
+                    lock (_ctsLock)
+                    {
+                        if (object.ReferenceEquals(_cts, newCts)) _cts = null;
+                    }
+                }
+                try { newCts.Dispose(); } catch { }
+            }
+        }
+
+        private void RunAgentWorker(
+            int myGen,
+            string trimmedText,
+            byte[] audioWav,
+            RecordedUtteranceMeta audioMeta,
+            IntPtr targetHwnd,
+            bool convOpen,
+            bool wakeReq,
+            bool isExplicitPtt,
+            CancellationTokenSource cts)
+        {
+            string result = "";
+            string resolvedTranscript = trimmedText;
+            bool wasError = false;
+            VoiceIntent detectedIntent = !string.IsNullOrEmpty(trimmedText) ? VoiceIntent.Command : VoiceIntent.Ignore;
+            bool cancelled = false;
+            bool tokenCancelledBeforeDispose = false;
+            int myCancelGen = CurrentCancelGen();
+
+            try
+            {
+                result = _engine.ExecuteTask(
+                    trimmedText,
+                    audioWav,
+                    targetHwnd,
+                    convOpen,
+                    wakeReq,
+                    isExplicitPtt,
+                    audioMeta,
+                    delegate(string progress)
+                    {
+                        if (_exiting || _disposed || cts.IsCancellationRequested || myGen != CurrentTaskGen()) return;
+
+                        int droppedPending = 0;
+                        bool justBecameExecuting = false;
+                        lock (_dispatchLock)
+                        {
+                            if (myGen == CurrentTaskGen())
+                            {
+                                bool becameExecuting = !_isTaskExecuting;
+                                // Set _isTaskExecuting BEFORE clearing _isAsrPreGateRunning so lock-free
+                                // IsDialogActivityHeld() never observes a transient false gap!
+                                _isTaskExecuting = true;
+                                _isAsrPreGateRunning = false;
+                                _recorder.FastBargeInMode = true;
+                                if (becameExecuting)
+                                {
+                                    justBecameExecuting = true;
+                                    // Clear stale pre-task clips captured during ASR pre-gate so they never replay after task completion
+                                    droppedPending = ClearPendingAsrQueueCount();
+                                }
+                            }
+                        }
+                        if (justBecameExecuting)
+                        {
+                            // C3 FIX: Open 30s dialog window immediately when confirmed voice task launches!
+                            MarkConversationCommand();
+                        }
+                        if (droppedPending > 0)
+                        {
+                            TrayLogger.Log("ASR_QUEUE_CLEARED_ON_TASK_START dropped=" + droppedPending);
+                        }
+
+                        if (!string.IsNullOrEmpty(progress) && progress.StartsWith("«", StringComparison.Ordinal))
+                        {
+                            string heardCmd = progress.Trim('«', '»', ' ');
+                            _activeCommandText = heardCmd;
+                            lock (_lastCmdLock)
+                            {
+                                _lastUserCommand = heardCmd;
+                            }
+                            MarkActivity();
+                        }
+
+                        bool isRetrying = !string.IsNullOrEmpty(progress) &&
+                            (progress.IndexOf("Повтор", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                             progress.IndexOf("Retry", StringComparison.OrdinalIgnoreCase) >= 0);
+                        bool isLegacyRecognizing = !string.IsNullOrEmpty(progress) &&
+                            CapsuleWindow.ContainsLegacyRecognizingLabel(progress);
+                        CapsuleState nextState = isRetrying ? CapsuleState.Retrying : CapsuleState.Working;
+
+                        SafeBeginInvoke(delegate
+                        {
+                            if (_exiting || _disposed || myGen != CurrentTaskGen()) return;
+                            if (isLegacyRecognizing)
+                            {
+                                _capsule.SetRecognizingPulse(true);
+                                return;
+                            }
+                            _capsule.SetRecognizingPulse(false);
+                            _capsule.SetLivePartialTranscript("");
+                            string shown = Truncate(progress, 56);
+                            if (CurrentState != nextState)
+                            {
+                                UpdateUi(nextState, shown);
+                            }
+                            else
+                            {
+                                _capsule.ApplyState(nextState, shown);
+                            }
+                        });
+                    },
+                    cts.Token,
+                    out resolvedTranscript,
+                    out wasError,
+                    out detectedIntent);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("TASK_EXCEPTION: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+                result = ErrorHumanizer.HumanizeException(ex);
+                wasError = true;
+            }
+            finally
+            {
+                tokenCancelledBeforeDispose = cts.IsCancellationRequested;
+                lock (_dispatchLock)
+                {
+                    if (Interlocked.CompareExchange(ref _runningGen, 0, myGen) == myGen)
+                    {
+                        _isAsrPreGateRunning = false;
+                        _isTaskExecuting = false;
+                    }
+                    if (myGen == CurrentTaskGen())
+                    {
+                        _recorder.FastBargeInMode = false;
+                        // IMPORTANT P0 FIX: DO NOT call CancelBargeInTokenOnly() here!
+                        // An in-flight RunBargeInWorker may be processing the user's new interruption right now.
+                    }
+                    lock (_ctsLock)
+                    {
+                        if (object.ReferenceEquals(_cts, cts))
+                        {
+                            _cts = null;
+                        }
+                    }
+                }
+                // Strictly dispose cts ONLY here inside the owning worker's finally block!
+                try { cts.Dispose(); } catch { }
+                // Release dialog freeze cleanly (preserving remaining ms without loss) and sync recorder mode
+                SyncDialogStateAndRecorderMode();
+            }
+
+            if (_exiting || _disposed || cancelled || tokenCancelledBeforeDispose || myGen != CurrentTaskGen() || myCancelGen != CurrentCancelGen()) return;
+
+            // Handle VoiceIntent.WakeOnly: bare "Скайдайв!" opens full dialog window calmly
+            if (detectedIntent == VoiceIntent.WakeOnly)
+            {
+                ClearBgApiErrorStreak();
+                MarkConversationCommand();
+                bool isSmartHandsFree = string.Equals(_listeningMode, UserSettings.ModeSmartHandsFree, StringComparison.OrdinalIgnoreCase);
+                SafeBeginInvoke(delegate
+                {
+                    if (_exiting || _disposed || myGen != CurrentTaskGen()) return;
+                    _activeCommandText = "";
+                    _recorder.FastBargeInMode = false;
+                    _capsule.SetRecognizingPulse(false);
+                    _capsule.SetLivePartialTranscript("");
+                    PlayCue(MB_OK);
+                    if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
+                    {
+                        if (isSmartHandsFree)
+                        {
+                            UpdateUi(CapsuleState.Listening, "Слушаю вас");
+                            int myWakeAck = Interlocked.Increment(ref _wakeAckSeq);
+                            ThreadPool.QueueUserWorkItem(delegate
+                            {
+                                if (_disposeEvent.WaitOne(3000)) return;
+                                SafeBeginInvoke(delegate
+                                {
+                                    if (_exiting || _disposed) return;
+                                    if (Interlocked.CompareExchange(ref _wakeAckSeq, 0, 0) == myWakeAck &&
+                                        CurrentState == CapsuleState.Listening &&
+                                        !_isTaskExecuting && !_isAsrPreGateRunning)
+                                    {
+                                        UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                                    }
+                                });
+                            });
+                        }
+                        else
+                        {
+                            UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                        }
+                    }
+                    else
+                    {
+                        UpdateUi(CapsuleState.Standby, "Готов · " + _capsule.HotkeyLabel);
+                    }
+                    QueuePendingAsrDispatchFromUi();
+                });
+                return;
+            }
+
+            // Handle VoiceIntent.ApiError (P0 FIX: ZERO red error popups on background noise!)
+            if (detectedIntent == VoiceIntent.ApiError)
+            {
+                bool hasAnyBrain = HasAnyAiBrainConfigured();
+                string errCode = (!hasAnyBrain ||
+                    (!string.IsNullOrEmpty(result) && result.IndexOf("missing_api_key", StringComparison.OrdinalIgnoreCase) >= 0))
+                    ? "missing_api_key"
+                    : "";
+                bool isMissingKey = string.Equals(errCode, "missing_api_key", StringComparison.Ordinal);
+                bool shouldNotifyUser = isExplicitPtt || (convOpen && !wakeReq) || isMissingKey;
+
+                if (!shouldNotifyUser)
+                {
+                    int streak = RecordBgApiErrorAndCheckStreak();
+                    TrayLogger.Log(string.Format(
+                        "ASR_BG_API_ERR_SUPPRESSED streak={0} conv={1} wake_req={2}",
+                        streak, convOpen, wakeReq));
+
+                    if (streak >= BgApiErrorStreakThreshold && (_liveAsr == null || !_liveAsr.IsConnected))
+                    {
+                        PromoteLocalAsrToAutoWhisperIfNeeded("cloud_asr_api_error_streak");
+                    }
+
+                    bool showQuietPause = (streak >= BgApiErrorStreakThreshold);
+                    SafeBeginInvoke(delegate
+                    {
+                        if (_exiting || _disposed || myGen != CurrentTaskGen()) return;
+                        _activeCommandText = "";
+                        _recorder.FastBargeInMode = false;
+                        _capsule.SetRecognizingPulse(false);
+                        _capsule.SetLivePartialTranscript("");
+                        if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording && HasAnyAiBrainConfigured())
+                        {
+                            if (showQuietPause)
+                            {
+                                ShowQuietNetworkPauseBanner();
+                            }
+                            else if (CurrentState == CapsuleState.Working || CurrentState == CapsuleState.Retrying)
+                            {
+                                UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                            }
+                        }
+                        else if (!_handsFreeEnabled && CurrentState != CapsuleState.Standby)
+                        {
+                            UpdateUi(CapsuleState.Standby, "Готов · " + _capsule.HotkeyLabel);
+                        }
+                        ShowDeferredUpdatePillIfIdle();
+                        QueuePendingAsrDispatchFromUi();
+                    });
+                    return;
+                }
+
+                string apiErrMsg = FormatSafeApiErrorMessage(result, errCode);
+                AnswerCardSeverity errSev = isMissingKey ? AnswerCardSeverity.Error : AnswerCardSeverity.Warning;
+                int remAfterApiErrGrace = 0;
+                if (convOpen && !wakeReq && !isMissingKey)
+                {
+                    remAfterApiErrGrace = EnsureMinConversationRemainingSeconds(DialogUnheardGraceSeconds);
+                    TrayLogger.Log("DIALOG_API_ERR_GRACE rem_s=" + remAfterApiErrGrace);
+                }
+
+                SafeBeginInvoke(delegate
+                {
+                    if (_exiting || _disposed || myCancelGen != CurrentCancelGen()) return;
+                    bool isCurrentGen = (myGen == CurrentTaskGen());
+                    if (isCurrentGen)
+                    {
+                        _activeCommandText = "";
+                        _recorder.FastBargeInMode = false;
+                        _capsule.SetRecognizingPulse(false);
+                        _capsule.SetLivePartialTranscript("");
+                    }
+                    if (isMissingKey)
+                    {
+                        PlayCue(MB_ICONHAND);
+                    }
+                    _capsule.ShowAnswer(apiErrMsg, "", errSev);
+                    if (isCurrentGen)
+                    {
+                        if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording && HasAnyAiBrainConfigured())
+                        {
+                            if (remAfterApiErrGrace > 0 &&
+                                string.Equals(_listeningMode, UserSettings.ModeWakeWord, StringComparison.OrdinalIgnoreCase))
+                            {
+                                _capsule.SetWakeDialogHint(true);
+                                _capsule.SetWakeDialogCountdown(remAfterApiErrGrace);
+                            }
+                            UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                        }
+                        else if (isMissingKey)
+                        {
+                            UpdateUi(CapsuleState.Error, "Ключ ИИ не задан");
+                        }
+                        else
+                        {
+                            UpdateUi(CapsuleState.Standby, "Готов · " + _capsule.HotkeyLabel);
+                        }
+                        ShowDeferredUpdatePillIfIdle();
+                        if (!isMissingKey)
+                        {
+                            QueuePendingAsrDispatchFromUi();
+                        }
+                    }
+                });
+                if (isMissingKey)
+                {
+                    ClearPendingAsrQueue();
+                }
+                return;
+            }
+
+            // Empty string means VoiceIntent.Ignore / noise -> stay calmly in Listening with ZERO UI flicker,
+            // OR apply graceful unheard recovery when voiced speech occurred inside an active dialog window
+            if (string.IsNullOrEmpty(result))
+            {
+                bool isTextTask = !string.IsNullOrEmpty(trimmedText);
+                bool wasSilentOrDedup = _engine.LastIgnoreWasSilentOrDedup;
+                bool isActiveDialogUnheard =
+                    (detectedIntent == VoiceIntent.Ignore) &&
+                    convOpen &&
+                    !wakeReq &&
+                    !isTextTask &&
+                    !wasSilentOrDedup &&
+                    audioMeta != null &&
+                    audioMeta.VoicedMs >= DialogUnheardMinVoicedMs;
+
+                if (isActiveDialogUnheard)
+                {
+                    int remAfterGrace = EnsureMinConversationRemainingSeconds(DialogUnheardGraceSeconds);
+                    TrayLogger.Log(string.Format(
+                        "DIALOG_UNHEARD_GRACE rem_s={0} voiced_ms={1}",
+                        remAfterGrace,
+                        audioMeta.VoicedMs));
+
+                    SafeBeginInvoke(delegate
+                    {
+                        if (_exiting || _disposed || myGen != CurrentTaskGen()) return;
+                        _activeCommandText = "";
+                        _recorder.FastBargeInMode = false;
+                        _capsule.SetRecognizingPulse(false);
+                        _capsule.SetLivePartialTranscript("");
+                        if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
+                        {
+                            if (string.Equals(_listeningMode, UserSettings.ModeWakeWord, StringComparison.OrdinalIgnoreCase))
+                            {
+                                _capsule.SetWakeDialogHint(true);
+                                _capsule.SetWakeDialogCountdown(remAfterGrace);
+                            }
+                            UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                            _capsule.ShowCalmUnheardHint("Не расслышал\u00A0— повторите");
+                        }
+                        else if (CurrentState == CapsuleState.Working || CurrentState == CapsuleState.Retrying || !_handsFreeEnabled)
+                        {
+                            UpdateUi(CapsuleState.Standby, "Готов · " + _capsule.HotkeyLabel);
+                            _capsule.ShowCalmUnheardHint("Не расслышал\u00A0— повторите");
+                        }
+                        QueuePendingAsrDispatchFromUi();
+                    });
+                    return;
+                }
+
+                SafeBeginInvoke(delegate
+                {
+                    if (_exiting || _disposed || myGen != CurrentTaskGen()) return;
+                    _activeCommandText = "";
+                    _recorder.FastBargeInMode = false;
+                    _capsule.SetRecognizingPulse(false);
+                    _capsule.SetLivePartialTranscript("");
+                    if (CurrentState == CapsuleState.Working || CurrentState == CapsuleState.Retrying)
+                    {
+                        if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
+                        {
+                            UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                        }
+                        else
+                        {
+                            UpdateUi(CapsuleState.Standby, "Готов · " + _capsule.HotkeyLabel);
+                        }
+                    }
+                    else if (!_handsFreeEnabled && CurrentState == CapsuleState.Listening)
+                    {
+                        UpdateUi(CapsuleState.Standby, "Готов · " + _capsule.HotkeyLabel);
+                    }
+                    QueuePendingAsrDispatchFromUi();
+                });
+                return;
+            }
+
+            string finalMsg = result.Trim();
+            string transcript = !string.IsNullOrEmpty(resolvedTranscript)
+                ? resolvedTranscript.Trim()
+                : (!string.IsNullOrEmpty(_engine.LastResolvedCommand) ? _engine.LastResolvedCommand.Trim() : trimmedText);
+
+            bool engineErrored = wasError || _engine.LastOutcomeWasError;
+            bool isErr = engineErrored ||
+                         finalMsg.StartsWith("Ошибка", StringComparison.OrdinalIgnoreCase) ||
+                         finalMsg.StartsWith("Не найден", StringComparison.OrdinalIgnoreCase) ||
+                         finalMsg.StartsWith("Не удалось", StringComparison.OrdinalIgnoreCase);
+            bool isStopped = detectedIntent == VoiceIntent.Stop ||
+                             string.Equals(finalMsg, "Остановлено.", StringComparison.OrdinalIgnoreCase);
+
+            // NEVER extend conversation window on Stop or Error!
+            if (!isErr && !isStopped)
+            {
+                ClearBgApiErrorStreak();
+                lock (_lastCmdLock)
+                {
+                    if (!string.IsNullOrEmpty(transcript))
+                    {
+                        _lastCompletedCommand = transcript;
+                        _lastUserCommand = transcript;
+                    }
+                    _lastCompletedTickMs = NativeMethods.GetTickCount64();
+                }
+                MarkConversationCommand();
+            }
+            else if (!string.IsNullOrEmpty(transcript))
+            {
+                lock (_lastCmdLock)
+                {
+                    _lastUserCommand = transcript;
+                }
+                MarkActivity();
+            }
+
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed || myCancelGen != CurrentCancelGen()) return;
+                bool isCurrentGen = (myGen == CurrentTaskGen());
+                if (isCurrentGen)
+                {
+                    _activeCommandText = "";
+                    _recorder.FastBargeInMode = false;
+                    _capsule.SetRecognizingPulse(false);
+                    _capsule.SetLivePartialTranscript("");
+                }
+
+                bool isWarning = !isErr && !isStopped &&
+                                 (finalMsg.StartsWith("Предупреждение", StringComparison.OrdinalIgnoreCase) ||
+                                  finalMsg.IndexOf("Администратора", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                  finalMsg.IndexOf("UIPI", StringComparison.OrdinalIgnoreCase) >= 0);
+
+                if (isCurrentGen || !isStopped)
+                {
+                    PlayCue(isErr ? MB_ICONHAND : MB_ICONASTERISK);
+                }
+
+                if (isErr)
+                {
+                    _capsule.ShowAnswer(finalMsg, transcript, AnswerCardSeverity.Error);
+                    if (isCurrentGen)
+                    {
+                        if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording && HasAnyAiBrainConfigured())
+                        {
+                            UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                        }
+                        else if (!HasAnyAiBrainConfigured())
+                        {
+                            UpdateUi(CapsuleState.Error, Truncate(finalMsg, 58));
+                        }
+                        else
+                        {
+                            UpdateUi(CapsuleState.Standby, "Готов · " + _capsule.HotkeyLabel);
+                        }
+                    }
+                }
+                else if (isStopped)
+                {
+                    if (isCurrentGen)
+                    {
+                        if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
+                        {
+                            UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                        }
+                        else
+                        {
+                            UpdateUi(CapsuleState.Standby, "Остановлено · " + _capsule.HotkeyLabel);
+                        }
+                    }
+                }
+                else
+                {
+                    AnswerCardSeverity sev = isWarning ? AnswerCardSeverity.Warning : AnswerCardSeverity.Normal;
+                    _capsule.ShowAnswer(finalMsg, transcript, sev);
+                    if (isCurrentGen)
+                    {
+                        if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
+                        {
+                            UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                        }
+                        else
+                        {
+                            UpdateUi(CapsuleState.Standby, "Готов · " + _capsule.HotkeyLabel);
+                        }
+                    }
+                }
+
+                if (isCurrentGen)
+                {
+                    ShowDeferredUpdatePillIfIdle();
+                    QueuePendingAsrDispatchFromUi();
+                }
+            });
+        }
+
+        private void ClearBgApiErrorStreak()
+        {
+            lock (_bgApiErrLock)
+            {
+                _bgApiErrTicks.Clear();
+                _bgNetPauseUntilTickMs = 0UL;
+            }
+        }
+
+        private int RecordBgApiErrorAndCheckStreak()
+        {
+            ulong now = NativeMethods.GetTickCount64();
+            lock (_bgApiErrLock)
+            {
+                while (_bgApiErrTicks.Count > 0)
+                {
+                    ulong oldest = _bgApiErrTicks.Peek();
+                    if (now >= oldest && (now - oldest) > BgApiErrorWindowMs)
+                    {
+                        _bgApiErrTicks.Dequeue();
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                _bgApiErrTicks.Enqueue(now);
+                return _bgApiErrTicks.Count;
+            }
+        }
+
+        private void ShowQuietNetworkPauseBanner()
+        {
+            ulong now = NativeMethods.GetTickCount64();
+            lock (_bgApiErrLock)
+            {
+                _bgNetPauseUntilTickMs = now + BgNetPauseBannerMs;
+            }
+            UpdateUi(CapsuleState.Listening, "Пауза связи");
+            int mySeq = Interlocked.Increment(ref _bgPauseBannerSeq);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                if (_disposeEvent.WaitOne((int)BgNetPauseBannerMs)) return;
+                SafeBeginInvoke(delegate
+                {
+                    if (_exiting || _disposed) return;
+                    ulong cur = NativeMethods.GetTickCount64();
+                    ulong until;
+                    lock (_bgApiErrLock)
+                    {
+                        until = _bgNetPauseUntilTickMs;
+                    }
+                    if (Interlocked.CompareExchange(ref _bgPauseBannerSeq, 0, 0) == mySeq &&
+                        cur >= until &&
+                        CurrentState == CapsuleState.Listening &&
+                        !_isTaskExecuting && !_isAsrPreGateRunning)
+                    {
+                        UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                    }
+                });
+            });
+        }
+
+        private static string FormatSafeApiErrorMessage(string rawResult, string errCode)
+        {
+            string trimmed = (rawResult ?? "").Trim();
+            if (string.IsNullOrEmpty(trimmed) ||
+                trimmed.IndexOf("http_", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                trimmed.IndexOf("GEMINI_API_KEY", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                trimmed.IndexOf("Запрос был прерван:", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return ErrorHumanizer.HumanizeApiError(errCode, true);
+            }
+            return trimmed;
+        }
+
+        private void OnIdleTrimTimerTick(object state)
+        {
+            if (_exiting || _disposed) return;
+
+            EnsureAudioNotificationsInitializedOnce();
+            SyncSoftVadPreFilter();
+            SyncLiveStreamingRecorderFlag();
+
+            // v11 S20(4): If LiveStreamingAsr is connected while sidecar has Whisper weights loaded,
+            // unload Whisper immediately to stay in lightweight 59MB Silero VAD v6 mode;
+            // if LiveStreamingAsr auth failed, promote to auto Whisper fallback.
+            if (_liveAsr != null && _liveAsr.IsConnected)
+            {
+                LocalAsrSidecar sc = _localAsr;
+                if (sc != null && string.Equals(sc.ActiveMode, "full", StringComparison.OrdinalIgnoreCase))
+                {
+                    try { sc.RequestIdleUnload(); } catch { }
+                }
+            }
+            else if (_liveAsr != null && _liveAsr.AuthFailed)
+            {
+                PromoteLocalAsrToAutoWhisperIfNeeded("live_asr_auth_failed");
+            }
+
+            if (IsTaskRunning() || IsDialogActivityHeld()) return;
+            ShowDeferredUpdatePillIfIdle();
+            SyncDialogStateAndRecorderMode();
+            long lastAct = Interlocked.Read(ref _lastActivityTickMs);
+            if (lastAct <= 0) return;
+
+            ulong now = NativeMethods.GetTickCount64();
+            if (now < (ulong)lastAct) return;
+            ulong idleMs = now - (ulong)lastAct;
+
+            // 1. Working Set trim (>45 MB, >=90s idle — avoids page-fault storms)
+            if (!_trimmedDuringCurrentIdle && idleMs >= IdleWorkingSetTrimDelayMs)
+            {
+                try
+                {
+                    using (var cur = Process.GetCurrentProcess())
+                    {
+                        if (cur.WorkingSet64 > WorkingSetTrimThresholdBytes)
+                        {
+                            if (NativeMethods.SetProcessWorkingSetSize(cur.Handle, new IntPtr(-1), new IntPtr(-1)))
+                            {
+                                _trimmedDuringCurrentIdle = true;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            // 2. Idle-only LOH compaction (>=30s idle, >12 MB managed heap, never on hot task thread!)
+            if (!_lohCompactedDuringCurrentIdle && idleMs >= IdleLohCompactDelayMs && !IsTaskRunning())
+            {
+                try
+                {
+                    if (GC.GetTotalMemory(false) > LohCompactMemoryThresholdBytes)
+                    {
+                        GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+                        GC.Collect(2, GCCollectionMode.Forced, true, true);
+                        _lohCompactedDuringCurrentIdle = true;
+                    }
+                }
+                catch { }
+            }
+
+            // 3. Release idle WinRT OcrEngine instances after 60s idle
+            if (!_ocrTrimmedDuringCurrentIdle && idleMs >= IdleOcrTrimDelayMs && !IsTaskRunning())
+            {
+                try
+                {
+                    ScreenAndUia.TrimIdleOcrEngines();
+                    _ocrTrimmedDuringCurrentIdle = true;
+                }
+                catch { }
+            }
+
+            // 4. Request LocalAsrSidecar idle Whisper model unload after 180s idle
+            if (!_sidecarUnloadedDuringCurrentIdle && idleMs >= IdleSidecarUnloadDelayMs && !IsTaskRunning())
+            {
+                try
+                {
+                    if (_localAsr != null)
+                    {
+                        _localAsr.RequestIdleUnload();
+                    }
+                    _sidecarUnloadedDuringCurrentIdle = true;
+                }
+                catch { }
+            }
+        }
+
+        private int CurrentTaskGen()
+        {
+            return Interlocked.CompareExchange(ref _taskGen, 0, 0);
+        }
+
+        private int CurrentCancelGen()
+        {
+            return Interlocked.CompareExchange(ref _cancelGen, 0, 0);
+        }
+
+        private int CurrentBargeInGen()
+        {
+            return Interlocked.CompareExchange(ref _bargeInGen, 0, 0);
+        }
+
+        private bool IsTaskRunning()
+        {
+            return Interlocked.CompareExchange(ref _runningGen, 0, 0) != 0;
+        }
+
+        private void CancelWorkTokenOnly()
+        {
+            CancellationTokenSource c = null;
+            lock (_dispatchLock)
+            {
+                Interlocked.Increment(ref _taskGen);
+                Interlocked.Increment(ref _cancelGen);
+                Interlocked.Exchange(ref _runningGen, 0);
+                _isAsrPreGateRunning = false;
+                _isTaskExecuting = false;
+                lock (_ctsLock)
+                {
+                    c = _cts;
+                    _cts = null;
+                }
+            }
+            if (c != null)
+            {
+                try { c.Cancel(); } catch { }
+            }
+            // NEVER call c.Dispose() here — RunAgentWorker's finally strictly owns Dispose()!
+            SyncDialogStateAndRecorderMode();
+        }
+
+        private void CancelBargeInTokenOnly()
+        {
+            CancellationTokenSource b = null;
+            lock (_dispatchLock)
+            {
+                Interlocked.Increment(ref _bargeInGen);
+                lock (_bargeInLock)
+                {
+                    b = _bargeInCts;
+                    _bargeInCts = null;
+                }
+            }
+            if (b != null)
+            {
+                try { b.Cancel(); } catch { }
+            }
+            // NEVER call b.Dispose() here — RunBargeInWorker's finally strictly owns Dispose()!
+        }
+
+        private void CancelWork(bool showStoppedMessage)
+        {
+            CancelHeldWavFallback("cancel_work");
+            if (DesktopOps.IsReadingScrollActive)
+            {
+                try { DesktopOps.ControlReadingScroll("stop"); } catch { }
+            }
+            ClearPendingAsrQueue();
+            CancelWorkTokenOnly();
+            CancelBargeInTokenOnly();
+            try { ScreenOverlayHost.HideReadingHud(); } catch { }
+            try { _client.ResetLiveBrainSession(); } catch { }
+            _recorder.FastBargeInMode = false;
+            _activeCommandText = "";
+            if (!_exiting && !_disposed)
+            {
+                SafeBeginInvoke(delegate
+                {
+                    if (_exiting || _disposed) return;
+                    _capsule.SetRecognizingPulse(false);
+                    _capsule.SetLivePartialTranscript("");
+                });
+            }
+            if (showStoppedMessage && (CurrentState == CapsuleState.Working || CurrentState == CapsuleState.Retrying))
+            {
+                UpdateUi(CapsuleState.Standby, "Остановлено · готов к новой команде");
+            }
+        }
+
+        private void SafeBeginInvoke(Action action)
+        {
+            SafeBeginInvoke(DispatcherPriority.Normal, action);
+        }
+
+        private void SafeBeginInvoke(DispatcherPriority priority, Action action)
+        {
+            if (action == null || _exiting || _disposed || _dispatcher == null) return;
+            try
+            {
+                if (_dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished) return;
+                _dispatcher.BeginInvoke(priority, action);
+            }
+            catch { }
+        }
+
+        private System.Drawing.Icon GetTrayIconForState(CapsuleState state)
+        {
+            if (state == CapsuleState.Listening)
+            {
+                if (_iconListening == null) _iconListening = BuildTrayIcon(System.Drawing.Color.FromArgb(45, 212, 154));
+                return _iconListening;
+            }
+            if (state == CapsuleState.Working || state == CapsuleState.Retrying)
+            {
+                if (_iconWorking == null) _iconWorking = BuildTrayIcon(System.Drawing.Color.FromArgb(125, 211, 252));
+                return _iconWorking;
+            }
+            if (state == CapsuleState.Error)
+            {
+                if (_iconError == null) _iconError = BuildTrayIcon(System.Drawing.Color.FromArgb(255, 152, 149));
+                return _iconError;
+            }
+            if (_iconReady == null) _iconReady = BuildTrayIcon(System.Drawing.Color.FromArgb(178, 184, 196));
+            return _iconReady;
+        }
+
+        private void SyncTrayVisualsForState(CapsuleState state)
+        {
+            string friendly = GetFriendlyModelTierName(_client.ActiveTier);
+            if (state == CapsuleState.Listening)
+            {
+                _lastStatusText = "Статус: слушаю (" + friendly + ")";
+                if (_tray != null) _tray.Icon = GetTrayIconForState(CapsuleState.Listening);
+                SetTrayText("Skydive: слушаю микрофон…");
+            }
+            else if (state == CapsuleState.Working)
+            {
+                _lastStatusText = "Статус: выполняю задачу…";
+                if (_tray != null) _tray.Icon = GetTrayIconForState(CapsuleState.Working);
+                SetTrayText("Skydive: выполняю задачу…");
+            }
+            else if (state == CapsuleState.Retrying)
+            {
+                _lastStatusText = "Статус: повтор запроса…";
+                if (_tray != null) _tray.Icon = GetTrayIconForState(CapsuleState.Retrying);
+                SetTrayText("Skydive: повтор запроса…");
+            }
+            else if (state == CapsuleState.Error)
+            {
+                _lastStatusText = "Статус: ошибка (см. журнал)";
+                if (_tray != null) _tray.Icon = GetTrayIconForState(CapsuleState.Error);
+                SetTrayText("Skydive: ошибка (см. журнал)");
+            }
+            else
+            {
+                _lastStatusText = "Статус: готов (" + friendly + ")";
+                if (_tray != null) _tray.Icon = GetTrayIconForState(CapsuleState.Standby);
+                SetTrayText("Skydive: готов (" + _capsule.HotkeyLabel + ")");
+            }
+
+            if (_statusItem != null)
+            {
+                _statusItem.Text = _lastStatusText;
+            }
+        }
+
+        private void UpdateUi(CapsuleState state, string detail)
+        {
+            CurrentState = state;
+            if (state != CapsuleState.Listening)
+            {
+                _capsule.UpdateAudioLevel(0.0);
+            }
+            _capsule.ApplyState(state, detail);
+            SyncTrayVisualsForState(state);
+        }
+
+        private void SetTrayText(string text)
+        {
+            if (_tray == null) return;
+            try
+            {
+                _tray.Text = Truncate(text, 63);
+            }
+            catch { }
+        }
+
+        private void OpenLog()
+        {
+            try
+            {
+                if (!File.Exists(TrayLogger.LogFile)) TrayLogger.Reset("Skydive Log");
+                string notepadPath = Path.Combine(Environment.SystemDirectory, "notepad.exe");
+                var psi = new ProcessStartInfo(notepadPath, "\"" + TrayLogger.LogFile + "\"");
+                psi.UseShellExecute = false;
+                using (Process proc = Process.Start(psi))
+                {
+                }
+            }
+            catch { }
+        }
+
+        private void RestartApp()
+        {
+            if (_exiting) return;
+            TrayLogger.Log("RESTART_REQUESTED");
+            try
+            {
+                string exePath = typeof(Program).Assembly.Location;
+                if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath))
+                {
+                    using (Process cur = Process.GetCurrentProcess())
+                    {
+                        exePath = cur.MainModule.FileName;
+                    }
+                }
+                if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+                {
+                    var psi = new ProcessStartInfo(exePath, "--restart-wait");
+                    psi.UseShellExecute = false;
+                    psi.WorkingDirectory = Path.GetDirectoryName(exePath);
+                    using (Process started = Process.Start(psi))
+                    {
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("RESTART_ERR: " + ex.Message);
+            }
+            ExitApp();
+        }
+
+        private void ExitApp()
+        {
+            if (_exiting) return;
+            _exiting = true;
+            CancelWork(false);
+            CloseOverlaySafe();
+            try { _capsule.UnregisterGlobalHotkey(); } catch { }
+            _capsule.AllowRealClose = true;
+            Dispose();
+            System.Windows.Application app = System.Windows.Application.Current;
+            if (app != null)
+            {
+                app.Shutdown();
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _exiting = true;
+
+            try { _disposeEvent.Set(); } catch { }
+
+            // Unhook static & instance events cleanly
+            DesktopOps.ConfirmHighRiskAction = null;
+            try { NativeMethods.DefaultCaptureDeviceChanged -= OnDefaultCaptureDeviceChanged; } catch { }
+            try { NativeMethods.DefaultRenderDeviceChanged -= OnDefaultRenderDeviceChanged; } catch { }
+
+            try { _duckingMonitor.SpeakerActivityChanged -= OnSpeakerActivityChanged; } catch { }
+            try { _recorder.SpeechStarted -= OnSpeechStarted; } catch { }
+            try { _recorder.SpeechEnded -= OnSpeechEnded; } catch { }
+            try { _recorder.DialogActiveMode = false; } catch { }
+            try { _recorder.StreamingAsrActive = false; } catch { }
+            try { if (_rawPcmHooked) _recorder.RawPcmChunkCaptured -= OnRawPcmChunkCaptured; } catch { }
+            try { _recorder.LevelChanged -= OnAudioLevelChanged; } catch { }
+            try { _recorder.RecordingFinishedEx -= OnRecordingFinishedEx; } catch { }
+            try { _recorder.DeviceOpened -= OnRecorderDeviceOpened; } catch { }
+            try { _recorder.ErrorOccurred -= OnRecorderError; } catch { }
+            try { _recorder.DeadMicDetected -= OnDeadMicDetected; } catch { }
+
+            try
+            {
+                if (_liveAsr != null)
+                {
+                    _liveAsr.InterimTranscriptUpdated -= OnLiveAsrInterimTranscript;
+                    _liveAsr.FinalTranscriptReady -= OnLiveAsrFinalTranscript;
+                    _liveAsr.ServerVoiceActivityChanged -= OnLiveAsrServerVadChanged;
+                    _liveAsr.Dispose();
+                }
+            }
+            catch { }
+
+            try { _capsule.CommandSubmitted -= OnCommandSubmitted; } catch { }
+            try { _capsule.MicToggled -= OnCapsuleMicToggled; } catch { }
+            try { _capsule.GlobalHotkeyPressed -= OnGlobalHotkeyPressed; } catch { }
+            try { _capsule.TypeHotkeyPressed -= OnTypeHotkeyPressed; } catch { }
+            try { _capsule.HideRequested -= OnHideRequested; } catch { }
+            try { _capsule.RetryRequested -= OnRetryRequested; } catch { }
+            try { _capsule.EditTranscriptRequested -= OnEditTranscriptRequested; } catch { }
+            try { _capsule.PositionChanged -= OnCapsulePositionChanged; } catch { }
+            try { _capsule.SettingsMenuRequested -= OnSettingsMenuRequested; } catch { }
+            try { _capsule.SettingsHubRequested -= OnSettingsHubRequested; } catch { }
+            try { _capsule.ListeningModeSelected -= OnCapsuleListeningModeSelected; } catch { }
+            try { _capsule.ResetPositionRequested -= OnCapsuleResetPositionRequested; } catch { }
+            try { _capsule.OnboardingDismissed -= OnCapsuleOnboardingDismissed; } catch { }
+
+            try
+            {
+                SettingsModalWindow sw = _settingsWindow;
+                _settingsWindow = null;
+                if (sw != null)
+                {
+                    sw.SettingsApplied -= OnSettingsAppliedFromModal;
+                    if (_dispatcher != null && _dispatcher.CheckAccess())
+                    {
+                        sw.Close();
+                    }
+                    else if (_dispatcher != null && !_dispatcher.HasShutdownStarted && !_dispatcher.HasShutdownFinished)
+                    {
+                        _dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(delegate
+                        {
+                            try { sw.Close(); } catch { }
+                        }));
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (_dialogWindowTimer != null)
+                {
+                    _dialogWindowTimer.Tick -= OnDialogWindowTimerTick;
+                    if (_dispatcher != null && _dispatcher.CheckAccess())
+                    {
+                        _dialogWindowTimer.Stop();
+                    }
+                }
+            }
+            catch { }
+
+            try { _updateCts.Cancel(); } catch { }
+
+            CancelHeldWavFallback("dispose");
+            ClearPendingAsrQueue();
+            CancelWorkTokenOnly();
+            CancelBargeInTokenOnly();
+            CloseOverlaySafe();
+
+            // Wait for any in-flight timer callbacks to finish before tearing down
+            try
+            {
+                if (_updateCheckTimer != null)
+                {
+                    using (var updTimerDone = new ManualResetEvent(false))
+                    {
+                        if (_updateCheckTimer.Dispose(updTimerDone))
+                        {
+                            updTimerDone.WaitOne(350);
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (_idleTrimTimer != null)
+                {
+                    using (var timerDone = new ManualResetEvent(false))
+                    {
+                        if (_idleTrimTimer.Dispose(timerDone))
+                        {
+                            timerDone.WaitOne(500);
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            try { _updateCts.Dispose(); } catch { }
+            try { _engine.AttachLocalAsrSidecar(null); } catch { }
+            lock (_localAsrSwapLock)
+            {
+                try { if (_localAsr != null) _localAsr.Dispose(); } catch { }
+                _localAsr = null;
+            }
+            try { _duckingMonitor.Dispose(); } catch { }
+            try { _recorder.Dispose(); } catch { }
+            try { if (_client != null) _client.Dispose(); } catch { }
+
+            try
+            {
+                if (_tray != null)
+                {
+                    _tray.MouseClick -= OnTrayMouseClick;
+                    _tray.Visible = false;
+                    _tray.Dispose();
+                }
+            }
+            catch { }
+            try
+            {
+                if (_menu != null)
+                {
+                    _menu.Opening -= OnTrayMenuOpening;
+                    _menu.Dispose();
+                }
+            }
+            catch { }
+            try { if (_menuFont != null) _menuFont.Dispose(); } catch { }
+            try { if (_iconReady != null) _iconReady.Dispose(); } catch { }
+            try { if (_iconListening != null) _iconListening.Dispose(); } catch { }
+            try { if (_iconWorking != null) _iconWorking.Dispose(); } catch { }
+            try { if (_iconError != null) _iconError.Dispose(); } catch { }
+            try { _disposeEvent.Dispose(); } catch { }
+        }
+
+        // === v11 Multi-Provider, Settings Hub, AutoUpdater & Local ASR Mode Wiring ===
+
+        private bool HasAnyAiBrainConfigured()
+        {
+            try
+            {
+                if (ProviderVault.HasAnyConfiguredKeyOrCli(_settings))
+                {
+                    return true;
+                }
+            }
+            catch { }
+            return _client != null && _client.HasApiKey;
+        }
+
+        private bool HasGeminiApiKeyAvailable()
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(ProviderVault.GetPrimaryGeminiKey()))
+                {
+                    return true;
+                }
+            }
+            catch { }
+            return _client != null && _client.HasApiKey;
+        }
+
+        internal static string ResolveEffectiveLocalAsrMode(string configuredLocalAsrMode, bool enableLiveStreaming, bool hasCloudAsrKey)
+        {
+            string mode = string.IsNullOrEmpty(configuredLocalAsrMode) ? UserSettings.LocalAsrAuto : configuredLocalAsrMode;
+            if (string.Equals(mode, UserSettings.LocalAsrAuto, StringComparison.OrdinalIgnoreCase) &&
+                enableLiveStreaming &&
+                hasCloudAsrKey)
+            {
+                return UserSettings.LocalAsrVadOnly;
+            }
+            return mode;
+        }
+
+        private void PromoteLocalAsrToAutoWhisperIfNeeded(string reason)
+        {
+            if (_exiting || _disposed || !_localAsrInVadOnlyForLive) return;
+            if (!string.Equals(_settings.LocalAsrMode, UserSettings.LocalAsrAuto, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            LocalAsrSidecar oldSidecar = null;
+            LocalAsrSidecar nextSidecar = null;
+            lock (_localAsrSwapLock)
+            {
+                if (_exiting || _disposed || !_localAsrInVadOnlyForLive) return;
+                _localAsrInVadOnlyForLive = false;
+                oldSidecar = _localAsr;
+                nextSidecar = new LocalAsrSidecar(UserSettings.LocalAsrAuto, _settings.LocalPythonPath);
+                _localAsr = nextSidecar;
+            }
+
+            try { _engine.AttachLocalAsrSidecar(nextSidecar); } catch { }
+            try { nextSidecar.StartBackgroundWarmup(); } catch { }
+            if (oldSidecar != null)
+            {
+                try { oldSidecar.Dispose(); } catch { }
+            }
+            TrayLogger.Log("LOCAL_ASR_PROMOTED_FULL_WHISPER reason=" + (reason ?? "cloud_unavailable"));
+        }
+
+        internal void NotifyTtsPlaybackEnded()
+        {
+            Interlocked.Exchange(ref _lastTtsEndTickMs, (long)NativeMethods.GetTickCount64());
+        }
+
+        private void OnSettingsHubRequested()
+        {
+            if (_exiting || _disposed) return;
+            SafeBeginInvoke(OpenSettingsHub);
+        }
+
+        private void OpenSettingsHub()
+        {
+            if (_exiting || _disposed) return;
+            try
+            {
+                if (_settingsWindow != null)
+                {
+                    if (_settingsWindow.WindowState == System.Windows.WindowState.Minimized)
+                    {
+                        _settingsWindow.WindowState = System.Windows.WindowState.Normal;
+                    }
+                    _settingsWindow.Show();
+                    _settingsWindow.Activate();
+                    return;
+                }
+
+                // R1 [S4]: SettingsModalWindow Tab 4 runs AutoUpdater.CheckForUpdateSync directly and
+                // renders status in-modal; pass null callback so manual modal check never spawns a
+                // duplicate background HTTP fetch or Capsule toast behind the modal.
+                SettingsModalWindow win = new SettingsModalWindow(CloneSettingsSnapshot(), null);
+                win.SettingsApplied += OnSettingsAppliedFromModal;
+                win.Closed += delegate
+                {
+                    try { win.SettingsApplied -= OnSettingsAppliedFromModal; } catch { }
+                    if (object.ReferenceEquals(_settingsWindow, win))
+                    {
+                        _settingsWindow = null;
+                    }
+                };
+                _settingsWindow = win;
+                win.Show();
+                win.Activate();
+                TrayLogger.Log("SETTINGS_HUB_OPENED");
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("SETTINGS_HUB_OPEN_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+            }
+        }
+
+        private void OnSettingsAppliedFromModal(UserSettings applied)
+        {
+            if (_exiting || _disposed || applied == null) return;
+            // R1 [C3]: Clear process-wide model quota/RPD cooldowns immediately so newly added
+            // Gemini/provider keys work right away without restarting Skydive.
+            try { if (_client != null) _client.ClearRuntimeQuotaCooldowns(); } catch { }
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                ApplySettingsFromHubOnUi(applied);
+            });
+        }
+
+        private void ApplySettingsFromHubOnUi(UserSettings applied)
+        {
+            string prevMode = _listeningMode;
+            bool prevOverlay = _settings.EnableScreenOverlay;
+
+            _settings.ActiveProviderStrategy = applied.ActiveProviderStrategy;
+            _settings.EnableClaudeCliBridge = applied.EnableClaudeCliBridge;
+            _settings.EnableCodexCliBridge = applied.EnableCodexCliBridge;
+            _settings.EnableAutoUpdateCheck = applied.EnableAutoUpdateCheck;
+            _settings.UpdateManifestUrl = applied.UpdateManifestUrl;
+            _settings.GitHubRepoSlug = applied.GitHubRepoSlug;
+            _settings.PreferredSmartModel = applied.PreferredSmartModel;
+            _settings.PreferredFastModel = applied.PreferredFastModel;
+
+            _settings.ListeningMode = applied.ListeningMode;
+            _settings.DialogTimeoutSec = applied.DialogTimeoutSec;
+            _settings.EnableScreenOverlay = applied.EnableScreenOverlay;
+            _settings.EnableLiveStreaming = applied.EnableLiveStreaming;
+            _settings.EnableLiveBrainWs = applied.EnableLiveBrainWs;
+            _settings.ModelTier = applied.ModelTier;
+            _settings.SoundCuesEnabled = applied.SoundCuesEnabled;
+            _settings.CompactMode = applied.CompactMode;
+            _settings.ClickThroughIdle = applied.ClickThroughIdle;
+            _settings.ExcludeFromCapture = applied.ExcludeFromCapture;
+            _settings.AnswerAutoHideSec = applied.AnswerAutoHideSec;
+            _settings.LocalAsrMode = applied.LocalAsrMode;
+            _settings.LocalPythonPath = applied.LocalPythonPath;
+            _settings.Normalize();
+
+            try { ProviderVault.RegisterAllSecretsForScrubbing(); } catch { }
+
+            _soundCuesEnabled = _settings.SoundCuesEnabled;
+            _client.ActiveTier = _settings.GetModelTierEnum();
+            _client.EnableLiveBrainWs = _settings.EnableLiveBrainWs;
+            _client.ActiveSettings = CloneSettingsSnapshot();
+            try { _client.ClearRuntimeQuotaCooldowns(); } catch { }
+            SaveSettingsAsync();
+
+            if (prevOverlay != _settings.EnableScreenOverlay)
+            {
+                if (_settings.EnableScreenOverlay)
+                {
+                    InitializeOverlayDeferred();
+                }
+                else
+                {
+                    CloseOverlaySafe();
+                }
+            }
+
+            bool hasGeminiKey = HasGeminiApiKeyAvailable();
+            bool wantLiveAsr = _settings.EnableLiveStreaming && hasGeminiKey;
+            if (_liveAsr != null)
+            {
+                if (wantLiveAsr)
+                {
+                    if (!_rawPcmHooked)
+                    {
+                        _recorder.RawPcmChunkCaptured += OnRawPcmChunkCaptured;
+                        _rawPcmHooked = true;
+                    }
+                    _liveAsr.IsEnabled = true;
+                    if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
+                    {
+                        TryEnsureLiveAsrStartedThrottled();
+                    }
+                }
+                else
+                {
+                    _liveAsr.IsEnabled = false;
+                    StopLiveAsrSessionSafe();
+                    if (!_settings.EnableLiveStreaming)
+                    {
+                        PromoteLocalAsrToAutoWhisperIfNeeded("live_streaming_disabled");
+                    }
+                }
+            }
+
+            if (!string.Equals(prevMode, _settings.ListeningMode, StringComparison.OrdinalIgnoreCase))
+            {
+                SetListeningMode(_settings.ListeningMode);
+            }
+            else
+            {
+                ApplySettingsToCapsule();
+                _capsule.SetDialogTimeoutSeconds(_settings.DialogTimeoutSec);
+            }
+
+            bool hasAnyBrain = HasAnyAiBrainConfigured();
+            if (CurrentState == CapsuleState.Error && hasAnyBrain)
+            {
+                if (_handsFreeEnabled && !_userMuted)
+                {
+                    if (!_recorder.IsRecording)
+                    {
+                        StartListening(true, "settings_applied");
+                    }
+                    else
+                    {
+                        UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                    }
+                }
+                else
+                {
+                    UpdateUi(CapsuleState.Standby, "Готов · " + _capsule.HotkeyLabel);
+                }
+            }
+            else
+            {
+                SyncTrayVisualsForState(CurrentState);
+            }
+
+            UpdateAllMenuChecks();
+            TrayLogger.Log(string.Format(
+                "SETTINGS_HUB_APPLIED strategy={0} mode={1} dialog_sec={2} overlay={3} live_asr={4} live_brain={5} auto_update={6} has_brain={7}",
+                _settings.ActiveProviderStrategy ?? "auto",
+                _settings.ListeningMode ?? "",
+                _settings.DialogTimeoutSec,
+                _settings.EnableScreenOverlay,
+                _settings.EnableLiveStreaming,
+                _settings.EnableLiveBrainWs,
+                _settings.EnableAutoUpdateCheck,
+                hasAnyBrain));
+        }
+
+        private void OnUpdateCheckTimerTick(object state)
+        {
+            if (_exiting || _disposed || !_settings.EnableAutoUpdateCheck) return;
+            TriggerUpdateCheckAsync(false);
+        }
+
+        private void TriggerUpdateCheckAsync(bool userInitiated)
+        {
+            if (_exiting || _disposed) return;
+            if (Interlocked.CompareExchange(ref _updateCheckInFlight, 1, 0) != 0)
+            {
+                return;
+            }
+
+            UserSettings settingsSnap = CloneSettingsSnapshot();
+            CancellationToken cancel = _updateCts.Token;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    if (_exiting || _disposed || cancel.IsCancellationRequested) return;
+
+                    string statusMsgRu;
+                    UpdateManifestInfo info = AutoUpdater.CheckForUpdateSync(settingsSnap, cancel, out statusMsgRu);
+                    if (_exiting || _disposed || cancel.IsCancellationRequested) return;
+
+                    if (info != null && !string.IsNullOrEmpty(info.Version))
+                    {
+                        bool busyNow = _isTaskExecuting || IsTaskRunning();
+                        lock (_updateLock)
+                        {
+                            _pendingUpdateInfo = info;
+                            _deferredUpdatePillPending = busyNow;
+                        }
+
+                        TrayLogger.Log("AUTO_UPDATE_AVAILABLE version=" + SecurityPolicy.ScrubSecretsForLog(info.Version));
+                        SafeBeginInvoke(delegate
+                        {
+                            if (_exiting || _disposed) return;
+                            SyncInstallUpdateMenuItem();
+                            if (!_isTaskExecuting && !IsTaskRunning())
+                            {
+                                lock (_updateLock) { _deferredUpdatePillPending = false; }
+                                _capsule.ShowUpdateAvailable(info.Version, info.ReleaseNotesRu ?? "", OnUpdateInstallClicked);
+                            }
+                            if (userInitiated && _settingsWindow == null)
+                            {
+                                _capsule.ShowAnswer(
+                                    ErrorHumanizer.HumanizeUpdateStatus("available", info.Version),
+                                    "",
+                                    AnswerCardSeverity.Normal);
+                            }
+                        });
+                    }
+                    else if (userInitiated)
+                    {
+                        string displayMsg = !string.IsNullOrWhiteSpace(statusMsgRu)
+                            ? statusMsgRu
+                            : ErrorHumanizer.HumanizeUpdateStatus("up_to_date", AutoUpdater.CurrentVersion);
+                        SafeBeginInvoke(delegate
+                        {
+                            if (_exiting || _disposed || _settingsWindow != null) return;
+                            _capsule.ShowAnswer(displayMsg, "", AnswerCardSeverity.Normal);
+                        });
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    TrayLogger.Log("AUTO_UPDATE_CHECK_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+                    if (userInitiated)
+                    {
+                        SafeBeginInvoke(delegate
+                        {
+                            if (_exiting || _disposed || _settingsWindow != null) return;
+                            _capsule.ShowAnswer(
+                                ErrorHumanizer.HumanizeUpdateStatus("check_failed", AutoUpdater.CurrentVersion),
+                                "",
+                                AnswerCardSeverity.Warning);
+                        });
+                    }
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _updateCheckInFlight, 0);
+                }
+            });
+        }
+
+        private void SyncInstallUpdateMenuItem()
+        {
+            if (_installUpdateItem == null) return;
+            UpdateManifestInfo info;
+            lock (_updateLock)
+            {
+                info = _pendingUpdateInfo;
+            }
+            if (info != null && !string.IsNullOrEmpty(info.Version))
+            {
+                string ver = info.Version.Trim();
+                if (ver.StartsWith("v", StringComparison.OrdinalIgnoreCase)) ver = ver.Substring(1);
+                _installUpdateItem.Text = "Установить обновление v" + ver;
+                _installUpdateItem.Visible = true;
+            }
+            else
+            {
+                _installUpdateItem.Visible = false;
+            }
+        }
+
+        private void ShowDeferredUpdatePillIfIdle()
+        {
+            if (_exiting || _disposed || _isTaskExecuting || IsTaskRunning()) return;
+            UpdateManifestInfo info = null;
+            lock (_updateLock)
+            {
+                if (_deferredUpdatePillPending && _pendingUpdateInfo != null && !string.IsNullOrEmpty(_pendingUpdateInfo.Version))
+                {
+                    info = _pendingUpdateInfo;
+                    _deferredUpdatePillPending = false;
+                }
+            }
+            if (info == null) return;
+
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed || _isTaskExecuting || IsTaskRunning()) return;
+                _capsule.ShowUpdateAvailable(info.Version, info.ReleaseNotesRu ?? "", OnUpdateInstallClicked);
+            });
+        }
+
+        private void OnUpdateInstallClicked()
+        {
+            if (_exiting || _disposed) return;
+            UpdateManifestInfo info;
+            lock (_updateLock)
+            {
+                info = _pendingUpdateInfo;
+            }
+            if (info == null || string.IsNullOrEmpty(info.Version)) return;
+
+            if (_isTaskExecuting || IsTaskRunning())
+            {
+                SafeBeginInvoke(delegate
+                {
+                    if (_exiting || _disposed) return;
+                    _capsule.ShowAnswer(
+                        ErrorHumanizer.HumanizeUpdateStatus("deferred_busy", info.Version),
+                        "",
+                        AnswerCardSeverity.Normal);
+                });
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _updateInstallInFlight, 1, 0) != 0)
+            {
+                return;
+            }
+
+            CancellationToken cancel = _updateCts.Token;
+            string cleanVer = info.Version.Trim();
+            if (cleanVer.StartsWith("v", StringComparison.OrdinalIgnoreCase)) cleanVer = cleanVer.Substring(1);
+
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                _capsule.HideUpdateAvailable();
+                UpdateUi(CapsuleState.Working, "Загружаю обновление v" + cleanVer + "…");
+            });
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                bool restarting = false;
+                try
+                {
+                    string stagedExe;
+                    string stagedCfg;
+                    string errRu;
+                    bool downloaded = AutoUpdater.DownloadAndStageUpdate(
+                        info,
+                        delegate(int pct)
+                        {
+                            int clamped = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
+                            SafeBeginInvoke(delegate
+                            {
+                                if (_exiting || _disposed) return;
+                                _capsule.ApplyState(CapsuleState.Working, "Обновление v" + cleanVer + " · " + clamped + "%");
+                            });
+                        },
+                        cancel,
+                        out stagedExe,
+                        out stagedCfg,
+                        out errRu);
+
+                    if (!downloaded)
+                    {
+                        string failMsg = !string.IsNullOrWhiteSpace(errRu)
+                            ? errRu
+                            : ErrorHumanizer.HumanizeUpdateStatus("download_failed", cleanVer);
+                        TrayLogger.Log("AUTO_UPDATE_STAGE_FAIL version=" + cleanVer);
+                        SafeBeginInvoke(delegate
+                        {
+                            if (_exiting || _disposed) return;
+                            RestoreIdleUiAfterUpdateAttempt();
+                            _capsule.ShowAnswer(failMsg, "", AnswerCardSeverity.Warning);
+                            _capsule.ShowUpdateAvailable(info.Version, info.ReleaseNotesRu ?? "", OnUpdateInstallClicked);
+                        });
+                        return;
+                    }
+
+                    string swapErrRu;
+                    bool launched = AutoUpdater.LaunchAtomicSwapAndRestart(stagedExe, stagedCfg, out swapErrRu);
+                    if (launched)
+                    {
+                        restarting = true;
+                        TrayLogger.Log("AUTO_UPDATE_SWAP_LAUNCHED version=" + cleanVer);
+                        SafeBeginInvoke(ExitApp);
+                        return;
+                    }
+
+                    string swapFailMsg = !string.IsNullOrWhiteSpace(swapErrRu)
+                        ? swapErrRu
+                        : ErrorHumanizer.HumanizeUpdateStatus("swap_failed", cleanVer);
+                    TrayLogger.Log("AUTO_UPDATE_SWAP_FAIL version=" + cleanVer);
+                    SafeBeginInvoke(delegate
+                    {
+                        if (_exiting || _disposed) return;
+                        RestoreIdleUiAfterUpdateAttempt();
+                        _capsule.ShowAnswer(swapFailMsg, "", AnswerCardSeverity.Warning);
+                        _capsule.ShowUpdateAvailable(info.Version, info.ReleaseNotesRu ?? "", OnUpdateInstallClicked);
+                    });
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    TrayLogger.Log("AUTO_UPDATE_INSTALL_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+                    SafeBeginInvoke(delegate
+                    {
+                        if (_exiting || _disposed) return;
+                        RestoreIdleUiAfterUpdateAttempt();
+                        _capsule.ShowAnswer(
+                            ErrorHumanizer.HumanizeUpdateStatus("download_failed", cleanVer),
+                            "",
+                            AnswerCardSeverity.Warning);
+                        _capsule.ShowUpdateAvailable(info.Version, info.ReleaseNotesRu ?? "", OnUpdateInstallClicked);
+                    });
+                }
+                finally
+                {
+                    if (!restarting)
+                    {
+                        Interlocked.Exchange(ref _updateInstallInFlight, 0);
+                    }
+                }
+            });
+        }
+
+        private void RestoreIdleUiAfterUpdateAttempt()
+        {
+            if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording && HasAnyAiBrainConfigured())
+            {
+                UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+            }
+            else
+            {
+                UpdateUi(CapsuleState.Standby, "Готов · " + _capsule.HotkeyLabel);
+            }
+        }
+
+        // === Deterministic v10/v11 Live ASR Deduplication & Echo Helpers ===
+
+        internal static bool ShouldDeferWavFallbackForLivePartial(
+            bool liveAsrConnected,
+            bool hasActivePartialSpeech,
+            int alreadyDeferredMs)
+        {
+            return liveAsrConnected &&
+                   hasActivePartialSpeech &&
+                   alreadyDeferredMs < LiveAsrActivePartialMaxDeferMs;
+        }
+
+        internal static bool IsWithinTtsEchoWindow(ulong lastTtsEndTickMs, ulong nowTickMs)
+        {
+            if (lastTtsEndTickMs == 0UL) return false;
+            if (nowTickMs < lastTtsEndTickMs) return false;
+            return (nowTickMs - lastTtsEndTickMs) < TtsEchoWindowMs;
+        }
+
+        internal static bool ShouldDropRepeatedPhraseAsEcho(
+            string heard,
+            string activeCmd,
+            bool stillSameActiveTask,
+            ulong lastTtsEndTickMs,
+            ulong nowTickMs)
+        {
+            if (!stillSameActiveTask) return false;
+            if (!IsWithinTtsEchoWindow(lastTtsEndTickMs, nowTickMs)) return false;
+            if (string.IsNullOrEmpty(heard) || string.IsNullOrEmpty(activeCmd)) return false;
+            return ComputeTextSimilarity(heard, activeCmd) >= BargeInEchoThreshold;
+        }
+
+        internal static bool ShouldDeduplicateLiveVsWav(
+            ulong liveTickMs,
+            ulong wavStartTickMs,
+            ulong wavEndTickMs,
+            ulong nowTickMs,
+            bool alreadyConsumed)
+        {
+            if (alreadyConsumed || liveTickMs == 0UL) return false;
+            if (nowTickMs < liveTickMs || (nowTickMs - liveTickMs) > LiveAsrDedupWindowMs) return false;
+            if (wavStartTickMs > 0UL && wavStartTickMs > liveTickMs + 400UL) return false;
+            if (wavEndTickMs > 0UL && liveTickMs > wavEndTickMs + 3500UL) return false;
+            return true;
+        }
+
+        internal static bool ShouldSuppressLateLiveFinalAfterWav(
+            ulong wavDispatchTickMs,
+            ulong speechStartTickMs,
+            ulong nowTickMs,
+            bool alreadyConsumed)
+        {
+            if (alreadyConsumed || wavDispatchTickMs == 0UL) return false;
+            if (nowTickMs < wavDispatchTickMs || (nowTickMs - wavDispatchTickMs) > LiveAsrLateFinalDedupMs) return false;
+            if (speechStartTickMs > wavDispatchTickMs) return false;
+            return true;
+        }
+
+        // === Deterministic v7/v11 Barge-In / Policy Helpers ===
+
+        internal static bool EvaluateBargeInCommand(
+            int wavBytesLen,
+            string heard,
+            string referenceCmd,
+            bool taskAlreadyFinished,
+            bool stillSameActiveTask,
+            ulong msSinceCompleted,
+            out string dropReason)
+        {
+            return EvaluateBargeInCommand(
+                wavBytesLen,
+                0,
+                heard,
+                referenceCmd,
+                taskAlreadyFinished,
+                stillSameActiveTask,
+                msSinceCompleted,
+                true,
+                out dropReason);
+        }
+
+        internal static bool EvaluateBargeInCommand(
+            int wavBytesLen,
+            int voicedMs,
+            string heard,
+            string referenceCmd,
+            bool taskAlreadyFinished,
+            bool stillSameActiveTask,
+            ulong msSinceCompleted,
+            out string dropReason)
+        {
+            return EvaluateBargeInCommand(
+                wavBytesLen,
+                voicedMs,
+                heard,
+                referenceCmd,
+                taskAlreadyFinished,
+                stillSameActiveTask,
+                msSinceCompleted,
+                true,
+                out dropReason);
+        }
+
+        internal static bool EvaluateBargeInCommand(
+            int wavBytesLen,
+            int voicedMs,
+            string heard,
+            string referenceCmd,
+            bool taskAlreadyFinished,
+            bool stillSameActiveTask,
+            ulong msSinceCompleted,
+            bool withinTtsEchoWindow,
+            out string dropReason)
+        {
+            dropReason = "";
+            if (wavBytesLen < MinCommandBargeInBytes)
+            {
+                dropReason = "BARGE_IN_SHORT_CMD_DROPPED";
+                return false;
+            }
+            if (string.IsNullOrWhiteSpace(heard))
+            {
+                dropReason = "BARGE_IN_EMPTY_DROPPED";
+                return false;
+            }
+            if (GeminiClient.IsHallucinatedSpeechRate(wavBytesLen, voicedMs, heard))
+            {
+                dropReason = "BARGE_IN_HALLUCINATION_DROPPED";
+                return false;
+            }
+            if (VoicePolicy.IsPromptEchoOrTimestampHallucination(heard))
+            {
+                dropReason = "BARGE_IN_ECHO_PROMPT_DROPPED";
+                return false;
+            }
+            if (VoicePolicy.IsProfanityWithoutAction(heard, stillSameActiveTask))
+            {
+                dropReason = "BARGE_IN_PROFANITY_DROPPED";
+                return false;
+            }
+            if (taskAlreadyFinished &&
+                msSinceCompleted < BargeInDuplicateWindowMs &&
+                !string.IsNullOrEmpty(referenceCmd) &&
+                ComputeTextSimilarity(heard, referenceCmd) >= BargeInDuplicateThreshold)
+            {
+                dropReason = "BARGE_IN_STALE_DROPPED";
+                return false;
+            }
+            if (withinTtsEchoWindow &&
+                stillSameActiveTask &&
+                !string.IsNullOrEmpty(referenceCmd) &&
+                ComputeTextSimilarity(heard, referenceCmd) >= BargeInEchoThreshold)
+            {
+                dropReason = "BARGE_IN_ECHO_DROPPED";
+                return false;
+            }
+            return true;
+        }
+
+        internal static bool ShouldWrapBargeInRefinement(string heard, string prevCmd, bool isTaskStillActive)
+        {
+            return ShouldWrapBargeInRefinement(heard, prevCmd, isTaskStillActive, null);
+        }
+
+        internal static bool ShouldWrapBargeInRefinement(string heard, string prevCmd, bool isTaskStillActive, SkydiveEngine engine)
+        {
+            if (!isTaskStillActive) return false;
+            if (string.IsNullOrWhiteSpace(heard) || string.IsNullOrWhiteSpace(prevCmd)) return false;
+            string clean = heard.Trim();
+            if (clean.Length >= 25) return false;
+            if (ComputeTextSimilarity(clean, prevCmd) >= 0.55) return false;
+            if (VoicePolicy.IsActionableCommand(clean)) return false;
+            if (engine != null)
+            {
+                string fpBranch;
+                if (engine.TryFastPathForTest(clean, true, out fpBranch))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        internal static bool IsProfanityVentingOnly(string text)
+        {
+            return VoicePolicy.IsProfanityWithoutAction(text);
+        }
+
+        internal static double ComputeTextSimilarity(string a, string b)
+        {
+            string na = NormalizeForCompare(a);
+            string nb = NormalizeForCompare(b);
+            if (string.IsNullOrEmpty(na) || string.IsNullOrEmpty(nb)) return 0.0;
+            if (string.Equals(na, nb, StringComparison.Ordinal)) return 1.0;
+
+            string[] wa = na.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            string[] wb = nb.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            double wordDice = 0.0;
+            if (wa.Length > 0 && wb.Length > 0)
+            {
+                var setA = new HashSet<string>(wa, StringComparer.Ordinal);
+                var setB = new HashSet<string>(wb, StringComparer.Ordinal);
+                int common = 0;
+                foreach (string w in setA)
+                {
+                    if (setB.Contains(w)) common++;
+                }
+                wordDice = (2.0 * common) / (double)(setA.Count + setB.Count);
+            }
+
+            double bigramDice = ComputeBigramDice(na, nb);
+            return wordDice >= bigramDice ? wordDice : bigramDice;
+        }
+
+        private static double ComputeBigramDice(string a, string b)
+        {
+            if (a.Length < 2 || b.Length < 2) return 0.0;
+            var gramsA = new HashSet<string>(StringComparer.Ordinal);
+            var gramsB = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < a.Length - 1; i++) gramsA.Add(a.Substring(i, 2));
+            for (int i = 0; i < b.Length - 1; i++) gramsB.Add(b.Substring(i, 2));
+            if (gramsA.Count == 0 || gramsB.Count == 0) return 0.0;
+            int overlap = 0;
+            foreach (string g in gramsA)
+            {
+                if (gramsB.Contains(g)) overlap++;
+            }
+            return (2.0 * overlap) / (double)(gramsA.Count + gramsB.Count);
+        }
+
+        private static string NormalizeForCompare(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            var sb = new StringBuilder(s.Length);
+            bool prevSpace = true;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char ch = char.ToLowerInvariant(s[i]);
+                if (ch == 'ё') ch = 'е';
+                if (char.IsLetterOrDigit(ch))
+                {
+                    sb.Append(ch);
+                    prevSpace = false;
+                }
+                else if (!prevSpace)
+                {
+                    sb.Append(' ');
+                    prevSpace = true;
+                }
+            }
+            return sb.ToString().Trim();
+        }
+
+        private static string GetFriendlyModelTierName(ModelTier tier)
+        {
+            if (tier == ModelTier.TurboLite) return "Быстрая";
+            if (tier == ModelTier.DeepSmart) return "Глубокая";
+            return "Умная";
+        }
+
+        private static string FormatHotkeyCombo(uint mods, uint vk)
+        {
+            var parts = new List<string>(4);
+            if ((mods & NativeMethods.MOD_CONTROL) != 0u) parts.Add("Ctrl");
+            if ((mods & NativeMethods.MOD_ALT) != 0u) parts.Add("Alt");
+            if ((mods & NativeMethods.MOD_SHIFT) != 0u) parts.Add("Shift");
+            if ((mods & 0x0008u) != 0u) parts.Add("Win");
+
+            string keyName;
+            if (vk == 0x20u) keyName = "Space";
+            else if (vk == 0x09u) keyName = "Tab";
+            else if (vk == 0xC0u) keyName = "`";
+            else if (vk >= 0x30u && vk <= 0x39u) keyName = ((char)vk).ToString();
+            else if (vk >= 0x41u && vk <= 0x5Au) keyName = ((char)vk).ToString();
+            else if (vk >= 0x70u && vk <= 0x7Bu) keyName = "F" + (vk - 0x6Fu);
+            else keyName = "0x" + vk.ToString("X2");
+
+            parts.Add(keyName);
+            return string.Join(" + ", parts.ToArray());
+        }
+
+        private static string Truncate(string s, int max)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            if (s.Length <= max) return s;
+            if (max <= 1) return s.Substring(0, max);
+            return s.Substring(0, max - 1) + "…";
+        }
+
+        private static System.Drawing.Icon BuildTrayIcon(System.Drawing.Color accent)
+        {
+            using (var bmp = new System.Drawing.Bitmap(32, 32))
+            using (var g = System.Drawing.Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(System.Drawing.Color.Transparent);
+                using (var bg = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(21, 23, 27)))
+                {
+                    g.FillEllipse(bg, 2, 2, 28, 28);
+                }
+                using (var ring = new System.Drawing.Pen(accent, 2.6f))
+                {
+                    g.DrawEllipse(ring, 3.5f, 3.5f, 25f, 25f);
+                }
+                using (var core = new System.Drawing.SolidBrush(accent))
+                {
+                    g.FillEllipse(core, 11.5f, 11.5f, 9f, 9f);
+                }
+
+                IntPtr hIcon = bmp.GetHicon();
+                try
+                {
+                    using (var tempIcon = System.Drawing.Icon.FromHandle(hIcon))
+                    {
+                        return (System.Drawing.Icon)tempIcon.Clone();
+                    }
+                }
+                finally
+                {
+                    NativeMethods.DestroyIcon(hIcon);
+                }
+            }
+        }
+    }
+}

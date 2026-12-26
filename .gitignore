@@ -1,0 +1,36 @@
+# Secrets, vaults & local user data (NEVER commit!)
+*.dpapi
+*.key
+*.pem
+*.pfx
+*.p12
+.env
+.env.*
+env
+settings.json
+provider_vault.dpapi
+api_key.dpapi
+
+# Build outputs & binaries (published via GitHub Releases)
+*.exe
+*.exe.new
+*.exe.bak
+*.pdb
+*.new.pdb
+*.dll
+*.zip
+*.log
+Logs/
+Updates/
+
+# Python & tooling caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.vs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

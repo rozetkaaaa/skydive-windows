@@ -1,0 +1,3513 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Effects;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+
+namespace DeskDiveTray
+{
+    internal sealed class SettingsModalWindow : Window
+    {
+        private const double WindowWidthDip = 980.0;
+        private const double WindowHeightDip = 648.0;
+        private const int QaWidthPx = 1024;
+        private const int QaHeightPx = 680;
+
+        private static readonly Regex SafeGitHubSlugRegex = new Regex(
+            @"^[A-Za-z0-9_.\-]{1,64}/[A-Za-z0-9_.\-]{1,100}$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        private sealed class OptionItem
+        {
+            public string Value;
+            public string Label;
+
+            public OptionItem(string value, string label)
+            {
+                Value = value;
+                Label = label;
+            }
+
+            public override string ToString()
+            {
+                return Label ?? string.Empty;
+            }
+        }
+
+        private sealed class SettingsPillButton : Border
+        {
+            private Brush _normalBg;
+            private Brush _hoverBg;
+            private Brush _pressedBg;
+            private Brush _normalBorder;
+            private Brush _hoverBorder;
+            private bool _isPressed;
+            private bool _isDisabled;
+            private readonly TextBlock _textBlock;
+
+            public event Action Clicked;
+
+            public SettingsPillButton(string text, bool isPrimary, bool isDanger)
+            {
+                CornerRadius = new CornerRadius(7);
+                BorderThickness = new Thickness(1);
+                Padding = new Thickness(12, 6, 12, 6);
+                MinHeight = 30.0;
+                Cursor = Cursors.Hand;
+                Focusable = true;
+                FocusVisualStyle = null;
+                SnapsToDevicePixels = true;
+                UseLayoutRounding = true;
+
+                _textBlock = new TextBlock
+                {
+                    Text = text ?? string.Empty,
+                    FontFamily = StudioTokens.UiFont,
+                    FontSize = 12.0,
+                    FontWeight = isPrimary ? FontWeights.SemiBold : FontWeights.Medium,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                Child = _textBlock;
+
+                if (isPrimary)
+                {
+                    _normalBg = StudioTokens.Brush(StudioTokens.EmeraldFill);
+                    _hoverBg = StudioTokens.Brush(StudioTokens.EmeraldHover);
+                    _pressedBg = StudioTokens.Brush(StudioTokens.EmeraldFill);
+                    _normalBorder = StudioTokens.Brush(StudioTokens.EmeraldBright);
+                    _hoverBorder = StudioTokens.Brush(StudioTokens.EmeraldBright);
+                    _textBlock.Foreground = StudioTokens.Brush(StudioTokens.EmeraldInkDark);
+                }
+                else if (isDanger)
+                {
+                    _normalBg = StudioTokens.Brush(StudioTokens.CoralSurface);
+                    _hoverBg = StudioTokens.Brush(StudioTokens.CoralSurfaceHover);
+                    _pressedBg = StudioTokens.Brush(StudioTokens.CoralSurface);
+                    _normalBorder = StudioTokens.Brush(StudioTokens.CoralBorder);
+                    _hoverBorder = StudioTokens.Brush(StudioTokens.CoralBright);
+                    _textBlock.Foreground = StudioTokens.Brush(StudioTokens.CoralBright);
+                }
+                else
+                {
+                    _normalBg = StudioTokens.Brush(StudioTokens.ElevatedBg);
+                    _hoverBg = StudioTokens.Brush(StudioTokens.ElevatedHover);
+                    _pressedBg = StudioTokens.Brush(StudioTokens.PressedBg);
+                    _normalBorder = StudioTokens.Brush(StudioTokens.BorderTranslucent);
+                    _hoverBorder = StudioTokens.Brush(StudioTokens.BorderTranslucentHover);
+                    _textBlock.Foreground = StudioTokens.Brush(StudioTokens.InkPrimary);
+                }
+
+                ApplyVisual();
+
+                MouseEnter += delegate { ApplyVisual(); };
+                MouseLeave += delegate
+                {
+                    _isPressed = false;
+                    ApplyVisual();
+                };
+                MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                {
+                    if (_isDisabled) return;
+                    e.Handled = true;
+                    _isPressed = true;
+                    CaptureMouse();
+                    ApplyVisual();
+                };
+                MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                {
+                    if (_isDisabled) return;
+                    e.Handled = true;
+                    bool fire = _isPressed && IsMouseOver;
+                    _isPressed = false;
+                    if (IsMouseCaptured) ReleaseMouseCapture();
+                    ApplyVisual();
+                    if (fire && Clicked != null) Clicked();
+                };
+                LostMouseCapture += delegate
+                {
+                    _isPressed = false;
+                    ApplyVisual();
+                };
+                KeyDown += delegate(object s, KeyEventArgs e)
+                {
+                    if (_isDisabled) return;
+                    if (e.Key == Key.Enter || e.Key == Key.Space)
+                    {
+                        e.Handled = true;
+                        if (Clicked != null) Clicked();
+                    }
+                };
+                GotKeyboardFocus += delegate { ApplyVisual(); };
+                LostKeyboardFocus += delegate { ApplyVisual(); };
+            }
+
+            public void SetLabel(string text)
+            {
+                _textBlock.Text = text ?? string.Empty;
+            }
+
+            public void SetDisabled(bool disabled)
+            {
+                _isDisabled = disabled;
+                IsEnabled = !disabled;
+                Opacity = disabled ? 0.48 : 1.0;
+                Cursor = disabled ? Cursors.Arrow : Cursors.Hand;
+                ApplyVisual();
+            }
+
+            private void ApplyVisual()
+            {
+                if (_isDisabled)
+                {
+                    Background = _normalBg;
+                    BorderBrush = _normalBorder;
+                    return;
+                }
+
+                if (_isPressed)
+                {
+                    Background = _pressedBg;
+                }
+                else
+                {
+                    Background = IsMouseOver ? _hoverBg : _normalBg;
+                }
+
+                if (IsKeyboardFocused)
+                {
+                    BorderBrush = StudioTokens.Brush(StudioTokens.FocusRing);
+                }
+                else
+                {
+                    BorderBrush = (IsMouseOver || _isPressed) ? _hoverBorder : _normalBorder;
+                }
+            }
+        }
+
+        private sealed class NavTabButton : Border
+        {
+            private readonly System.Windows.Shapes.Ellipse _dot;
+            private readonly TextBlock _titleText;
+            private readonly TextBlock _badgeText;
+            private bool _active;
+
+            public event Action Selected;
+
+            public NavTabButton(string title, string initialBadge)
+            {
+                CornerRadius = new CornerRadius(8);
+                BorderThickness = new Thickness(1);
+                Padding = new Thickness(12, 9, 10, 9);
+                Margin = new Thickness(0, 0, 0, 5);
+                Cursor = Cursors.Hand;
+                Focusable = true;
+                FocusVisualStyle = null;
+                SnapsToDevicePixels = true;
+
+                var row = new Grid();
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                _dot = new System.Windows.Shapes.Ellipse
+                {
+                    Width = 7.0,
+                    Height = 7.0,
+                    Margin = new Thickness(0, 0, 9, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                Grid.SetColumn(_dot, 0);
+                row.Children.Add(_dot);
+
+                _titleText = new TextBlock
+                {
+                    Text = title ?? string.Empty,
+                    FontFamily = StudioTokens.UiFont,
+                    FontSize = 12.5,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                Grid.SetColumn(_titleText, 1);
+                row.Children.Add(_titleText);
+
+                _badgeText = new TextBlock
+                {
+                    Text = initialBadge ?? string.Empty,
+                    FontFamily = StudioTokens.MonoFont,
+                    FontSize = 10.5,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(6, 0, 0, 0)
+                };
+                Grid.SetColumn(_badgeText, 2);
+                row.Children.Add(_badgeText);
+
+                Child = row;
+                ApplyVisual();
+
+                MouseEnter += delegate { ApplyVisual(); };
+                MouseLeave += delegate { ApplyVisual(); };
+                MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    if (Selected != null) Selected();
+                };
+                KeyDown += delegate(object s, KeyEventArgs e)
+                {
+                    if (e.Key == Key.Enter || e.Key == Key.Space)
+                    {
+                        e.Handled = true;
+                        if (Selected != null) Selected();
+                    }
+                };
+            }
+
+            public void SetActive(bool active)
+            {
+                _active = active;
+                ApplyVisual();
+            }
+
+            public void SetBadge(string badge)
+            {
+                _badgeText.Text = badge ?? string.Empty;
+            }
+
+            private void ApplyVisual()
+            {
+                if (_active)
+                {
+                    Background = StudioTokens.Brush(StudioTokens.EmeraldSurface);
+                    BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder);
+                    _dot.Fill = StudioTokens.Brush(StudioTokens.EmeraldBright);
+                    _titleText.Foreground = StudioTokens.Brush(StudioTokens.InkPrimary);
+                    _titleText.FontWeight = FontWeights.SemiBold;
+                    _badgeText.Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright);
+                }
+                else
+                {
+                    Background = IsMouseOver
+                        ? StudioTokens.Brush(StudioTokens.ElevatedBg)
+                        : Brushes.Transparent;
+                    BorderBrush = IsMouseOver
+                        ? StudioTokens.Brush(StudioTokens.BorderTranslucent)
+                        : Brushes.Transparent;
+                    _dot.Fill = StudioTokens.Brush(StudioTokens.SlateDotMuted);
+                    _titleText.Foreground = StudioTokens.Brush(StudioTokens.InkSecondary);
+                    _titleText.FontWeight = FontWeights.Medium;
+                    _badgeText.Foreground = StudioTokens.Brush(StudioTokens.InkMuted);
+                }
+            }
+        }
+
+        private readonly UserSettings _workingSettings;
+        private readonly bool _isQaSnapshotMode;
+        private readonly List<ProviderKeyEntry> _entries = new List<ProviderKeyEntry>();
+        private CancellationTokenSource _liveOpCts;
+        private bool _cliProbedOnce;
+        private bool _claudeLoggedIn;
+        private bool _codexLoggedIn;
+        private bool _isClosed;
+        private UpdateManifestInfo _pendingUpdate;
+
+        // Shared header/rail/footer elements
+        private readonly NavTabButton[] _navButtons = new NavTabButton[4];
+        private readonly UIElement[] _tabPages = new UIElement[4];
+        private TextBlock _activeBrainBadgeText;
+        private TextBlock _footerStatusText;
+        private System.Windows.Shapes.Ellipse _railClaudeDot;
+        private TextBlock _railClaudeState;
+        private System.Windows.Shapes.Ellipse _railCodexDot;
+        private TextBlock _railCodexState;
+
+        // Tab 1: AI & Keys
+        private ComboBox _strategyCombo;
+        private ListView _keyListView;
+        private Border _probeBanner;
+        private TextBlock _probeBannerText;
+        private SettingsPillButton _testKeyBtn;
+        private ComboBox _addProviderCombo;
+        private TextBox _addLabelBox;
+        private PasswordBox _addKeyPasswordBox;
+        private TextBox _addBaseUrlBox;
+        private TextBox _addModelOverrideBox;
+        private CheckBox _addAllowLoopbackCheck;
+
+        // Tab 2: CLI Subscriptions
+        private Border _claudeBadge;
+        private TextBlock _claudeBadgeText;
+        private TextBlock _claudeMetaText;
+        private SettingsPillButton _probeClaudeBtn;
+        private Border _codexBadge;
+        private TextBlock _codexBadgeText;
+        private TextBlock _codexMetaText;
+        private SettingsPillButton _probeCodexBtn;
+
+        // Tab 3: Voice & Screen
+        private ComboBox _listeningModeCombo;
+        private Slider _dialogTimeoutSlider;
+        private TextBlock _dialogTimeoutValueText;
+
+        // Tab 4: Updates
+        private TextBox _manifestUrlBox;
+        private Border _updateStatusCard;
+        private TextBlock _updateStatusTitle;
+        private TextBlock _updateStatusDetail;
+        private Border _updateProgressTrack;
+        private Border _updateProgressFill;
+        private SettingsPillButton _checkUpdateBtn;
+        private SettingsPillButton _installUpdateBtn;
+
+        public event Action<UserSettings> SettingsApplied;
+
+        public SettingsModalWindow(UserSettings currentSettings, Action checkUpdatesNowCallback)
+            : this(currentSettings, checkUpdatesNowCallback, false)
+        {
+        }
+
+        private SettingsModalWindow(UserSettings currentSettings, Action checkUpdatesNowCallback, bool isQaSnapshotMode)
+        {
+            _isQaSnapshotMode = isQaSnapshotMode;
+            if (checkUpdatesNowCallback == null) { } // Retained in ctor signature for contract compatibility; modal runs update checks directly without duplicate Capsule toasts.
+            _workingSettings = CloneSettings(currentSettings);
+            _liveOpCts = new CancellationTokenSource();
+
+            Title = "Skydive v11 · Настройки и AI Hub";
+            Width = WindowWidthDip;
+            Height = WindowHeightDip;
+            MinWidth = 860.0;
+            MinHeight = 580.0;
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            Background = Brushes.Transparent;
+            ResizeMode = ResizeMode.NoResize;
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            ShowInTaskbar = true;
+            Topmost = true;
+            SnapsToDevicePixels = true;
+            UseLayoutRounding = true;
+
+            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
+            TextOptions.SetTextRenderingMode(this, TextRenderingMode.Grayscale);
+            RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality);
+
+            AutomationProperties.SetName(this, "Skydive v11 Настройки и AI Hub");
+
+            if (!_isQaSnapshotMode)
+            {
+                LoadEntriesFromVault();
+                Content = BuildWindowRootVisual(false);
+                SelectTab(0);
+                RefreshActiveBrainBadge();
+            }
+
+            SourceInitialized += OnWindowSourceInitialized;
+            Closed += OnWindowClosed;
+            PreviewKeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.Key == Key.Escape)
+                {
+                    e.Handled = true;
+                    Close();
+                }
+            };
+        }
+
+        public static void RenderQaSamplePng(string outputPngPath)
+        {
+            if (string.IsNullOrWhiteSpace(outputPngPath))
+            {
+                throw new ArgumentException("outputPngPath must not be empty.", "outputPngPath");
+            }
+
+            if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+            {
+                RenderQaSamplePngOnSta(outputPngPath);
+                return;
+            }
+
+            Exception captured = null;
+            var thread = new Thread((ThreadStart)delegate
+            {
+                try
+                {
+                    RenderQaSamplePngOnSta(outputPngPath);
+                }
+                catch (Exception ex)
+                {
+                    captured = ex;
+                }
+            });
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.IsBackground = true;
+            thread.Start();
+            thread.Join();
+
+            if (captured != null)
+            {
+                throw new InvalidOperationException("SettingsModalWindow.RenderQaSamplePng failed: " + captured.Message, captured);
+            }
+        }
+
+        private static void RenderQaSamplePngOnSta(string outputPngPath)
+        {
+            const double dpi = 96.0;
+
+            if (Application.Current == null)
+            {
+                new Application
+                {
+                    ShutdownMode = ShutdownMode.OnExplicitShutdown
+                };
+            }
+
+            string fullPath = Path.GetFullPath(outputPngPath);
+            string parentDir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(parentDir) && !Directory.Exists(parentDir))
+            {
+                Directory.CreateDirectory(parentDir);
+            }
+
+            // Build isolated synthetic sample settings & key pool (zero disk/network/secret touch)
+            var sampleSettings = new UserSettings();
+            sampleSettings.ActiveProviderStrategy = "auto";
+            sampleSettings.EnableClaudeCliBridge = true;
+            sampleSettings.EnableCodexCliBridge = true;
+            sampleSettings.EnableAutoUpdateCheck = true;
+            sampleSettings.DialogTimeoutSec = 30;
+            sampleSettings.EnableScreenOverlay = true;
+            sampleSettings.EnableLiveStreaming = true;
+            sampleSettings.EnableLiveBrainWs = true;
+
+            var helper = new SettingsModalWindow(sampleSettings, null, true);
+            helper.PopulateQaSampleState();
+
+            var canvasRoot = new Grid
+            {
+                Width = QaWidthPx,
+                Height = QaHeightPx,
+                SnapsToDevicePixels = true,
+                UseLayoutRounding = true
+            };
+            TextOptions.SetTextFormattingMode(canvasRoot, TextFormattingMode.Ideal);
+            TextOptions.SetTextRenderingMode(canvasRoot, TextRenderingMode.Grayscale);
+            RenderOptions.SetBitmapScalingMode(canvasRoot, BitmapScalingMode.HighQuality);
+
+            var studioBg = new LinearGradientBrush();
+            studioBg.StartPoint = new Point(0.0, 0.0);
+            studioBg.EndPoint = new Point(1.0, 1.0);
+            studioBg.GradientStops.Add(new GradientStop(StudioTokens.ColorFromHex(0xFF, 0x0B, 0x0E, 0x14), 0.0));
+            studioBg.GradientStops.Add(new GradientStop(StudioTokens.ColorFromHex(0xFF, 0x11, 0x16, 0x20), 1.0));
+            studioBg.Freeze();
+            canvasRoot.Background = studioBg;
+
+            UIElement modalVisual = helper.BuildWindowRootVisual(true);
+            var modalHost = new Border
+            {
+                Width = 996.0,
+                Height = 656.0,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = modalVisual
+            };
+            canvasRoot.Children.Add(modalHost);
+
+            helper.SelectTab(0);
+            helper.ApplyQaOverlayPolish();
+
+            var hp = new HwndSourceParameters("SkydiveSettingsQaRenderHost");
+            hp.Width = QaWidthPx;
+            hp.Height = QaHeightPx;
+            hp.WindowStyle = 0;
+
+            using (var src = new HwndSource(hp))
+            {
+                src.RootVisual = canvasRoot;
+                canvasRoot.Measure(new Size(QaWidthPx, QaHeightPx));
+                canvasRoot.Arrange(new Rect(0, 0, QaWidthPx, QaHeightPx));
+                canvasRoot.UpdateLayout();
+                Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.Render, new Action(delegate { }));
+
+                var rtb = new RenderTargetBitmap(QaWidthPx, QaHeightPx, dpi, dpi, PixelFormats.Pbgra32);
+                rtb.Render(canvasRoot);
+
+                var encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(rtb));
+                using (var fs = new FileStream(fullPath, FileMode.Create, FileAccess.Write))
+                {
+                    encoder.Save(fs);
+                }
+
+                src.RootVisual = null;
+            }
+
+            helper.DisposeInternal();
+
+            long bytes = new FileInfo(fullPath).Length;
+            TrayLogger.Log(string.Format(
+                CultureInfo.InvariantCulture,
+                "SETTINGS_RENDER_QA_OK path={0} px={1}x{2} bytes={3}",
+                fullPath, QaWidthPx, QaHeightPx, bytes));
+        }
+
+        private void PopulateQaSampleState()
+        {
+            _entries.Clear();
+            // Synthetic masked-safe QA fixtures (concatenated prefixes, never real secrets)
+            _entries.Add(new ProviderKeyEntry
+            {
+                Id = "qa_k1",
+                Provider = ProviderVault.ProviderGemini,
+                Label = "Основной Gemini Paid",
+                ApiKey = "AIza" + "SampleQaKey0000000000009f2Q",
+                BaseUrl = string.Empty,
+                ModelOverride = "gemini-3.8-flash",
+                Enabled = true,
+                Priority = 0,
+                DetectedTier = "paid",
+                AllowLocalLoopback = false
+            });
+            _entries.Add(new ProviderKeyEntry
+            {
+                Id = "qa_k2",
+                Provider = ProviderVault.ProviderOpenAi,
+                Label = "Резерв OpenAI Work",
+                ApiKey = "sk-proj" + "-SampleQaKey0000000004b8E",
+                BaseUrl = string.Empty,
+                ModelOverride = "gpt-4.1",
+                Enabled = true,
+                Priority = 10,
+                DetectedTier = "paid",
+                AllowLocalLoopback = false
+            });
+            _entries.Add(new ProviderKeyEntry
+            {
+                Id = "qa_k3",
+                Provider = ProviderVault.ProviderAnthropic,
+                Label = "Claude Sonnet 4.5",
+                ApiKey = "sk-ant" + "-SampleQaKey0000000007c1A",
+                BaseUrl = string.Empty,
+                ModelOverride = "claude-sonnet-4-5",
+                Enabled = true,
+                Priority = 20,
+                DetectedTier = "paid",
+                AllowLocalLoopback = false
+            });
+        }
+
+        private void ApplyQaOverlayPolish()
+        {
+            if (_activeBrainBadgeText != null)
+            {
+                _activeBrainBadgeText.Text = "Gemini Paid · Авто";
+            }
+            if (_keyListView != null && _keyListView.Items.Count > 0)
+            {
+                _keyListView.SelectedIndex = 0;
+            }
+            ShowProbeBanner(true, "Ключ активен · Gemini Paid · gemini-3.8-flash · 380 мс");
+            if (_footerStatusText != null)
+            {
+                _footerStatusText.Text = "Защищённое хранилище Windows активно · ключи не записываются в настройки";
+            }
+            if (_navButtons[0] != null) _navButtons[0].SetBadge("3");
+            if (_navButtons[1] != null) _navButtons[1].SetBadge("2 CLI");
+            if (_navButtons[3] != null) _navButtons[3].SetBadge("v" + AutoUpdater.CurrentVersion);
+            UpdateRailCliVisual(_railClaudeDot, _railClaudeState, "Активен", StudioTokens.EmeraldBright);
+            UpdateRailCliVisual(_railCodexDot, _railCodexState, "Готов", StudioTokens.SkyBright);
+        }
+
+        private void OnWindowSourceInitialized(object sender, EventArgs e)
+        {
+            try
+            {
+                var source = PresentationSource.FromVisual(this) as HwndSource;
+                if (source != null && source.CompositionTarget != null)
+                {
+                    source.CompositionTarget.RenderMode = RenderMode.SoftwareOnly;
+                }
+            }
+            catch { }
+
+            ApplyDisplayAffinity(_workingSettings.ExcludeFromCapture);
+
+            if (!_isQaSnapshotMode && !_cliProbedOnce)
+            {
+                _cliProbedOnce = true;
+                ProbeClaudeAsync();
+                ProbeCodexAsync();
+            }
+        }
+
+        private void OnWindowClosed(object sender, EventArgs e)
+        {
+            DisposeInternal();
+        }
+
+        private void DisposeInternal()
+        {
+            _isClosed = true;
+            try
+            {
+                if (_addKeyPasswordBox != null)
+                {
+                    _addKeyPasswordBox.Clear();
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (_liveOpCts != null)
+                {
+                    _liveOpCts.Cancel();
+                    _liveOpCts.Dispose();
+                    _liveOpCts = null;
+                }
+            }
+            catch { }
+        }
+
+        private void ApplyDisplayAffinity(bool excludeFromCapture)
+        {
+            try
+            {
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                if (hwnd != IntPtr.Zero)
+                {
+                    NativeMethods.SetWindowDisplayAffinity(
+                        hwnd,
+                        excludeFromCapture ? NativeMethods.WDA_EXCLUDEFROMCAPTURE : NativeMethods.WDA_NONE);
+                }
+            }
+            catch { }
+        }
+
+        private UIElement BuildWindowRootVisual(bool forQaRender)
+        {
+            var outerHost = new Grid
+            {
+                Margin = forQaRender ? new Thickness(4) : new Thickness(12),
+                SnapsToDevicePixels = true,
+                UseLayoutRounding = true
+            };
+            outerHost.Resources.Add(typeof(ScrollBar), BuildDarkScrollBarStyle());
+
+            // Sibling shadow backdrop so ALL Cyrillic text stays razor-sharp under SoftwareOnly
+            var shadowBackdrop = new Border
+            {
+                CornerRadius = new CornerRadius(14),
+                Background = StudioTokens.Brush(StudioTokens.ObsidianBg),
+                IsHitTestVisible = false,
+                Effect = new DropShadowEffect
+                {
+                    Color = Colors.Black,
+                    BlurRadius = 26.0,
+                    ShadowDepth = 6.0,
+                    Direction = 270.0,
+                    Opacity = 0.58
+                }
+            };
+            outerHost.Children.Add(shadowBackdrop);
+
+            var mainShell = new Border
+            {
+                CornerRadius = new CornerRadius(14),
+                Background = StudioTokens.Brush(StudioTokens.ObsidianBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
+                BorderThickness = new Thickness(1),
+                ClipToBounds = true,
+                SnapsToDevicePixels = true
+            };
+
+            var shellGrid = new Grid();
+            shellGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1.0) }); // specular rim
+            shellGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(50.0) }); // header
+            shellGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1.0, GridUnitType.Star) }); // body
+            shellGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(48.0) }); // footer
+
+            // Top specular hairline
+            var specularLine = new Border
+            {
+                Height = 1.0,
+                Background = StudioTokens.TopSpecularBrush,
+                IsHitTestVisible = false
+            };
+            Grid.SetRow(specularLine, 0);
+            shellGrid.Children.Add(specularLine);
+
+            // Header bar
+            UIElement header = BuildHeaderBar();
+            Grid.SetRow(header, 1);
+            shellGrid.Children.Add(header);
+
+            // Body: Left nav rail + Right tab host
+            var bodyGrid = new Grid();
+            bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(206.0) });
+            bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+
+            UIElement leftRail = BuildLeftNavRail(forQaRender);
+            Grid.SetColumn(leftRail, 0);
+            bodyGrid.Children.Add(leftRail);
+
+            var contentHost = new Grid
+            {
+                Background = StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x16, 0x19, 0x20))
+            };
+            _tabPages[0] = BuildTab1AiAndKeys();
+            _tabPages[1] = BuildTab2CliSubscriptions();
+            _tabPages[2] = BuildTab3VoiceAndScreen();
+            _tabPages[3] = BuildTab4Updates();
+
+            for (int i = 0; i < _tabPages.Length; i++)
+            {
+                _tabPages[i].Visibility = i == 0 ? Visibility.Visible : Visibility.Collapsed;
+                contentHost.Children.Add(_tabPages[i]);
+            }
+
+            Grid.SetColumn(contentHost, 1);
+            bodyGrid.Children.Add(contentHost);
+
+            Grid.SetRow(bodyGrid, 2);
+            shellGrid.Children.Add(bodyGrid);
+
+            // Footer bar
+            UIElement footer = BuildFooterBar();
+            Grid.SetRow(footer, 3);
+            shellGrid.Children.Add(footer);
+
+            mainShell.Child = shellGrid;
+            outerHost.Children.Add(mainShell);
+
+            RefreshKeyPoolUi();
+            return outerHost;
+        }
+
+        private UIElement BuildHeaderBar()
+        {
+            var header = new Border
+            {
+                Background = StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x14, 0x17, 0x1E)),
+                BorderBrush = StudioTokens.Brush(StudioTokens.DividerHairline),
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = new Thickness(18, 0, 14, 0)
+            };
+
+            if (!_isQaSnapshotMode)
+            {
+                header.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                {
+                    if (e.ButtonState == MouseButtonState.Pressed)
+                    {
+                        try { DragMove(); } catch { }
+                    }
+                };
+            }
+
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            // Title cluster
+            var titleStack = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            var iconCircle = new Border
+            {
+                Width = 28.0,
+                Height = 28.0,
+                CornerRadius = new CornerRadius(8),
+                Background = StudioTokens.Brush(StudioTokens.EmeraldSurface),
+                BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder),
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(0, 0, 11, 0),
+                Child = new System.Windows.Shapes.Path
+                {
+                    Data = StudioTokens.SettingsIconGeometry,
+                    Stroke = StudioTokens.Brush(StudioTokens.EmeraldBright),
+                    StrokeThickness = 1.4,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round,
+                    Width = 14.0,
+                    Height = 14.0,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                }
+            };
+            titleStack.Children.Add(iconCircle);
+
+            var titleTextStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            titleTextStack.Children.Add(new TextBlock
+            {
+                Text = "Skydive v11 · Настройки и AI Hub",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 14.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary)
+            });
+            titleTextStack.Children.Add(new TextBlock
+            {
+                Text = "Мульти-провайдер, пул ваших ключей, CLI-подписки и обновления",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.0,
+                Foreground = StudioTokens.Brush(StudioTokens.InkMuted)
+            });
+            titleStack.Children.Add(titleTextStack);
+
+            Grid.SetColumn(titleStack, 0);
+            grid.Children.Add(titleStack);
+
+            // Live Active Brain Pill
+            var brainPill = new Border
+            {
+                CornerRadius = new CornerRadius(12),
+                Background = StudioTokens.Brush(StudioTokens.EmeraldSurface),
+                BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 4, 10, 4),
+                Margin = new Thickness(0, 0, 12, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var brainRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            brainRow.Children.Add(new System.Windows.Shapes.Ellipse
+            {
+                Width = 7.0,
+                Height = 7.0,
+                Fill = StudioTokens.Brush(StudioTokens.EmeraldBright),
+                Margin = new Thickness(0, 0, 7, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            _activeBrainBadgeText = new TextBlock
+            {
+                Text = "Авто",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            brainRow.Children.Add(_activeBrainBadgeText);
+            brainPill.Child = brainRow;
+            Grid.SetColumn(brainPill, 1);
+            grid.Children.Add(brainPill);
+
+            // Close button
+            var closeBtn = new Border
+            {
+                Width = 28.0,
+                Height = 28.0,
+                CornerRadius = new CornerRadius(7),
+                Background = Brushes.Transparent,
+                BorderBrush = Brushes.Transparent,
+                BorderThickness = new Thickness(1),
+                Cursor = Cursors.Hand,
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = "Закрыть (Esc)",
+                Child = new System.Windows.Shapes.Path
+                {
+                    Data = StudioTokens.CloseIconGeometry,
+                    Stroke = StudioTokens.Brush(StudioTokens.InkSecondary),
+                    StrokeThickness = 1.5,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round,
+                    Width = 12.0,
+                    Height = 12.0,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                }
+            };
+            closeBtn.MouseEnter += delegate
+            {
+                closeBtn.Background = StudioTokens.Brush(StudioTokens.ElevatedHover);
+                closeBtn.BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent);
+            };
+            closeBtn.MouseLeave += delegate
+            {
+                closeBtn.Background = Brushes.Transparent;
+                closeBtn.BorderBrush = Brushes.Transparent;
+            };
+            closeBtn.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                if (!_isQaSnapshotMode) Close();
+            };
+            Grid.SetColumn(closeBtn, 2);
+            grid.Children.Add(closeBtn);
+
+            header.Child = grid;
+            return header;
+        }
+
+        private UIElement BuildLeftNavRail(bool forQaRender)
+        {
+            var rail = new Border
+            {
+                Background = StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x13, 0x16, 0x1D)),
+                BorderBrush = StudioTokens.Brush(StudioTokens.DividerHairline),
+                BorderThickness = new Thickness(0, 0, 1, 0),
+                Padding = new Thickness(12, 14, 12, 12)
+            };
+
+            var railGrid = new Grid();
+            railGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            railGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1.0, GridUnitType.Star) });
+            railGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            var sectionHeader = new TextBlock
+            {
+                Text = "РАЗДЕЛЫ",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 10.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                Margin = new Thickness(10, 0, 0, 10)
+            };
+            Grid.SetRow(sectionHeader, 0);
+            railGrid.Children.Add(sectionHeader);
+
+            var navStack = new StackPanel { Orientation = Orientation.Vertical };
+            string[] tabTitles = new string[]
+            {
+                "AI и ключи",
+                "CLI-подписки",
+                "Голос и экран",
+                "Обновления"
+            };
+            string[] tabBadges = new string[]
+            {
+                _entries.Count.ToString(CultureInfo.InvariantCulture),
+                "CLI",
+                string.Empty,
+                "v" + AutoUpdater.CurrentVersion
+            };
+
+            for (int i = 0; i < 4; i++)
+            {
+                int idx = i;
+                var btn = new NavTabButton(tabTitles[i], tabBadges[i]);
+                btn.Selected += delegate { SelectTab(idx); };
+                _navButtons[i] = btn;
+                navStack.Children.Add(btn);
+            }
+
+            Grid.SetRow(navStack, 1);
+            railGrid.Children.Add(navStack);
+
+            // Bottom summary & Windows protected storage card (live in both interactive & QA modes)
+            var bottomStack = new StackPanel { Orientation = Orientation.Vertical };
+
+            var cliMiniCard = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Background = StudioTokens.Brush(StudioTokens.ElevatedBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.DividerHairline),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 8, 10, 8),
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            var cliMiniStack = new StackPanel();
+            cliMiniStack.Children.Add(new TextBlock
+            {
+                Text = "CLI-ПОДПИСКИ",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 9.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                Margin = new Thickness(0, 0, 0, 5)
+            });
+            cliMiniStack.Children.Add(BuildMiniStatusRow(
+                "Claude Code",
+                forQaRender ? "Активен" : "Проверка…",
+                forQaRender ? StudioTokens.EmeraldBright : StudioTokens.InkMuted,
+                out _railClaudeDot,
+                out _railClaudeState));
+            cliMiniStack.Children.Add(BuildMiniStatusRow(
+                "Codex CLI",
+                forQaRender ? "Готов" : "Проверка…",
+                forQaRender ? StudioTokens.SkyBright : StudioTokens.InkMuted,
+                out _railCodexDot,
+                out _railCodexState));
+            cliMiniCard.Child = cliMiniStack;
+            bottomStack.Children.Add(cliMiniCard);
+
+            var secCard = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Background = StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x17, 0x1D, 0x26)),
+                BorderBrush = StudioTokens.Brush(StudioTokens.DividerHairline),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 8, 10, 8)
+            };
+            var secRow = new StackPanel { Orientation = Orientation.Horizontal };
+            secRow.Children.Add(new System.Windows.Shapes.Path
+            {
+                Data = StudioTokens.ShieldAlertGeometry,
+                Stroke = StudioTokens.Brush(StudioTokens.EmeraldBright),
+                StrokeThickness = 1.3,
+                Width = 14.0,
+                Height = 14.0,
+                Margin = new Thickness(0, 1, 8, 0),
+                VerticalAlignment = VerticalAlignment.Top
+            });
+            secRow.Children.Add(new TextBlock
+            {
+                Text = "Защищённое хранилище\nWindows · Ноль телеметрии",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 10.5,
+                LineHeight = 15.0,
+                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary)
+            });
+            secCard.Child = secRow;
+            bottomStack.Children.Add(secCard);
+
+            Grid.SetRow(bottomStack, 2);
+            railGrid.Children.Add(bottomStack);
+
+            rail.Child = railGrid;
+            return rail;
+        }
+
+        private static UIElement BuildMiniStatusRow(
+            string name,
+            string state,
+            Color dotColor,
+            out System.Windows.Shapes.Ellipse dotOut,
+            out TextBlock stateTextOut)
+        {
+            var g = new Grid { Margin = new Thickness(0, 2, 0, 2) };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            dotOut = new System.Windows.Shapes.Ellipse
+            {
+                Width = 6.0,
+                Height = 6.0,
+                Fill = StudioTokens.Brush(dotColor),
+                Margin = new Thickness(0, 0, 6, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(dotOut, 0);
+            g.Children.Add(dotOut);
+
+            var label = new TextBlock
+            {
+                Text = name,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.0,
+                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(label, 1);
+            g.Children.Add(label);
+
+            stateTextOut = new TextBlock
+            {
+                Text = state,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 10.5,
+                FontWeight = FontWeights.Medium,
+                Foreground = StudioTokens.Brush(dotColor),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(stateTextOut, 2);
+            g.Children.Add(stateTextOut);
+            return g;
+        }
+
+        private static void UpdateRailCliVisual(
+            System.Windows.Shapes.Ellipse dot,
+            TextBlock stateText,
+            string label,
+            Color accent)
+        {
+            if (dot != null) dot.Fill = StudioTokens.Brush(accent);
+            if (stateText != null)
+            {
+                stateText.Text = label ?? string.Empty;
+                stateText.Foreground = StudioTokens.Brush(accent);
+            }
+        }
+
+        private UIElement BuildTab1AiAndKeys()
+        {
+            var scroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Padding = new Thickness(16, 10, 16, 10)
+            };
+
+            var stack = new StackPanel { Orientation = Orientation.Vertical };
+
+            // Card 1: Active provider strategy
+            var stratCard = CreateSectionCard("Стратегия выбора провайдера", 7);
+            var stratGrid = new Grid();
+            stratGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(250.0) });
+            stratGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+
+            _strategyCombo = CreateDarkComboBox();
+            _strategyCombo.Items.Add(new OptionItem("auto", "Авто (умный подбор)"));
+            _strategyCombo.Items.Add(new OptionItem("gemini", "Gemini"));
+            _strategyCombo.Items.Add(new OptionItem("openai", "OpenAI"));
+            _strategyCombo.Items.Add(new OptionItem("anthropic", "Anthropic Claude"));
+            _strategyCombo.Items.Add(new OptionItem("openrouter", "OpenRouter"));
+            _strategyCombo.Items.Add(new OptionItem("custom", "Custom / Ollama"));
+            _strategyCombo.Items.Add(new OptionItem("claude_cli", "Claude Code CLI"));
+            _strategyCombo.Items.Add(new OptionItem("codex_cli", "Codex CLI"));
+            SelectComboByValue(_strategyCombo, _workingSettings.ActiveProviderStrategy);
+            _strategyCombo.SelectionChanged += delegate
+            {
+                var opt = _strategyCombo.SelectedItem as OptionItem;
+                if (opt != null)
+                {
+                    _workingSettings.ActiveProviderStrategy = opt.Value;
+                    RefreshActiveBrainBadge();
+                }
+            };
+            Grid.SetColumn(_strategyCombo, 0);
+            stratGrid.Children.Add(_strategyCombo);
+
+            var stratHint = new TextBlock
+            {
+                Text = "В режиме «Авто» Skydive выбирает лучший здоровый ключ и мгновенно переключается при лимите 429.",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.5,
+                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                TextWrapping = TextWrapping.Wrap,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(14, 0, 0, 0)
+            };
+            Grid.SetColumn(stratHint, 1);
+            stratGrid.Children.Add(stratHint);
+
+            ((StackPanel)stratCard.Child).Children.Add(stratGrid);
+            stack.Children.Add(stratCard);
+
+            // Card 2: Multi-key pool ListView + controls
+            var poolCard = CreateSectionCard("Пул ваших ключей", 7);
+            var poolBody = (StackPanel)poolCard.Child;
+
+            _keyListView = CreateDarkKeyListView();
+            _keyListView.Height = 126.0;
+            _keyListView.Margin = new Thickness(0, 0, 0, 7);
+            poolBody.Children.Add(_keyListView);
+
+            // Action toolbar
+            var actionRow = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+            actionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            actionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            actionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var leftActions = new StackPanel { Orientation = Orientation.Horizontal };
+            _testKeyBtn = new SettingsPillButton("Проверить", true, false);
+            _testKeyBtn.Margin = new Thickness(0, 0, 8, 0);
+            _testKeyBtn.Clicked += OnTestSelectedKeyClicked;
+            leftActions.Children.Add(_testKeyBtn);
+
+            var upBtn = new SettingsPillButton("Вверх", false, false);
+            upBtn.Margin = new Thickness(0, 0, 6, 0);
+            upBtn.Clicked += delegate { MoveSelectedKeyPriority(-1); };
+            leftActions.Children.Add(upBtn);
+
+            var downBtn = new SettingsPillButton("Вниз", false, false);
+            downBtn.Margin = new Thickness(0, 0, 6, 0);
+            downBtn.Clicked += delegate { MoveSelectedKeyPriority(1); };
+            leftActions.Children.Add(downBtn);
+
+            var toggleBtn = new SettingsPillButton("Вкл / Выкл", false, false);
+            toggleBtn.Clicked += OnToggleSelectedKeyClicked;
+            leftActions.Children.Add(toggleBtn);
+
+            Grid.SetColumn(leftActions, 0);
+            actionRow.Children.Add(leftActions);
+
+            var delBtn = new SettingsPillButton("Удалить", false, true);
+            delBtn.Clicked += OnDeleteSelectedKeyClicked;
+            Grid.SetColumn(delBtn, 2);
+            actionRow.Children.Add(delBtn);
+
+            poolBody.Children.Add(actionRow);
+
+            // Live probe banner
+            _probeBannerText = new TextBlock
+            {
+                Text = string.Empty,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.5,
+                FontWeight = FontWeights.Medium,
+                TextWrapping = TextWrapping.Wrap
+            };
+            _probeBanner = new Border
+            {
+                CornerRadius = new CornerRadius(7),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 6, 10, 6),
+                Visibility = Visibility.Collapsed,
+                Child = _probeBannerText
+            };
+            poolBody.Children.Add(_probeBanner);
+
+            stack.Children.Add(poolCard);
+
+            // Card 3: Add Key panel (compact 2-row grid)
+            var addCard = CreateSectionCard("Добавить ключ в пул", 0);
+            var addBody = (StackPanel)addCard.Child;
+
+            var row1 = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(165.0) });
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10.0) });
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(175.0) });
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10.0) });
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+
+            _addProviderCombo = CreateDarkComboBox();
+            _addProviderCombo.Items.Add(new OptionItem(ProviderVault.ProviderGemini, "Gemini"));
+            _addProviderCombo.Items.Add(new OptionItem(ProviderVault.ProviderOpenAi, "OpenAI"));
+            _addProviderCombo.Items.Add(new OptionItem(ProviderVault.ProviderAnthropic, "Anthropic Claude"));
+            _addProviderCombo.Items.Add(new OptionItem(ProviderVault.ProviderOpenRouter, "OpenRouter"));
+            _addProviderCombo.Items.Add(new OptionItem(ProviderVault.ProviderCustom, "Custom / Ollama"));
+            _addProviderCombo.SelectedIndex = 0;
+
+            UIElement provField = WrapField("Провайдер", _addProviderCombo);
+            Grid.SetColumn(provField, 0);
+            row1.Children.Add(provField);
+
+            _addLabelBox = CreateDarkTextBox("Например: Gemini Paid");
+            UIElement labelField = WrapField("Метка", WrapTextBoxWithWatermark(_addLabelBox, "Например: Gemini Paid"));
+            Grid.SetColumn(labelField, 2);
+            row1.Children.Add(labelField);
+
+            _addKeyPasswordBox = CreateDarkPasswordBox();
+            UIElement keyField = WrapField(
+                "API-ключ (защищённое хранилище Windows)",
+                WrapPasswordBoxWithWatermark(_addKeyPasswordBox, "Вставьте секретный ключ API"));
+            Grid.SetColumn(keyField, 4);
+            row1.Children.Add(keyField);
+            addBody.Children.Add(row1);
+
+            var row2 = new Grid();
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10.0) });
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(170.0) });
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10.0) });
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _addBaseUrlBox = CreateDarkTextBox("https://api.deepseek.com/v1 или http://127.0.0.1:11434/v1");
+            UIElement urlField = WrapField(
+                "Свой адрес сервера (опционально)",
+                WrapTextBoxWithWatermark(_addBaseUrlBox, "https://api.deepseek.com/v1 или http://127.0.0.1:11434/v1"));
+            Grid.SetColumn(urlField, 0);
+            row2.Children.Add(urlField);
+
+            _addModelOverrideBox = CreateDarkTextBox("Авто по провайдеру");
+            UIElement modelField = WrapField(
+                "Модель (опц.)",
+                WrapTextBoxWithWatermark(_addModelOverrideBox, "Авто по провайдеру"));
+            Grid.SetColumn(modelField, 2);
+            row2.Children.Add(modelField);
+
+            var addBtn = new SettingsPillButton("Добавить ключ", true, false);
+            addBtn.VerticalAlignment = VerticalAlignment.Bottom;
+            addBtn.Height = 31.0;
+            addBtn.Clicked += OnAddKeyClicked;
+            Grid.SetColumn(addBtn, 4);
+            row2.Children.Add(addBtn);
+            addBody.Children.Add(row2);
+
+            _addAllowLoopbackCheck = CreateDarkCheckBox("Разрешить локальный адрес (Ollama / LM Studio на 127.0.0.1)", false);
+            _addAllowLoopbackCheck.Margin = new Thickness(0, 8, 0, 0);
+            addBody.Children.Add(_addAllowLoopbackCheck);
+
+            stack.Children.Add(addCard);
+
+            scroll.Content = stack;
+            return scroll;
+        }
+
+        private UIElement BuildTab2CliSubscriptions()
+        {
+            var scroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Padding = new Thickness(18, 14, 18, 14)
+            };
+
+            var stack = new StackPanel { Orientation = Orientation.Vertical };
+
+            var intro = new TextBlock
+            {
+                Text = "Подключайте официальные подписки Claude Code и OpenAI Codex без ключей API. " +
+                       "Skydive запускает установленные программы напрямую и никогда не читает файлы токенов.",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 12.0,
+                LineHeight = 18.0,
+                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(2, 0, 2, 12)
+            };
+            stack.Children.Add(intro);
+
+            // Card 1: Claude Code CLI
+            var claudeCard = BuildCliCard(
+                "Claude Code CLI",
+                "Официальный клиент Anthropic для подписки Claude Pro / Max",
+                _workingSettings.EnableClaudeCliBridge,
+                delegate(bool val)
+                {
+                    _workingSettings.EnableClaudeCliBridge = val;
+                    RefreshActiveBrainBadge();
+                },
+                delegate { ProbeClaudeAsync(); },
+                delegate { LaunchCliLoginTerminal("claude", "auth login"); },
+                out _claudeBadge,
+                out _claudeBadgeText,
+                out _claudeMetaText,
+                out _probeClaudeBtn);
+            stack.Children.Add(claudeCard);
+
+            // Card 2: OpenAI Codex CLI
+            var codexCard = BuildCliCard(
+                "OpenAI Codex CLI",
+                "Официальный клиент OpenAI для подписки ChatGPT Plus / Pro",
+                _workingSettings.EnableCodexCliBridge,
+                delegate(bool val)
+                {
+                    _workingSettings.EnableCodexCliBridge = val;
+                    RefreshActiveBrainBadge();
+                },
+                delegate { ProbeCodexAsync(); },
+                delegate { LaunchCliLoginTerminal("codex", "login"); },
+                out _codexBadge,
+                out _codexBadgeText,
+                out _codexMetaText,
+                out _probeCodexBtn);
+            stack.Children.Add(codexCard);
+
+            scroll.Content = stack;
+            return scroll;
+        }
+
+        private Border BuildCliCard(
+            string title,
+            string subtitle,
+            bool initialEnabled,
+            Action<bool> onToggleChanged,
+            Action onProbeClicked,
+            Action onLoginClicked,
+            out Border statusBadge,
+            out TextBlock statusBadgeText,
+            out TextBlock metaText,
+            out SettingsPillButton probeBtn)
+        {
+            var card = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = StudioTokens.Brush(StudioTokens.ElevatedBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(16, 14, 16, 14),
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+
+            var body = new StackPanel { Orientation = Orientation.Vertical };
+
+            var headerGrid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var titleStack = new StackPanel();
+            titleStack.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 14.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary)
+            });
+            titleStack.Children.Add(new TextBlock
+            {
+                Text = subtitle,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.5,
+                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                Margin = new Thickness(0, 2, 0, 0)
+            });
+            Grid.SetColumn(titleStack, 0);
+            headerGrid.Children.Add(titleStack);
+
+            statusBadgeText = new TextBlock
+            {
+                Text = "Проверка…",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary)
+            };
+            statusBadge = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = StudioTokens.Brush(StudioTokens.BadgeBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.BadgeBorder),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 4, 10, 4),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = statusBadgeText
+            };
+            Grid.SetColumn(statusBadge, 1);
+            headerGrid.Children.Add(statusBadge);
+            body.Children.Add(headerGrid);
+
+            metaText = new TextBlock
+            {
+                Text = "Нажмите «Проверить статус», чтобы обнаружить установленный CLI и состояние входа.",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.5,
+                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            body.Children.Add(metaText);
+
+            CheckBox enableCheck = CreateDarkCheckBox("Использовать этот CLI в маршрутизации Skydive", initialEnabled);
+            enableCheck.Margin = new Thickness(0, 0, 0, 12);
+            enableCheck.Checked += delegate { onToggleChanged(true); };
+            enableCheck.Unchecked += delegate { onToggleChanged(false); };
+            body.Children.Add(enableCheck);
+
+            var btnRow = new StackPanel { Orientation = Orientation.Horizontal };
+            probeBtn = new SettingsPillButton("Проверить статус", false, false);
+            probeBtn.Margin = new Thickness(0, 0, 8, 0);
+            probeBtn.Clicked += onProbeClicked;
+            btnRow.Children.Add(probeBtn);
+
+            var loginBtn = new SettingsPillButton("Войти в терминале", true, false);
+            loginBtn.Clicked += onLoginClicked;
+            btnRow.Children.Add(loginBtn);
+            body.Children.Add(btnRow);
+
+            card.Child = body;
+            return card;
+        }
+
+        private UIElement BuildTab3VoiceAndScreen()
+        {
+            var scroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Padding = new Thickness(18, 14, 18, 14)
+            };
+
+            var stack = new StackPanel { Orientation = Orientation.Vertical };
+
+            // Card 1: Listening mode & Dialog timeout
+            var voiceCard = CreateSectionCard("Режим прослушивания и диалог", 12);
+            var voiceBody = (StackPanel)voiceCard.Child;
+
+            _listeningModeCombo = CreateDarkComboBox();
+            _listeningModeCombo.Width = 280.0;
+            _listeningModeCombo.HorizontalAlignment = HorizontalAlignment.Left;
+            _listeningModeCombo.Items.Add(new OptionItem(UserSettings.ModeSmartHandsFree, "Свободные руки"));
+            _listeningModeCombo.Items.Add(new OptionItem(UserSettings.ModeWakeWord, "По слову «Скайдайв»"));
+            _listeningModeCombo.Items.Add(new OptionItem(UserSettings.ModePushToTalk, "По горячей клавише"));
+            SelectComboByValue(_listeningModeCombo, _workingSettings.ListeningMode);
+            _listeningModeCombo.SelectionChanged += delegate
+            {
+                var opt = _listeningModeCombo.SelectedItem as OptionItem;
+                if (opt != null) _workingSettings.ListeningMode = opt.Value;
+            };
+            voiceBody.Children.Add(WrapField("Режим микрофона", _listeningModeCombo));
+
+            // Dialog timeout slider (10..60s)
+            var timeoutHeader = new Grid { Margin = new Thickness(0, 14, 0, 6) };
+            timeoutHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            timeoutHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            timeoutHeader.Children.Add(new TextBlock
+            {
+                Text = "Окно продолжения диалога без повторного «Скайдайв» (10–60 сек)",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 12.0,
+                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+
+            _dialogTimeoutValueText = new TextBlock
+            {
+                Text = _workingSettings.DialogTimeoutSec.ToString(CultureInfo.InvariantCulture) + " с",
+                FontFamily = StudioTokens.MonoFont,
+                FontSize = 12.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var timeoutPill = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                Background = StudioTokens.Brush(StudioTokens.EmeraldSurface),
+                BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8, 2, 8, 2),
+                Child = _dialogTimeoutValueText
+            };
+            Grid.SetColumn(timeoutPill, 1);
+            timeoutHeader.Children.Add(timeoutPill);
+            voiceBody.Children.Add(timeoutHeader);
+
+            _dialogTimeoutSlider = new Slider
+            {
+                Minimum = UserSettings.MinDialogTimeoutSec,
+                Maximum = UserSettings.MaxDialogTimeoutSec,
+                Value = ClampInt(_workingSettings.DialogTimeoutSec, UserSettings.MinDialogTimeoutSec, UserSettings.MaxDialogTimeoutSec),
+                TickFrequency = 5.0,
+                SmallChange = 5.0,
+                LargeChange = 10.0,
+                IsSnapToTickEnabled = true,
+                Style = BuildDarkSliderStyle()
+            };
+            _dialogTimeoutSlider.ValueChanged += delegate
+            {
+                int sec = (int)Math.Round(_dialogTimeoutSlider.Value);
+                _workingSettings.DialogTimeoutSec = sec;
+                if (_dialogTimeoutValueText != null)
+                {
+                    _dialogTimeoutValueText.Text = sec.ToString(CultureInfo.InvariantCulture) + " с";
+                }
+            };
+            voiceBody.Children.Add(_dialogTimeoutSlider);
+
+            stack.Children.Add(voiceCard);
+
+            // Card 2: Screen Overlay & Live Streaming toggles
+            var screenCard = CreateSectionCard("Экранный оверлей и потоковый движок", 0);
+            var screenBody = (StackPanel)screenCard.Child;
+
+            CheckBox enableOverlayCheck = CreateDarkCheckBox(
+                "Прозрачный экранный оверлей (подсветка целей, кружки и подсказки поверх окон)",
+                _workingSettings.EnableScreenOverlay);
+            enableOverlayCheck.Margin = new Thickness(0, 2, 0, 10);
+            enableOverlayCheck.Checked += delegate { _workingSettings.EnableScreenOverlay = true; };
+            enableOverlayCheck.Unchecked += delegate { _workingSettings.EnableScreenOverlay = false; };
+            screenBody.Children.Add(enableOverlayCheck);
+
+            CheckBox enableLiveStreamingCheck = CreateDarkCheckBox(
+                "Потоковое распознавание речи в реальном времени (минимальная задержка)",
+                _workingSettings.EnableLiveStreaming);
+            enableLiveStreamingCheck.Margin = new Thickness(0, 0, 0, 10);
+            enableLiveStreamingCheck.Checked += delegate { _workingSettings.EnableLiveStreaming = true; };
+            enableLiveStreamingCheck.Unchecked += delegate { _workingSettings.EnableLiveStreaming = false; };
+            screenBody.Children.Add(enableLiveStreamingCheck);
+
+            CheckBox enableLiveBrainWsCheck = CreateDarkCheckBox(
+                "Постоянное Live WebSocket соединение с мозгом (ускоряет многошаговые задачи)",
+                _workingSettings.EnableLiveBrainWs);
+            enableLiveBrainWsCheck.Margin = new Thickness(0, 0, 0, 10);
+            enableLiveBrainWsCheck.Checked += delegate { _workingSettings.EnableLiveBrainWs = true; };
+            enableLiveBrainWsCheck.Unchecked += delegate { _workingSettings.EnableLiveBrainWs = false; };
+            screenBody.Children.Add(enableLiveBrainWsCheck);
+
+            CheckBox excludeFromCaptureCheck = CreateDarkCheckBox(
+                "Скрывать панель Skydive и окно настроек от захвата экрана и скриншотов",
+                _workingSettings.ExcludeFromCapture);
+            excludeFromCaptureCheck.Checked += delegate
+            {
+                _workingSettings.ExcludeFromCapture = true;
+                ApplyDisplayAffinity(true);
+            };
+            excludeFromCaptureCheck.Unchecked += delegate
+            {
+                _workingSettings.ExcludeFromCapture = false;
+                ApplyDisplayAffinity(false);
+            };
+            screenBody.Children.Add(excludeFromCaptureCheck);
+
+            stack.Children.Add(screenCard);
+
+            scroll.Content = stack;
+            return scroll;
+        }
+
+        private UIElement BuildTab4Updates()
+        {
+            var scroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Padding = new Thickness(18, 14, 18, 14)
+            };
+
+            var stack = new StackPanel { Orientation = Orientation.Vertical };
+
+            // Card 1: Current version & live update controls
+            var verCard = CreateSectionCard("Версия и установка обновлений", 12);
+            var verBody = (StackPanel)verCard.Child;
+
+            var verHeader = new Grid { Margin = new Thickness(0, 0, 0, 12) };
+            verHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            verHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var verInfo = new StackPanel();
+            verInfo.Children.Add(new TextBlock
+            {
+                Text = "Skydive v" + AutoUpdater.CurrentVersion,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 18.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary)
+            });
+            verInfo.Children.Add(new TextBlock
+            {
+                Text = "Windows x64 · Проверка целостности SHA-256 перед заменой файла",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.5,
+                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                Margin = new Thickness(0, 2, 0, 0)
+            });
+            Grid.SetColumn(verInfo, 0);
+            verHeader.Children.Add(verInfo);
+
+            var verPill = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = StudioTokens.Brush(StudioTokens.SkySurface),
+                BorderBrush = StudioTokens.Brush(StudioTokens.SkyBorder),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 4, 10, 4),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = "v" + AutoUpdater.CurrentVersion,
+                    FontFamily = StudioTokens.MonoFont,
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = StudioTokens.Brush(StudioTokens.SkyBright)
+                }
+            };
+            Grid.SetColumn(verPill, 1);
+            verHeader.Children.Add(verPill);
+            verBody.Children.Add(verHeader);
+
+            _updateStatusTitle = new TextBlock
+            {
+                Text = "Обновления проверяются без телеметрии и идентификаторов устройства.",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 12.0,
+                FontWeight = FontWeights.Medium,
+                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                TextWrapping = TextWrapping.Wrap
+            };
+            _updateStatusDetail = new TextBlock
+            {
+                Text = "Нажмите «Проверить обновления», чтобы сверить манифест с сервером релизов.",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.5,
+                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 4, 0, 0)
+            };
+
+            var statusStack = new StackPanel();
+            statusStack.Children.Add(_updateStatusTitle);
+            statusStack.Children.Add(_updateStatusDetail);
+
+            _updateProgressFill = new Border
+            {
+                Height = 5.0,
+                Width = 0.0,
+                CornerRadius = new CornerRadius(2.5),
+                Background = StudioTokens.Brush(StudioTokens.EmeraldFill),
+                HorizontalAlignment = HorizontalAlignment.Left
+            };
+            _updateProgressTrack = new Border
+            {
+                Height = 5.0,
+                CornerRadius = new CornerRadius(2.5),
+                Background = StudioTokens.Brush(StudioTokens.ConfirmCodeBg),
+                Margin = new Thickness(0, 10, 0, 0),
+                Visibility = Visibility.Collapsed,
+                Child = _updateProgressFill
+            };
+            statusStack.Children.Add(_updateProgressTrack);
+
+            _updateStatusCard = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Background = StudioTokens.Brush(StudioTokens.ConfirmCodeBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.ConfirmCodeBorder),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 10, 12, 10),
+                Margin = new Thickness(0, 0, 0, 12),
+                Child = statusStack
+            };
+            verBody.Children.Add(_updateStatusCard);
+
+            var updateBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            _checkUpdateBtn = new SettingsPillButton("Проверить обновления", true, false);
+            _checkUpdateBtn.Margin = new Thickness(0, 0, 8, 0);
+            _checkUpdateBtn.Clicked += OnCheckUpdatesClicked;
+            updateBtns.Children.Add(_checkUpdateBtn);
+
+            _installUpdateBtn = new SettingsPillButton("Установить", false, false);
+            _installUpdateBtn.SetDisabled(true);
+            _installUpdateBtn.Clicked += OnInstallUpdateClicked;
+            updateBtns.Children.Add(_installUpdateBtn);
+            verBody.Children.Add(updateBtns);
+
+            stack.Children.Add(verCard);
+
+            // Card 2: Channel & Repository links
+            var cfgCard = CreateSectionCard("Канал обновлений и репозиторий", 0);
+            var cfgBody = (StackPanel)cfgCard.Child;
+
+            CheckBox enableAutoUpdateCheck = CreateDarkCheckBox(
+                "Автоматически проверять обновления каждые 6 часов в фоне",
+                _workingSettings.EnableAutoUpdateCheck);
+            enableAutoUpdateCheck.Margin = new Thickness(0, 0, 0, 12);
+            enableAutoUpdateCheck.Checked += delegate { _workingSettings.EnableAutoUpdateCheck = true; };
+            enableAutoUpdateCheck.Unchecked += delegate { _workingSettings.EnableAutoUpdateCheck = false; };
+            cfgBody.Children.Add(enableAutoUpdateCheck);
+
+            _manifestUrlBox = CreateDarkTextBox(AutoUpdater.DefaultManifestUrl);
+            _manifestUrlBox.Text = string.IsNullOrWhiteSpace(_workingSettings.UpdateManifestUrl)
+                ? AutoUpdater.DefaultManifestUrl
+                : _workingSettings.UpdateManifestUrl;
+            UIElement manifestField = WrapField("URL манифеста обновлений (только доверенный HTTPS)", _manifestUrlBox);
+            cfgBody.Children.Add(manifestField);
+
+            var repoRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Margin = new Thickness(0, 12, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            repoRow.Children.Add(new TextBlock
+            {
+                Text = "Репозиторий GitHub: ",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 12.0,
+                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+
+            string slugDisplay = string.IsNullOrWhiteSpace(_workingSettings.GitHubRepoSlug)
+                ? "не задан"
+                : ("https://github.com/" + _workingSettings.GitHubRepoSlug.Trim());
+            var repoLinkText = new TextBlock
+            {
+                Text = slugDisplay,
+                FontFamily = StudioTokens.MonoFont,
+                FontSize = 11.5,
+                Foreground = StudioTokens.Brush(StudioTokens.SkyBright),
+                TextDecorations = TextDecorations.Underline,
+                Cursor = Cursors.Hand,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            repoLinkText.MouseLeftButtonUp += delegate { OpenGitHubRepoInBrowser(); };
+            repoRow.Children.Add(repoLinkText);
+            cfgBody.Children.Add(repoRow);
+
+            stack.Children.Add(cfgCard);
+
+            scroll.Content = stack;
+            return scroll;
+        }
+
+        private UIElement BuildFooterBar()
+        {
+            var footer = new Border
+            {
+                Background = StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x14, 0x17, 0x1E)),
+                BorderBrush = StudioTokens.Brush(StudioTokens.DividerHairline),
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(18, 0, 16, 0)
+            };
+
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _footerStatusText = new TextBlock
+            {
+                Text = "Изменения ключей сохраняются мгновенно в защищённом хранилище Windows.",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.5,
+                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            Grid.SetColumn(_footerStatusText, 0);
+            grid.Children.Add(_footerStatusText);
+
+            var btns = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(12, 0, 0, 0)
+            };
+
+            var cancelBtn = new SettingsPillButton("Отмена", false, false);
+            cancelBtn.Margin = new Thickness(0, 0, 8, 0);
+            cancelBtn.Clicked += delegate
+            {
+                if (!_isQaSnapshotMode) Close();
+            };
+            btns.Children.Add(cancelBtn);
+
+            var saveBtn = new SettingsPillButton("Сохранить и применить", true, false);
+            saveBtn.Clicked += OnSaveAndApplyClicked;
+            btns.Children.Add(saveBtn);
+
+            Grid.SetColumn(btns, 1);
+            grid.Children.Add(btns);
+
+            footer.Child = grid;
+            return footer;
+        }
+
+        private void SelectTab(int index)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                if (_navButtons[i] != null)
+                {
+                    _navButtons[i].SetActive(i == index);
+                }
+                if (_tabPages[i] != null)
+                {
+                    _tabPages[i].Visibility = (i == index) ? Visibility.Visible : Visibility.Collapsed;
+                }
+            }
+
+            if (index == 1 && !_cliProbedOnce && !_isQaSnapshotMode)
+            {
+                _cliProbedOnce = true;
+                ProbeClaudeAsync();
+                ProbeCodexAsync();
+            }
+        }
+
+        private void LoadEntriesFromVault()
+        {
+            _entries.Clear();
+            try
+            {
+                List<ProviderKeyEntry> loaded = ProviderVault.LoadEntries();
+                if (loaded != null)
+                {
+                    loaded.Sort(delegate(ProviderKeyEntry a, ProviderKeyEntry b)
+                    {
+                        return a.Priority.CompareTo(b.Priority);
+                    });
+                    _entries.AddRange(loaded);
+                }
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("SETTINGS_VAULT_LOAD_ERR: " + ex.Message);
+            }
+        }
+
+        private void RefreshKeyPoolUi()
+        {
+            if (_keyListView == null) return;
+
+            int prevIndex = _keyListView.SelectedIndex;
+            _keyListView.Items.Clear();
+
+            if (_entries.Count == 0)
+            {
+                var emptyItem = new ListViewItem
+                {
+                    Focusable = false,
+                    IsHitTestVisible = false,
+                    Content = new TextBlock
+                    {
+                        Text = "Пул ключей пуст. Добавьте API-ключ ниже или подключите CLI-подписку на вкладке «CLI-подписки».",
+                        FontFamily = StudioTokens.UiFont,
+                        FontSize = 12.0,
+                        Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                        TextWrapping = TextWrapping.Wrap,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        Margin = new Thickness(8, 12, 8, 12)
+                    }
+                };
+                _keyListView.Items.Add(emptyItem);
+            }
+            else
+            {
+                for (int i = 0; i < _entries.Count; i++)
+                {
+                    _keyListView.Items.Add(BuildKeyPoolRowItem(_entries[i], i + 1));
+                }
+
+                if (prevIndex >= 0 && prevIndex < _entries.Count)
+                {
+                    _keyListView.SelectedIndex = prevIndex;
+                }
+                else
+                {
+                    _keyListView.SelectedIndex = 0;
+                }
+            }
+
+            if (_navButtons[0] != null)
+            {
+                _navButtons[0].SetBadge(_entries.Count.ToString(CultureInfo.InvariantCulture));
+            }
+            RefreshActiveBrainBadge();
+        }
+
+        private ListViewItem BuildKeyPoolRowItem(ProviderKeyEntry entry, int orderIndex)
+        {
+            var grid = new Grid { Margin = new Thickness(2, 1, 2, 1) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(30.0) });  // priority
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(82.0) });  // provider badge
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) }); // label
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(132.0) }); // masked key
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60.0) });  // tier
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(92.0) });  // status
+
+            // Priority #
+            var prioText = new TextBlock
+            {
+                Text = "#" + orderIndex.ToString(CultureInfo.InvariantCulture),
+                FontFamily = StudioTokens.MonoFont,
+                FontSize = 11.0,
+                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(prioText, 0);
+            grid.Children.Add(prioText);
+
+            // Provider pill
+            Color provColor = ResolveProviderAccent(entry.Provider);
+            var provPill = new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                Background = StudioTokens.Brush(StudioTokens.ColorFromHex(0x28, provColor.R, provColor.G, provColor.B)),
+                BorderBrush = StudioTokens.Brush(StudioTokens.ColorFromHex(0x66, provColor.R, provColor.G, provColor.B)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(6, 2, 6, 2),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = FormatProviderShortName(entry.Provider),
+                    FontFamily = StudioTokens.UiFont,
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = StudioTokens.Brush(provColor)
+                }
+            };
+            Grid.SetColumn(provPill, 1);
+            grid.Children.Add(provPill);
+
+            // Label + optional model
+            string displayLabel = string.IsNullOrWhiteSpace(entry.Label)
+                ? FormatProviderShortName(entry.Provider)
+                : entry.Label.Trim();
+            if (!string.IsNullOrWhiteSpace(entry.ModelOverride))
+            {
+                displayLabel = displayLabel + " · " + entry.ModelOverride.Trim();
+            }
+            var labelText = new TextBlock
+            {
+                Text = displayLabel,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 12.0,
+                FontWeight = FontWeights.Medium,
+                Foreground = StudioTokens.Brush(entry.Enabled ? StudioTokens.InkPrimary : StudioTokens.InkMuted),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 8, 0)
+            };
+            Grid.SetColumn(labelText, 2);
+            grid.Children.Add(labelText);
+
+            // Masked key via ProviderVault.MaskKeyForUi
+            string masked = _isQaSnapshotMode
+                ? MaskKeyFallback(entry.ApiKey)
+                : ProviderVault.MaskKeyForUi(entry.ApiKey);
+            var maskText = new TextBlock
+            {
+                Text = string.IsNullOrEmpty(masked) ? "(локально)" : masked,
+                FontFamily = StudioTokens.MonoFont,
+                FontSize = 11.0,
+                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(maskText, 3);
+            grid.Children.Add(maskText);
+
+            // Tier badge
+            string tier = (entry.DetectedTier ?? "unknown").Trim().ToLowerInvariant();
+            string tierLabel = tier == "paid" ? "Paid" : (tier == "free" ? "Free" : "Авто");
+            Color tierColor = tier == "paid" ? StudioTokens.EmeraldBright : (tier == "free" ? StudioTokens.SkyBright : StudioTokens.InkMuted);
+            var tierBadge = new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                Background = StudioTokens.Brush(StudioTokens.BadgeBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.ColorFromHex(0x55, tierColor.R, tierColor.G, tierColor.B)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(6, 1, 6, 1),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = tierLabel,
+                    FontFamily = StudioTokens.UiFont,
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = StudioTokens.Brush(tierColor)
+                }
+            };
+            Grid.SetColumn(tierBadge, 4);
+            grid.Children.Add(tierBadge);
+
+            // Cooldown / Enabled status
+            long cooldownSec = GetEntryCooldownSec(entry);
+            string statusText;
+            Color statusColor;
+            if (!entry.Enabled)
+            {
+                statusText = "Выкл";
+                statusColor = StudioTokens.InkMuted;
+            }
+            else if (cooldownSec > 0L)
+            {
+                statusText = "Пауза " + cooldownSec.ToString(CultureInfo.InvariantCulture) + "с";
+                statusColor = StudioTokens.AmberBright;
+            }
+            else
+            {
+                statusText = "Готов";
+                statusColor = StudioTokens.EmeraldBright;
+            }
+
+            var statusStack = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            statusStack.Children.Add(new System.Windows.Shapes.Ellipse
+            {
+                Width = 6.0,
+                Height = 6.0,
+                Fill = StudioTokens.Brush(statusColor),
+                Margin = new Thickness(0, 0, 5, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            statusStack.Children.Add(new TextBlock
+            {
+                Text = statusText,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.0,
+                FontWeight = FontWeights.Medium,
+                Foreground = StudioTokens.Brush(statusColor),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            Grid.SetColumn(statusStack, 5);
+            grid.Children.Add(statusStack);
+
+            return new ListViewItem
+            {
+                Tag = entry,
+                Content = grid
+            };
+        }
+
+        private long GetEntryCooldownSec(ProviderKeyEntry entry)
+        {
+            if (_isQaSnapshotMode)
+            {
+                return string.Equals(entry.Id, "qa_k3", StringComparison.Ordinal) ? 42L : 0L;
+            }
+            if (entry == null || string.IsNullOrEmpty(entry.Id)) return 0L;
+
+            long best = 0L;
+            try
+            {
+                long anyCd = ProviderVault.GetCooldownRemainingSec(entry.Id, string.Empty);
+                if (anyCd > best) best = anyCd;
+
+                string smartModel = ProviderRouter.SelectSmartModelForProvider(
+                    entry.Provider,
+                    entry.DetectedTier,
+                    AiWorkload.VoiceFastAction,
+                    entry.ModelOverride);
+                if (!string.IsNullOrEmpty(smartModel))
+                {
+                    long fastCd = ProviderVault.GetCooldownRemainingSec(entry.Id, smartModel);
+                    if (fastCd > best) best = fastCd;
+                }
+
+                string deepModel = ProviderRouter.SelectSmartModelForProvider(
+                    entry.Provider,
+                    entry.DetectedTier,
+                    AiWorkload.DeepVisionGround,
+                    entry.ModelOverride);
+                if (!string.IsNullOrEmpty(deepModel))
+                {
+                    long deepCd = ProviderVault.GetCooldownRemainingSec(entry.Id, deepModel);
+                    if (deepCd > best) best = deepCd;
+                }
+            }
+            catch { }
+            return best;
+        }
+
+        private ProviderKeyEntry GetSelectedEntry()
+        {
+            if (_keyListView == null) return null;
+            var item = _keyListView.SelectedItem as ListViewItem;
+            return item != null ? item.Tag as ProviderKeyEntry : null;
+        }
+
+        private void OnAddKeyClicked()
+        {
+            var provOpt = _addProviderCombo != null ? _addProviderCombo.SelectedItem as OptionItem : null;
+            string provider = provOpt != null ? provOpt.Value : ProviderVault.ProviderGemini;
+            string label = (_addLabelBox != null ? _addLabelBox.Text : string.Empty).Trim();
+            string rawKey = (_addKeyPasswordBox != null ? _addKeyPasswordBox.Password : string.Empty).Trim();
+            string baseUrl = (_addBaseUrlBox != null ? _addBaseUrlBox.Text : string.Empty).Trim();
+            string modelOverride = (_addModelOverrideBox != null ? _addModelOverrideBox.Text : string.Empty).Trim();
+            bool allowLoopback = _addAllowLoopbackCheck != null && _addAllowLoopbackCheck.IsChecked == true;
+
+            bool isCustomLocal = string.Equals(provider, ProviderVault.ProviderCustom, StringComparison.OrdinalIgnoreCase) &&
+                                 allowLoopback && !string.IsNullOrWhiteSpace(baseUrl);
+
+            if (string.IsNullOrEmpty(rawKey) && !isCustomLocal)
+            {
+                ShowProbeBanner(false, "Введите API-ключ (для локального Ollama включите разрешение локального адреса).");
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(baseUrl))
+            {
+                Uri parsedBase;
+                if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out parsedBase) ||
+                    !SecurityPolicy.IsAllowedAiEndpointUri(parsedBase, allowLoopback))
+                {
+                    ShowProbeBanner(false, "Недопустимый адрес сервера. Нужен HTTPS (или 127.0.0.1 при включённой галочке локального адреса).");
+                    return;
+                }
+            }
+
+            if (string.IsNullOrEmpty(label))
+            {
+                label = FormatProviderShortName(provider) + " #" + (_entries.Count + 1).ToString(CultureInfo.InvariantCulture);
+            }
+
+            var newEntry = new ProviderKeyEntry
+            {
+                Id = "k_" + Guid.NewGuid().ToString("N").Substring(0, 8),
+                Provider = provider,
+                Label = label,
+                ApiKey = rawKey,
+                BaseUrl = baseUrl,
+                ModelOverride = modelOverride,
+                Enabled = true,
+                Priority = _entries.Count * 10,
+                DetectedTier = "unknown",
+                AllowLocalLoopback = allowLoopback
+            };
+
+            try
+            {
+                ProviderVault.AddOrUpdateEntry(newEntry);
+                ProviderVault.RegisterAllSecretsForScrubbing();
+                LoadEntriesFromVault();
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("SETTINGS_ADD_KEY_ERR: " + ex.Message);
+                ShowProbeBanner(false, "Не удалось сохранить ключ в защищённом хранилище Windows.");
+                return;
+            }
+
+            // Immediately wipe plaintext secret from PasswordBox
+            if (_addKeyPasswordBox != null) _addKeyPasswordBox.Clear();
+            if (_addLabelBox != null) _addLabelBox.Text = string.Empty;
+            if (_addBaseUrlBox != null) _addBaseUrlBox.Text = string.Empty;
+            if (_addModelOverrideBox != null) _addModelOverrideBox.Text = string.Empty;
+            if (_addAllowLoopbackCheck != null) _addAllowLoopbackCheck.IsChecked = false;
+
+            RefreshKeyPoolUi();
+            if (_entries.Count > 0 && _keyListView != null)
+            {
+                _keyListView.SelectedIndex = _entries.Count - 1;
+            }
+            ShowProbeBanner(true, "Ключ «" + label + "» сохранён в защищённом хранилище Windows и добавлен в пул.");
+        }
+
+        private void OnDeleteSelectedKeyClicked()
+        {
+            ProviderKeyEntry selected = GetSelectedEntry();
+            if (selected == null) return;
+
+            try
+            {
+                ProviderVault.RemoveEntry(selected.Id);
+                LoadEntriesFromVault();
+                RefreshKeyPoolUi();
+                ShowProbeBanner(true, "Ключ удалён из защищённого пула.");
+            }
+            catch
+            {
+                ShowProbeBanner(false, "Не удалось удалить выбранный ключ.");
+            }
+        }
+
+        private void OnToggleSelectedKeyClicked()
+        {
+            ProviderKeyEntry selected = GetSelectedEntry();
+            if (selected == null) return;
+
+            selected.Enabled = !selected.Enabled;
+            PersistEntriesOrder();
+            RefreshKeyPoolUi();
+        }
+
+        private void MoveSelectedKeyPriority(int delta)
+        {
+            if (_keyListView == null) return;
+            int idx = _keyListView.SelectedIndex;
+            if (idx < 0 || idx >= _entries.Count) return;
+
+            int targetIdx = idx + delta;
+            if (targetIdx < 0 || targetIdx >= _entries.Count) return;
+
+            ProviderKeyEntry moved = _entries[idx];
+            _entries.RemoveAt(idx);
+            _entries.Insert(targetIdx, moved);
+            PersistEntriesOrder();
+            RefreshKeyPoolUi();
+            _keyListView.SelectedIndex = targetIdx;
+        }
+
+        private void PersistEntriesOrder()
+        {
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                _entries[i].Priority = i * 10;
+            }
+            try
+            {
+                ProviderVault.SaveEntries(_entries);
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("SETTINGS_SAVE_VAULT_ERR: " + ex.Message);
+            }
+        }
+
+        private void OnTestSelectedKeyClicked()
+        {
+            ProviderKeyEntry selected = GetSelectedEntry();
+            if (selected == null)
+            {
+                ShowProbeBanner(false, "Выберите ключ в списке для проверки.");
+                return;
+            }
+
+            if (_testKeyBtn != null)
+            {
+                _testKeyBtn.SetDisabled(true);
+                _testKeyBtn.SetLabel("Проверка…");
+            }
+            ShowProbeBanner(true, "Проверяю ключ «" + (selected.Label ?? selected.Provider) + "»…");
+
+            CancellationToken token = _liveOpCts != null ? _liveOpCts.Token : CancellationToken.None;
+            ProviderKeyEntry entrySnapshot = CloneEntry(selected);
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                ProviderTestResult result = null;
+                try
+                {
+                    result = ProviderRouter.TestKeyLive(entrySnapshot, token);
+                }
+                catch (Exception ex)
+                {
+                    result = new ProviderTestResult
+                    {
+                        Ok = false,
+                        Provider = entrySnapshot.Provider,
+                        MessageRu = "Ошибка проверки: " + SecurityPolicy.ScrubSecretsForLog(ex.Message)
+                    };
+                }
+
+                if (_isClosed) return;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_isClosed) return;
+                    if (_testKeyBtn != null)
+                    {
+                        _testKeyBtn.SetDisabled(false);
+                        _testKeyBtn.SetLabel("Проверить");
+                    }
+
+                    if (result != null && result.Ok)
+                    {
+                        if (!string.IsNullOrWhiteSpace(result.Tier))
+                        {
+                            try { ProviderVault.UpdateDetectedTier(entrySnapshot.Id, result.Tier); } catch { }
+                            LoadEntriesFromVault();
+                            RefreshKeyPoolUi();
+                        }
+
+                        string summary = !string.IsNullOrWhiteSpace(result.MessageRu)
+                            ? result.MessageRu
+                            : string.Format(
+                                CultureInfo.InvariantCulture,
+                                "Ключ активен · {0} · {1} мс",
+                                result.Model ?? entrySnapshot.Provider,
+                                result.LatencyMs);
+                        ShowProbeBanner(true, summary);
+                    }
+                    else
+                    {
+                        string errMsg = (result != null && !string.IsNullOrWhiteSpace(result.MessageRu))
+                            ? result.MessageRu
+                            : "Ключ не прошёл проверку. Проверьте токен и доступ к сети.";
+                        ShowProbeBanner(false, errMsg);
+                    }
+                }));
+            });
+        }
+
+        private void ShowProbeBanner(bool ok, string text)
+        {
+            if (_probeBanner == null || _probeBannerText == null) return;
+            _probeBanner.Visibility = Visibility.Visible;
+            _probeBannerText.Text = text ?? string.Empty;
+
+            if (ok)
+            {
+                _probeBanner.Background = StudioTokens.Brush(StudioTokens.EmeraldSurface);
+                _probeBanner.BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder);
+                _probeBannerText.Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright);
+            }
+            else
+            {
+                _probeBanner.Background = StudioTokens.Brush(StudioTokens.CoralSurface);
+                _probeBanner.BorderBrush = StudioTokens.Brush(StudioTokens.CoralBorder);
+                _probeBannerText.Foreground = StudioTokens.Brush(StudioTokens.CoralBright);
+            }
+        }
+
+        private void ProbeClaudeAsync()
+        {
+            if (_probeClaudeBtn != null) _probeClaudeBtn.SetDisabled(true);
+            SetCliCardStatus(_claudeBadge, _claudeBadgeText, _claudeMetaText, false, false, "Проверка…", "Проверяю Claude Code CLI…");
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                CliBridgeStatus status = null;
+                try
+                {
+                    status = CliBridgeProvider.ProbeClaudeCodeCli();
+                }
+                catch { }
+
+                if (_isClosed) return;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_isClosed) return;
+                    if (_probeClaudeBtn != null) _probeClaudeBtn.SetDisabled(false);
+                    ApplyCliStatusToCard(_claudeBadge, _claudeBadgeText, _claudeMetaText, status, "Claude Code CLI");
+                    _claudeLoggedIn = status != null && status.Installed && status.LoggedIn;
+                    UpdateRailCliFromStatus(_railClaudeDot, _railClaudeState, status);
+                    RefreshCliNavBadge();
+                }));
+            });
+        }
+
+        private void ProbeCodexAsync()
+        {
+            if (_probeCodexBtn != null) _probeCodexBtn.SetDisabled(true);
+            SetCliCardStatus(_codexBadge, _codexBadgeText, _codexMetaText, false, false, "Проверка…", "Проверяю OpenAI Codex CLI…");
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                CliBridgeStatus status = null;
+                try
+                {
+                    status = CliBridgeProvider.ProbeCodexCli();
+                }
+                catch { }
+
+                if (_isClosed) return;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_isClosed) return;
+                    if (_probeCodexBtn != null) _probeCodexBtn.SetDisabled(false);
+                    ApplyCliStatusToCard(_codexBadge, _codexBadgeText, _codexMetaText, status, "OpenAI Codex CLI");
+                    _codexLoggedIn = status != null && status.Installed && status.LoggedIn;
+                    UpdateRailCliFromStatus(_railCodexDot, _railCodexState, status);
+                    RefreshCliNavBadge();
+                }));
+            });
+        }
+
+        private static void UpdateRailCliFromStatus(
+            System.Windows.Shapes.Ellipse dot,
+            TextBlock stateText,
+            CliBridgeStatus status)
+        {
+            if (status != null && status.Installed && status.LoggedIn)
+            {
+                UpdateRailCliVisual(dot, stateText, "Активен", StudioTokens.EmeraldBright);
+            }
+            else if (status != null && status.Installed)
+            {
+                UpdateRailCliVisual(dot, stateText, "Вход", StudioTokens.AmberBright);
+            }
+            else
+            {
+                UpdateRailCliVisual(dot, stateText, "Не найден", StudioTokens.InkMuted);
+            }
+        }
+
+        private void RefreshCliNavBadge()
+        {
+            if (_navButtons[1] == null) return;
+            int activeCount = (_claudeLoggedIn ? 1 : 0) + (_codexLoggedIn ? 1 : 0);
+            _navButtons[1].SetBadge(activeCount > 0
+                ? (activeCount.ToString(CultureInfo.InvariantCulture) + " CLI")
+                : "CLI");
+        }
+
+        private static void ApplyCliStatusToCard(
+            Border badge,
+            TextBlock badgeText,
+            TextBlock metaText,
+            CliBridgeStatus status,
+            string displayName)
+        {
+            if (status == null || !status.Installed)
+            {
+                SetCliCardStatus(
+                    badge,
+                    badgeText,
+                    metaText,
+                    false,
+                    false,
+                    "Не установлен",
+                    displayName + " не найден в системе. Установите официальный CLI и нажмите «Проверить статус».");
+                return;
+            }
+
+            string verPart = string.IsNullOrWhiteSpace(status.Version) ? string.Empty : (" (v" + status.Version + ")");
+            string pathPart = string.IsNullOrWhiteSpace(status.ExecutablePath) ? string.Empty : ("\nПуть: " + status.ExecutablePath);
+            string summary = !string.IsNullOrWhiteSpace(status.SummaryRu)
+                ? status.SummaryRu + pathPart
+                : (displayName + verPart + pathPart);
+
+            if (status.LoggedIn)
+            {
+                SetCliCardStatus(badge, badgeText, metaText, true, true, "Подписка активна", summary);
+            }
+            else
+            {
+                SetCliCardStatus(badge, badgeText, metaText, true, false, "Требуется вход", summary);
+            }
+        }
+
+        private static void SetCliCardStatus(
+            Border badge,
+            TextBlock badgeText,
+            TextBlock metaText,
+            bool installed,
+            bool loggedIn,
+            string label,
+            string details)
+        {
+            if (badgeText != null) badgeText.Text = label ?? string.Empty;
+            if (metaText != null) metaText.Text = details ?? string.Empty;
+            if (badge == null || badgeText == null) return;
+
+            if (installed && loggedIn)
+            {
+                badge.Background = StudioTokens.Brush(StudioTokens.EmeraldSurface);
+                badge.BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder);
+                badgeText.Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright);
+            }
+            else if (installed)
+            {
+                badge.Background = StudioTokens.Brush(StudioTokens.AmberSurface);
+                badge.BorderBrush = StudioTokens.Brush(StudioTokens.AmberBorder);
+                badgeText.Foreground = StudioTokens.Brush(StudioTokens.AmberBright);
+            }
+            else
+            {
+                badge.Background = StudioTokens.Brush(StudioTokens.BadgeBg);
+                badge.BorderBrush = StudioTokens.Brush(StudioTokens.BadgeBorder);
+                badgeText.Foreground = StudioTokens.Brush(StudioTokens.InkMuted);
+            }
+        }
+
+        private void LaunchCliLoginTerminal(string cliName, string loginArgs)
+        {
+            try
+            {
+                string exe = string.Equals(cliName, "claude", StringComparison.OrdinalIgnoreCase)
+                    ? CliBridgeProvider.ResolveClaudeExecutable()
+                    : CliBridgeProvider.ResolveCodexExecutable();
+
+                string command = !string.IsNullOrWhiteSpace(exe) && File.Exists(exe)
+                    ? ("\"" + exe + "\" " + loginArgs)
+                    : (cliName + " " + loginArgs);
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = "/k " + command,
+                    UseShellExecute = true
+                };
+                Process.Start(psi);
+                SetFooterStatus("Открыто окно терминала для входа в " + cliName + ". После входа нажмите «Проверить статус».");
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("SETTINGS_CLI_LOGIN_ERR: " + ex.Message);
+                SetFooterStatus("Не удалось запустить терминал для входа в " + cliName + ".");
+            }
+        }
+
+        private void OnCheckUpdatesClicked()
+        {
+            if (_checkUpdateBtn != null)
+            {
+                _checkUpdateBtn.SetDisabled(true);
+                _checkUpdateBtn.SetLabel("Проверка…");
+            }
+            if (_installUpdateBtn != null) _installUpdateBtn.SetDisabled(true);
+            if (_updateProgressTrack != null) _updateProgressTrack.Visibility = Visibility.Collapsed;
+
+            string candidateUrl = _manifestUrlBox != null ? _manifestUrlBox.Text.Trim() : string.Empty;
+            if (!string.IsNullOrEmpty(candidateUrl))
+            {
+                Uri parsed;
+                if (Uri.TryCreate(candidateUrl, UriKind.Absolute, out parsed) &&
+                    SecurityPolicy.IsAllowedUpdateUri(parsed))
+                {
+                    _workingSettings.UpdateManifestUrl = parsed.AbsoluteUri;
+                }
+                else
+                {
+                    if (_checkUpdateBtn != null)
+                    {
+                        _checkUpdateBtn.SetDisabled(false);
+                        _checkUpdateBtn.SetLabel("Проверить обновления");
+                    }
+                    UpdateStatusDisplay(false, "Недопустимый URL манифеста.", "Разрешены только доверенные HTTPS-адреса GitHub и Cloudflare Workers.");
+                    return;
+                }
+            }
+
+            UpdateStatusDisplay(true, "Проверяю наличие обновлений…", "Соединение с сервером релизов без телеметрии.");
+
+            UserSettings snapshot = CloneSettings(_workingSettings);
+            CancellationToken token = _liveOpCts != null ? _liveOpCts.Token : CancellationToken.None;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string statusRu;
+                UpdateManifestInfo manifest = null;
+                try
+                {
+                    manifest = AutoUpdater.CheckForUpdateSync(snapshot, token, out statusRu);
+                }
+                catch
+                {
+                    statusRu = "Не удалось проверить обновления. Попробуйте позже.";
+                }
+
+                if (_isClosed) return;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_isClosed) return;
+                    if (_checkUpdateBtn != null)
+                    {
+                        _checkUpdateBtn.SetDisabled(false);
+                        _checkUpdateBtn.SetLabel("Проверить обновления");
+                    }
+
+                    _pendingUpdate = manifest;
+                    if (manifest != null)
+                    {
+                        string notes = string.IsNullOrWhiteSpace(manifest.ReleaseNotesRu)
+                            ? "Нажмите «Установить» для загрузки, проверки SHA-256 и безопасного обновления."
+                            : manifest.ReleaseNotesRu;
+                        UpdateStatusDisplay(true, statusRu, notes);
+                        if (_installUpdateBtn != null) _installUpdateBtn.SetDisabled(false);
+                    }
+                    else
+                    {
+                        UpdateStatusDisplay(true, statusRu, "Текущая версия: v" + AutoUpdater.CurrentVersion + ".");
+                        if (_installUpdateBtn != null) _installUpdateBtn.SetDisabled(true);
+                    }
+                }));
+            });
+        }
+
+        private void OnInstallUpdateClicked()
+        {
+            UpdateManifestInfo target = _pendingUpdate;
+            if (target == null) return;
+
+            if (_checkUpdateBtn != null) _checkUpdateBtn.SetDisabled(true);
+            if (_installUpdateBtn != null)
+            {
+                _installUpdateBtn.SetDisabled(true);
+                _installUpdateBtn.SetLabel("Загрузка…");
+            }
+            if (_updateProgressTrack != null) _updateProgressTrack.Visibility = Visibility.Visible;
+            SetUpdateProgressPercent(5);
+            UpdateStatusDisplay(true, "Загрузка Skydive v" + target.Version + "…", "Проверка контрольной суммы SHA-256 и целостности файла.");
+
+            CancellationToken token = _liveOpCts != null ? _liveOpCts.Token : CancellationToken.None;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string stagedExe;
+                string stagedCfg;
+                string stageErr;
+                bool ok = AutoUpdater.DownloadAndStageUpdate(
+                    target,
+                    delegate(int pct)
+                    {
+                        if (_isClosed) return;
+                        Dispatcher.BeginInvoke(new Action(delegate { SetUpdateProgressPercent(pct); }));
+                    },
+                    token,
+                    out stagedExe,
+                    out stagedCfg,
+                    out stageErr);
+
+                if (!ok)
+                {
+                    if (_isClosed) return;
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (_isClosed) return;
+                        if (_checkUpdateBtn != null) _checkUpdateBtn.SetDisabled(false);
+                        if (_installUpdateBtn != null)
+                        {
+                            _installUpdateBtn.SetDisabled(false);
+                            _installUpdateBtn.SetLabel("Установить");
+                        }
+                        UpdateStatusDisplay(false, "Установка прервана", stageErr);
+                    }));
+                    return;
+                }
+
+                string swapErr;
+                bool launched = AutoUpdater.LaunchAtomicSwapAndRestart(stagedExe, stagedCfg, out swapErr);
+
+                if (_isClosed) return;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_isClosed) return;
+                    if (launched)
+                    {
+                        UpdateStatusDisplay(true, "Перезапуск для завершения обновления…", "Skydive обновится и запустится автоматически.");
+                        Close();
+                        try
+                        {
+                            if (Application.Current != null)
+                            {
+                                Application.Current.Shutdown();
+                            }
+                        }
+                        catch { }
+                    }
+                    else
+                    {
+                        if (_checkUpdateBtn != null) _checkUpdateBtn.SetDisabled(false);
+                        if (_installUpdateBtn != null)
+                        {
+                            _installUpdateBtn.SetDisabled(false);
+                            _installUpdateBtn.SetLabel("Установить");
+                        }
+                        UpdateStatusDisplay(false, "Не удалось запустить обновление", swapErr);
+                    }
+                }));
+            });
+        }
+
+        private void SetUpdateProgressPercent(int pct)
+        {
+            if (_updateProgressTrack == null || _updateProgressFill == null) return;
+            double trackW = _updateProgressTrack.ActualWidth > 10.0 ? _updateProgressTrack.ActualWidth : 660.0;
+            int clamped = ClampInt(pct, 0, 100);
+            _updateProgressFill.Width = (trackW * clamped) / 100.0;
+        }
+
+        private void UpdateStatusDisplay(bool ok, string title, string detail)
+        {
+            if (_updateStatusTitle != null) _updateStatusTitle.Text = title ?? string.Empty;
+            if (_updateStatusDetail != null) _updateStatusDetail.Text = detail ?? string.Empty;
+            if (_updateStatusCard != null)
+            {
+                _updateStatusCard.BorderBrush = StudioTokens.Brush(ok ? StudioTokens.EmeraldBorder : StudioTokens.CoralBorder);
+            }
+        }
+
+        private void OpenGitHubRepoInBrowser()
+        {
+            string slug = (_workingSettings.GitHubRepoSlug ?? string.Empty).Trim();
+            if (!SafeGitHubSlugRegex.IsMatch(slug)) return;
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "https://github.com/" + slug,
+                    UseShellExecute = true
+                });
+            }
+            catch { }
+        }
+
+        private void OnSaveAndApplyClicked()
+        {
+            if (_isQaSnapshotMode) return;
+
+            if (_manifestUrlBox != null)
+            {
+                string rawUrl = _manifestUrlBox.Text.Trim();
+                if (!string.IsNullOrEmpty(rawUrl))
+                {
+                    Uri parsed;
+                    if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out parsed) ||
+                        !SecurityPolicy.IsAllowedUpdateUri(parsed))
+                    {
+                        SelectTab(3);
+                        UpdateStatusDisplay(false, "Недопустимый URL манифеста.", "Укажите доверенный HTTPS-адрес GitHub или Cloudflare Workers.");
+                        SetFooterStatus("Сохранение отменено: проверьте URL манифеста обновлений.");
+                        return;
+                    }
+                    _workingSettings.UpdateManifestUrl = parsed.AbsoluteUri;
+                }
+            }
+
+            if (_addKeyPasswordBox != null)
+            {
+                _addKeyPasswordBox.Clear();
+            }
+
+            _workingSettings.Normalize();
+            bool saved = _workingSettings.Save();
+            if (!saved)
+            {
+                SetFooterStatus("Не удалось сохранить настройки.");
+                return;
+            }
+
+            if (SettingsApplied != null)
+            {
+                try { SettingsApplied(CloneSettings(_workingSettings)); } catch { }
+            }
+
+            Close();
+        }
+
+        private void RefreshActiveBrainBadge()
+        {
+            if (_activeBrainBadgeText == null) return;
+            if (_isQaSnapshotMode)
+            {
+                _activeBrainBadgeText.Text = "Gemini Paid · Авто";
+                return;
+            }
+            try
+            {
+                string badge = ProviderRouter.GetActiveBrainBadgeText(_workingSettings);
+                _activeBrainBadgeText.Text = string.IsNullOrWhiteSpace(badge) ? "Не настроен" : badge;
+            }
+            catch
+            {
+                _activeBrainBadgeText.Text = "Авто";
+            }
+        }
+
+        private void SetFooterStatus(string text)
+        {
+            if (_footerStatusText != null)
+            {
+                _footerStatusText.Text = text ?? string.Empty;
+            }
+        }
+
+        // ---- Studio Forge Obsidian Dark WPF Control Builders ----
+
+        private static Border CreateSectionCard(string headerTitle, double bottomMargin)
+        {
+            var stack = new StackPanel { Orientation = Orientation.Vertical };
+            if (!string.IsNullOrEmpty(headerTitle))
+            {
+                stack.Children.Add(new TextBlock
+                {
+                    Text = headerTitle,
+                    FontFamily = StudioTokens.UiFont,
+                    FontSize = 12.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                    Margin = new Thickness(0, 0, 0, 8)
+                });
+            }
+
+            return new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = StudioTokens.Brush(StudioTokens.ElevatedBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 9, 12, 9),
+                Margin = new Thickness(0, 0, 0, bottomMargin),
+                Child = stack
+            };
+        }
+
+        private static UIElement WrapField(string label, UIElement control)
+        {
+            var stack = new StackPanel { Orientation = Orientation.Vertical };
+            stack.Children.Add(new TextBlock
+            {
+                Text = label ?? string.Empty,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.0,
+                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                Margin = new Thickness(0, 0, 0, 4)
+            });
+            stack.Children.Add(control);
+            return stack;
+        }
+
+        private static TextBox CreateDarkTextBox(string tooltipHint)
+        {
+            return new TextBox
+            {
+                Height = 31.0,
+                Background = StudioTokens.Brush(StudioTokens.ConfirmCodeBg),
+                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                CaretBrush = StudioTokens.Brush(StudioTokens.EmeraldBright),
+                SelectionBrush = StudioTokens.Brush(StudioTokens.SelectionEmerald),
+                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8, 0, 8, 0),
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 12.0,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                ToolTip = tooltipHint,
+                Template = BuildRoundedInputTemplate(typeof(TextBox))
+            };
+        }
+
+        private static PasswordBox CreateDarkPasswordBox()
+        {
+            return new PasswordBox
+            {
+                Height = 31.0,
+                Background = StudioTokens.Brush(StudioTokens.ConfirmCodeBg),
+                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                CaretBrush = StudioTokens.Brush(StudioTokens.EmeraldBright),
+                SelectionBrush = StudioTokens.Brush(StudioTokens.SelectionEmerald),
+                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8, 0, 8, 0),
+                FontFamily = StudioTokens.MonoFont,
+                FontSize = 12.0,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                ToolTip = "Секретный ключ API (хранится в защищённом хранилище Windows)",
+                Template = BuildRoundedInputTemplate(typeof(PasswordBox))
+            };
+        }
+
+        private static UIElement WrapTextBoxWithWatermark(TextBox textBox, string placeholder)
+        {
+            var host = new Grid();
+            host.Children.Add(textBox);
+
+            var hint = new TextBlock
+            {
+                Text = placeholder ?? string.Empty,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.5,
+                Foreground = StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x7D, 0x85, 0x96)),
+                Margin = new Thickness(10, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                IsHitTestVisible = false,
+                Visibility = string.IsNullOrEmpty(textBox.Text) ? Visibility.Visible : Visibility.Collapsed
+            };
+            textBox.TextChanged += delegate
+            {
+                hint.Visibility = string.IsNullOrEmpty(textBox.Text) ? Visibility.Visible : Visibility.Collapsed;
+            };
+            host.Children.Add(hint);
+            return host;
+        }
+
+        private static UIElement WrapPasswordBoxWithWatermark(PasswordBox passwordBox, string placeholder)
+        {
+            var host = new Grid();
+            host.Children.Add(passwordBox);
+
+            var hint = new TextBlock
+            {
+                Text = placeholder ?? string.Empty,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.5,
+                Foreground = StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x7D, 0x85, 0x96)),
+                Margin = new Thickness(10, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                IsHitTestVisible = false,
+                Visibility = string.IsNullOrEmpty(passwordBox.Password) ? Visibility.Visible : Visibility.Collapsed
+            };
+            passwordBox.PasswordChanged += delegate
+            {
+                hint.Visibility = string.IsNullOrEmpty(passwordBox.Password) ? Visibility.Visible : Visibility.Collapsed;
+            };
+            host.Children.Add(hint);
+            return host;
+        }
+
+        private static ControlTemplate BuildRoundedInputTemplate(Type targetType)
+        {
+            var ct = new ControlTemplate(targetType);
+            var bd = new FrameworkElementFactory(typeof(Border), "InputBd");
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
+            bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+            bd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
+            bd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
+            bd.SetValue(UIElement.SnapsToDevicePixelsProperty, true);
+
+            var host = new FrameworkElementFactory(typeof(ScrollViewer), "PART_ContentHost");
+            host.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            host.SetValue(Control.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
+            host.SetValue(ScrollViewer.HorizontalScrollBarVisibilityProperty, ScrollBarVisibility.Hidden);
+            host.SetValue(ScrollViewer.VerticalScrollBarVisibilityProperty, ScrollBarVisibility.Hidden);
+            bd.AppendChild(host);
+
+            ct.VisualTree = bd;
+
+            var focusTrigger = new Trigger { Property = UIElement.IsKeyboardFocusedProperty, Value = true };
+            focusTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.EmeraldBorder), "InputBd"));
+            ct.Triggers.Add(focusTrigger);
+
+            ct.Seal();
+            return ct;
+        }
+
+        private static CheckBox CreateDarkCheckBox(string label, bool isChecked)
+        {
+            var cb = new CheckBox
+            {
+                Content = label ?? string.Empty,
+                IsChecked = isChecked,
+                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 12.0,
+                Cursor = Cursors.Hand,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Template = BuildDarkCheckBoxTemplate()
+            };
+            return cb;
+        }
+
+        private static ControlTemplate BuildDarkCheckBoxTemplate()
+        {
+            var ct = new ControlTemplate(typeof(CheckBox));
+
+            var panel = new FrameworkElementFactory(typeof(StackPanel));
+            panel.SetValue(StackPanel.OrientationProperty, Orientation.Horizontal);
+            panel.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+
+            var box = new FrameworkElementFactory(typeof(Border), "CheckBoxOuter");
+            box.SetValue(FrameworkElement.WidthProperty, 16.0);
+            box.SetValue(FrameworkElement.HeightProperty, 16.0);
+            box.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
+            box.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            box.SetValue(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ConfirmCodeBg));
+            box.SetValue(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.BorderTranslucentHover));
+            box.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 8, 0));
+            box.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+
+            var mark = new FrameworkElementFactory(typeof(System.Windows.Shapes.Path), "CheckMark");
+            mark.SetValue(System.Windows.Shapes.Path.DataProperty, StudioTokens.CheckIconGeometry);
+            mark.SetValue(System.Windows.Shapes.Shape.StrokeProperty, StudioTokens.Brush(StudioTokens.EmeraldInkDark));
+            mark.SetValue(System.Windows.Shapes.Shape.StrokeThicknessProperty, 2.0);
+            mark.SetValue(System.Windows.Shapes.Shape.StrokeStartLineCapProperty, PenLineCap.Round);
+            mark.SetValue(System.Windows.Shapes.Shape.StrokeEndLineCapProperty, PenLineCap.Round);
+            mark.SetValue(FrameworkElement.WidthProperty, 12.0);
+            mark.SetValue(FrameworkElement.HeightProperty, 12.0);
+            mark.SetValue(UIElement.VisibilityProperty, Visibility.Collapsed);
+            box.AppendChild(mark);
+            panel.AppendChild(box);
+
+            var content = new FrameworkElementFactory(typeof(ContentPresenter));
+            content.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            panel.AppendChild(content);
+
+            ct.VisualTree = panel;
+
+            var checkedTrigger = new Trigger { Property = ToggleButton.IsCheckedProperty, Value = true };
+            checkedTrigger.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.EmeraldFill), "CheckBoxOuter"));
+            checkedTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.EmeraldBright), "CheckBoxOuter"));
+            checkedTrigger.Setters.Add(new Setter(UIElement.VisibilityProperty, Visibility.Visible, "CheckMark"));
+            ct.Triggers.Add(checkedTrigger);
+
+            ct.Seal();
+            return ct;
+        }
+
+        private static ComboBox CreateDarkComboBox()
+        {
+            var combo = new ComboBox
+            {
+                Height = 31.0,
+                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                Background = StudioTokens.Brush(StudioTokens.ConfirmCodeBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
+                BorderThickness = new Thickness(1),
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 12.0,
+                Cursor = Cursors.Hand,
+                Template = BuildDarkComboBoxTemplate(),
+                ItemContainerStyle = BuildDarkComboBoxItemStyle()
+            };
+            return combo;
+        }
+
+        private static ControlTemplate BuildDarkComboBoxTemplate()
+        {
+            var ct = new ControlTemplate(typeof(ComboBox));
+            var root = new FrameworkElementFactory(typeof(Grid));
+
+            var toggle = new FrameworkElementFactory(typeof(ToggleButton), "ToggleButton");
+            toggle.SetValue(ToggleButton.FocusableProperty, false);
+            toggle.SetValue(ToggleButton.ClickModeProperty, ClickMode.Press);
+            toggle.SetBinding(
+                ToggleButton.IsCheckedProperty,
+                new System.Windows.Data.Binding("IsDropDownOpen")
+                {
+                    RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent),
+                    Mode = System.Windows.Data.BindingMode.TwoWay
+                });
+            toggle.SetValue(Control.TemplateProperty, BuildDarkComboToggleTemplate());
+            root.AppendChild(toggle);
+
+            var contentSite = new FrameworkElementFactory(typeof(ContentPresenter), "ContentSite");
+            contentSite.SetValue(UIElement.IsHitTestVisibleProperty, false);
+            contentSite.SetValue(ContentPresenter.ContentProperty, new TemplateBindingExtension(ComboBox.SelectionBoxItemProperty));
+            contentSite.SetValue(ContentPresenter.ContentTemplateProperty, new TemplateBindingExtension(ComboBox.SelectionBoxItemTemplateProperty));
+            contentSite.SetValue(FrameworkElement.MarginProperty, new Thickness(10, 0, 28, 0));
+            contentSite.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            contentSite.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Left);
+            root.AppendChild(contentSite);
+
+            var popup = new FrameworkElementFactory(typeof(Popup), "Popup");
+            popup.SetValue(Popup.PlacementProperty, PlacementMode.Bottom);
+            popup.SetValue(Popup.IsOpenProperty, new TemplateBindingExtension(ComboBox.IsDropDownOpenProperty));
+            popup.SetValue(Popup.AllowsTransparencyProperty, true);
+            popup.SetValue(Popup.FocusableProperty, false);
+            popup.SetValue(Popup.PopupAnimationProperty, PopupAnimation.Fade);
+
+            var dropBorder = new FrameworkElementFactory(typeof(Border));
+            dropBorder.SetValue(FrameworkElement.MinWidthProperty, new TemplateBindingExtension(FrameworkElement.ActualWidthProperty));
+            dropBorder.SetValue(FrameworkElement.MaxHeightProperty, 240.0);
+            dropBorder.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
+            dropBorder.SetValue(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ContextMenuBg));
+            dropBorder.SetValue(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.ContextMenuBorder));
+            dropBorder.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            dropBorder.SetValue(Border.PaddingProperty, new Thickness(4));
+            dropBorder.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 3, 0, 0));
+
+            var sv = new FrameworkElementFactory(typeof(ScrollViewer));
+            sv.SetValue(ScrollViewer.VerticalScrollBarVisibilityProperty, ScrollBarVisibility.Auto);
+            var items = new FrameworkElementFactory(typeof(StackPanel));
+            items.SetValue(Panel.IsItemsHostProperty, true);
+            sv.AppendChild(items);
+            dropBorder.AppendChild(sv);
+            popup.AppendChild(dropBorder);
+            root.AppendChild(popup);
+
+            ct.VisualTree = root;
+            ct.Seal();
+            return ct;
+        }
+
+        private static ControlTemplate BuildDarkComboToggleTemplate()
+        {
+            var ct = new ControlTemplate(typeof(ToggleButton));
+            var border = new FrameworkElementFactory(typeof(Border), "ComboBorder");
+            border.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
+            border.SetValue(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ConfirmCodeBg));
+            border.SetValue(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.BorderTranslucent));
+            border.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+
+            var chevron = new FrameworkElementFactory(typeof(System.Windows.Shapes.Path));
+            chevron.SetValue(System.Windows.Shapes.Path.DataProperty, StudioTokens.ChevronDownSmallGeometry);
+            chevron.SetValue(System.Windows.Shapes.Shape.StrokeProperty, StudioTokens.Brush(StudioTokens.InkSecondary));
+            chevron.SetValue(System.Windows.Shapes.Shape.StrokeThicknessProperty, 1.5);
+            chevron.SetValue(FrameworkElement.WidthProperty, 10.0);
+            chevron.SetValue(FrameworkElement.HeightProperty, 10.0);
+            chevron.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Right);
+            chevron.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            chevron.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 10, 0));
+            border.AppendChild(chevron);
+
+            ct.VisualTree = border;
+
+            var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+            hoverTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.BorderTranslucentHover), "ComboBorder"));
+            ct.Triggers.Add(hoverTrigger);
+
+            ct.Seal();
+            return ct;
+        }
+
+        private static Style BuildDarkComboBoxItemStyle()
+        {
+            var style = new Style(typeof(ComboBoxItem));
+            style.Setters.Add(new Setter(Control.ForegroundProperty, StudioTokens.Brush(StudioTokens.InkPrimary)));
+            style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(8, 6, 8, 6)));
+            style.Setters.Add(new Setter(Control.CursorProperty, Cursors.Hand));
+
+            var ct = new ControlTemplate(typeof(ComboBoxItem));
+            var bd = new FrameworkElementFactory(typeof(Border), "ItemBd");
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(5));
+            bd.SetValue(Border.BackgroundProperty, Brushes.Transparent);
+            bd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
+
+            var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            bd.AppendChild(cp);
+            ct.VisualTree = bd;
+
+            var hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+            hover.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ContextMenuHover), "ItemBd"));
+            ct.Triggers.Add(hover);
+
+            var sel = new Trigger { Property = ListBoxItem.IsSelectedProperty, Value = true };
+            sel.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.EmeraldSurface), "ItemBd"));
+            sel.Setters.Add(new Setter(Control.ForegroundProperty, StudioTokens.Brush(StudioTokens.EmeraldBright)));
+            ct.Triggers.Add(sel);
+
+            ct.Seal();
+            style.Setters.Add(new Setter(Control.TemplateProperty, ct));
+            return style;
+        }
+
+        private sealed class DarkThinScrollTrack : Track
+        {
+            public DarkThinScrollTrack()
+            {
+                IsDirectionReversed = true;
+                var repeatCt = new ControlTemplate(typeof(RepeatButton));
+                var bg = new FrameworkElementFactory(typeof(Border));
+                bg.SetValue(Border.BackgroundProperty, Brushes.Transparent);
+                repeatCt.VisualTree = bg;
+                repeatCt.Seal();
+
+                var thumbCt = new ControlTemplate(typeof(Thumb));
+                var pill = new FrameworkElementFactory(typeof(Border), "ThumbPill");
+                pill.SetValue(FrameworkElement.WidthProperty, 5.0);
+                pill.SetValue(Border.CornerRadiusProperty, new CornerRadius(2.5));
+                pill.SetValue(FrameworkElement.MarginProperty, new Thickness(1, 2, 1, 2));
+                pill.SetValue(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ScrollThumbBg));
+                thumbCt.VisualTree = pill;
+                var hoverTr = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+                hoverTr.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ScrollThumbHover), "ThumbPill"));
+                thumbCt.Triggers.Add(hoverTr);
+                thumbCt.Seal();
+
+                DecreaseRepeatButton = new RepeatButton { Command = ScrollBar.PageUpCommand, Focusable = false, Template = repeatCt };
+                IncreaseRepeatButton = new RepeatButton { Command = ScrollBar.PageDownCommand, Focusable = false, Template = repeatCt };
+                Thumb = new Thumb { Focusable = false, Template = thumbCt };
+            }
+        }
+
+        private static Style BuildDarkScrollBarStyle()
+        {
+            var style = new Style(typeof(ScrollBar));
+            style.Setters.Add(new Setter(FrameworkElement.WidthProperty, 8.0));
+            style.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.Transparent));
+
+            var ct = new ControlTemplate(typeof(ScrollBar));
+            var grid = new FrameworkElementFactory(typeof(Grid));
+            var track = new FrameworkElementFactory(typeof(DarkThinScrollTrack), "PART_Track");
+            grid.AppendChild(track);
+            ct.VisualTree = grid;
+            ct.Seal();
+
+            style.Setters.Add(new Setter(Control.TemplateProperty, ct));
+            return style;
+        }
+
+        private static ListView CreateDarkKeyListView()
+        {
+            var lv = new ListView
+            {
+                Background = StudioTokens.Brush(StudioTokens.ConfirmCodeBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.ConfirmCodeBorder),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(4),
+                SelectionMode = SelectionMode.Single,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch
+            };
+            lv.Resources.Add(typeof(ScrollBar), BuildDarkScrollBarStyle());
+            ScrollViewer.SetHorizontalScrollBarVisibility(lv, ScrollBarVisibility.Disabled);
+
+            var listCt = new ControlTemplate(typeof(ListView));
+            var listBd = new FrameworkElementFactory(typeof(Border));
+            listBd.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
+            listBd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+            listBd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
+            listBd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
+            listBd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
+            var sv = new FrameworkElementFactory(typeof(ScrollViewer));
+            sv.SetValue(ScrollViewer.HorizontalScrollBarVisibilityProperty, ScrollBarVisibility.Disabled);
+            sv.SetValue(ScrollViewer.VerticalScrollBarVisibilityProperty, ScrollBarVisibility.Auto);
+            var ip = new FrameworkElementFactory(typeof(ItemsPresenter));
+            sv.AppendChild(ip);
+            listBd.AppendChild(sv);
+            listCt.VisualTree = listBd;
+            listCt.Seal();
+            lv.Template = listCt;
+
+            var itemStyle = new Style(typeof(ListViewItem));
+            itemStyle.Setters.Add(new Setter(Control.HorizontalContentAlignmentProperty, HorizontalAlignment.Stretch));
+            itemStyle.Setters.Add(new Setter(Control.CursorProperty, Cursors.Hand));
+            itemStyle.Setters.Add(new Setter(FrameworkElement.MarginProperty, new Thickness(0, 1, 0, 2)));
+
+            var ct = new ControlTemplate(typeof(ListViewItem));
+            var bd = new FrameworkElementFactory(typeof(Border), "RowBd");
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(7));
+            bd.SetValue(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ElevatedBg));
+            bd.SetValue(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.DividerHairline));
+            bd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            bd.SetValue(Border.PaddingProperty, new Thickness(8, 5, 8, 5));
+
+            var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            bd.AppendChild(cp);
+            ct.VisualTree = bd;
+
+            var hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+            hover.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ElevatedHover), "RowBd"));
+            ct.Triggers.Add(hover);
+
+            var sel = new Trigger { Property = ListBoxItem.IsSelectedProperty, Value = true };
+            sel.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.EmeraldSurface), "RowBd"));
+            sel.Setters.Add(new Setter(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.EmeraldBorder), "RowBd"));
+            ct.Triggers.Add(sel);
+
+            ct.Seal();
+            itemStyle.Setters.Add(new Setter(Control.TemplateProperty, ct));
+            lv.ItemContainerStyle = itemStyle;
+            return lv;
+        }
+
+        private sealed class DarkSliderTrack : Track
+        {
+            public DarkSliderTrack()
+            {
+                var thumbCt = new ControlTemplate(typeof(Thumb));
+                var ell = new FrameworkElementFactory(typeof(System.Windows.Shapes.Ellipse));
+                ell.SetValue(System.Windows.Shapes.Shape.FillProperty, StudioTokens.Brush(StudioTokens.EmeraldFill));
+                ell.SetValue(System.Windows.Shapes.Shape.StrokeProperty, StudioTokens.Brush(StudioTokens.EmeraldBright));
+                ell.SetValue(System.Windows.Shapes.Shape.StrokeThicknessProperty, 1.5);
+                thumbCt.VisualTree = ell;
+                thumbCt.Seal();
+
+                var repeatCt = new ControlTemplate(typeof(RepeatButton));
+                var bg = new FrameworkElementFactory(typeof(Border));
+                bg.SetValue(Border.BackgroundProperty, Brushes.Transparent);
+                repeatCt.VisualTree = bg;
+                repeatCt.Seal();
+
+                Thumb = new Thumb
+                {
+                    Width = 16.0,
+                    Height = 16.0,
+                    Cursor = Cursors.Hand,
+                    Focusable = false,
+                    Template = thumbCt
+                };
+                DecreaseRepeatButton = new RepeatButton
+                {
+                    Command = Slider.DecreaseLarge,
+                    Focusable = false,
+                    Template = repeatCt
+                };
+                IncreaseRepeatButton = new RepeatButton
+                {
+                    Command = Slider.IncreaseLarge,
+                    Focusable = false,
+                    Template = repeatCt
+                };
+            }
+        }
+
+        private static Style BuildDarkSliderStyle()
+        {
+            var style = new Style(typeof(Slider));
+            var ct = new ControlTemplate(typeof(Slider));
+
+            var root = new FrameworkElementFactory(typeof(Grid));
+            root.SetValue(FrameworkElement.HeightProperty, 24.0);
+
+            var rail = new FrameworkElementFactory(typeof(Border));
+            rail.SetValue(FrameworkElement.HeightProperty, 4.0);
+            rail.SetValue(Border.CornerRadiusProperty, new CornerRadius(2));
+            rail.SetValue(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ConfirmCodeBg));
+            rail.SetValue(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.BorderTranslucent));
+            rail.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            rail.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            root.AppendChild(rail);
+
+            var track = new FrameworkElementFactory(typeof(DarkSliderTrack), "PART_Track");
+            root.AppendChild(track);
+
+            ct.VisualTree = root;
+            ct.Seal();
+            style.Setters.Add(new Setter(Control.TemplateProperty, ct));
+            return style;
+        }
+
+        private static void SelectComboByValue(ComboBox combo, string value)
+        {
+            if (combo == null || combo.Items.Count == 0) return;
+            string target = (value ?? string.Empty).Trim();
+            for (int i = 0; i < combo.Items.Count; i++)
+            {
+                var opt = combo.Items[i] as OptionItem;
+                if (opt != null && string.Equals(opt.Value, target, StringComparison.OrdinalIgnoreCase))
+                {
+                    combo.SelectedIndex = i;
+                    return;
+                }
+            }
+            combo.SelectedIndex = 0;
+        }
+
+        private static Color ResolveProviderAccent(string provider)
+        {
+            string p = (provider ?? string.Empty).Trim().ToLowerInvariant();
+            if (p == ProviderVault.ProviderGemini) return StudioTokens.EmeraldBright;
+            if (p == ProviderVault.ProviderOpenAi) return StudioTokens.SkyBright;
+            if (p == ProviderVault.ProviderAnthropic) return StudioTokens.AmberBright;
+            if (p == ProviderVault.ProviderOpenRouter) return StudioTokens.WakeTealBright;
+            return StudioTokens.InkSecondary;
+        }
+
+        private static string FormatProviderShortName(string provider)
+        {
+            string p = (provider ?? string.Empty).Trim().ToLowerInvariant();
+            if (p == ProviderVault.ProviderGemini) return "Gemini";
+            if (p == ProviderVault.ProviderOpenAi) return "OpenAI";
+            if (p == ProviderVault.ProviderAnthropic) return "Claude";
+            if (p == ProviderVault.ProviderOpenRouter) return "OpenRouter";
+            if (p == ProviderVault.ProviderCustom) return "Custom";
+            return string.IsNullOrEmpty(p) ? "AI" : p;
+        }
+
+        private static string MaskKeyFallback(string rawKey)
+        {
+            if (string.IsNullOrWhiteSpace(rawKey)) return string.Empty;
+            string s = rawKey.Trim();
+            if (s.Length <= 8) return "••••";
+            return s.Substring(0, 4) + "••••" + s.Substring(s.Length - 4);
+        }
+
+        private static ProviderKeyEntry CloneEntry(ProviderKeyEntry src)
+        {
+            if (src == null) return new ProviderKeyEntry();
+            return new ProviderKeyEntry
+            {
+                Id = src.Id,
+                Provider = src.Provider,
+                Label = src.Label,
+                ApiKey = src.ApiKey,
+                BaseUrl = src.BaseUrl,
+                ModelOverride = src.ModelOverride,
+                Enabled = src.Enabled,
+                Priority = src.Priority,
+                DetectedTier = src.DetectedTier,
+                AllowLocalLoopback = src.AllowLocalLoopback
+            };
+        }
+
+        private static UserSettings CloneSettings(UserSettings src)
+        {
+            var dst = new UserSettings();
+            if (src == null)
+            {
+                dst.Normalize();
+                return dst;
+            }
+
+            dst.SettingsVersion = src.SettingsVersion;
+            dst.OnboardingSeen = src.OnboardingSeen;
+            dst.LocalAsrMode = src.LocalAsrMode;
+            dst.LocalPythonPath = src.LocalPythonPath;
+            dst.AnchorPreset = src.AnchorPreset;
+            dst.CustomLeft = src.CustomLeft;
+            dst.CustomTop = src.CustomTop;
+            dst.CompactMode = src.CompactMode;
+            dst.ListeningMode = src.ListeningMode;
+            dst.ModelTier = src.ModelTier;
+            dst.SoundCuesEnabled = src.SoundCuesEnabled;
+            dst.ClickThroughIdle = src.ClickThroughIdle;
+            dst.ExcludeFromCapture = src.ExcludeFromCapture;
+            dst.HotkeyMods = src.HotkeyMods;
+            dst.HotkeyVk = src.HotkeyVk;
+            dst.TypeHotkeyMods = src.TypeHotkeyMods;
+            dst.TypeHotkeyVk = src.TypeHotkeyVk;
+            dst.AnswerAutoHideSec = src.AnswerAutoHideSec;
+            dst.DialogTimeoutSec = src.DialogTimeoutSec;
+            dst.EnableLiveStreaming = src.EnableLiveStreaming;
+            dst.EnableScreenOverlay = src.EnableScreenOverlay;
+            dst.EnableLiveBrainWs = src.EnableLiveBrainWs;
+
+            dst.ActiveProviderStrategy = src.ActiveProviderStrategy;
+            dst.EnableClaudeCliBridge = src.EnableClaudeCliBridge;
+            dst.EnableCodexCliBridge = src.EnableCodexCliBridge;
+            dst.EnableAutoUpdateCheck = src.EnableAutoUpdateCheck;
+            dst.UpdateManifestUrl = src.UpdateManifestUrl;
+            dst.GitHubRepoSlug = src.GitHubRepoSlug;
+            dst.PreferredSmartModel = src.PreferredSmartModel;
+            dst.PreferredFastModel = src.PreferredFastModel;
+
+            dst.Normalize();
+            return dst;
+        }
+
+        private static int ClampInt(int v, int min, int max)
+        {
+            if (v < min) return min;
+            if (v > max) return max;
+            return v;
+        }
+    }
+}
