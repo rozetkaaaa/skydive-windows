@@ -135,7 +135,7 @@ namespace DeskDiveTray
         private const ulong PendingAsrMaxAgeMs = 6000UL;
         private const ulong AsrCoalesceGapMs = 700UL;
         private const int AsrCoalesceSilenceMs = 150;
-        private const int AsrCoalesceMaxPcmBytes = 480000;
+        internal const int AsrCoalesceMaxPcmBytes = 2112000;
         private const ulong BgApiErrorWindowMs = 60000UL;
         private const int BgApiErrorStreakThreshold = 3;
         private const ulong BgNetPauseBannerMs = 10000UL;
@@ -152,6 +152,13 @@ namespace DeskDiveTray
         private const ulong LiveAsrSpecPreWarmThrottleMs = 2500UL;
         private const ulong LiveAsrDedupWindowMs = 4500UL;
         private const ulong LiveAsrLateFinalDedupMs = 2200UL;
+        internal const ulong LiveAsrTextDedupWindowMs = 25000UL;
+        private const int LiveAsrMinContinuationTailChars = 12;
+        private const double LiveAsrTextDedupJaccardThreshold = 0.72;
+        private const double LiveAsrTextPrefixTokenMatchThreshold = 0.75;
+        internal const int IncompleteClauseHoldMs = 1600;
+        private const ulong IncompleteClauseMaxWaitMs = 8000UL;
+        private const int MaxIncompleteHoldMerges = 3;
         private const ulong LiveInterimScrollDedupMs = 700UL;
         internal const int LiveAsrWavGraceMs = 900;
         private const int LiveAsrActivePartialDeferStepMs = 350;
@@ -175,6 +182,45 @@ namespace DeskDiveTray
             public System.Threading.Timer Timer;
             public int Completed;
             public int DeferredMs;
+        }
+
+        private sealed class RecentDispatchedCommand
+        {
+            public string Text;
+            public ulong TickMs;
+            public bool FromWav;
+        }
+
+        private struct RecentDispatchedSnapshot
+        {
+            public readonly string Text;
+            public readonly ulong TickMs;
+            public readonly bool FromWav;
+
+            public RecentDispatchedSnapshot(string text, ulong tickMs, bool fromWav)
+            {
+                Text = text;
+                TickMs = tickMs;
+                FromWav = fromWav;
+            }
+        }
+
+        private sealed class HeldIncompleteClause
+        {
+            public string Text;
+            public bool IsExplicitPtt;
+            public IntPtr TargetHwnd;
+            public ulong FirstHoldTickMs;
+            public int MergeCount;
+            public int InFlightWavWorkers;
+            public System.Threading.Timer Timer;
+            public int Completed;
+        }
+
+        private struct NormalizedTokenSpan
+        {
+            public string Token;
+            public int StartIndex;
         }
 
         private readonly CapsuleWindow _capsule;
@@ -268,6 +314,11 @@ namespace DeskDiveTray
         private string _lastCompletedCommand = "";
         private ulong _lastCompletedTickMs = 0UL;
         private string _lastUserCommand = "";
+        private readonly List<RecentDispatchedCommand> _recentDispatchedCommands = new List<RecentDispatchedCommand>(6);
+
+        // Leaf lock for semantic incomplete-clause coalescing hold (NEVER acquire other locks inside _incompleteHoldLock)
+        private readonly object _incompleteHoldLock = new object();
+        private HeldIncompleteClause _heldIncompleteClause;
 
         private readonly object _bgApiErrLock = new object();
         private readonly Queue<ulong> _bgApiErrTicks = new Queue<ulong>(8);
@@ -392,7 +443,7 @@ namespace DeskDiveTray
 
             DesktopOps.ConfirmHighRiskAction = OnConfirmHighRiskAction;
 
-            TrayLogger.Reset("DeskDive Skydive Engine v11 (Multi-Provider Hub + Live Streaming ASR + Precision Grounding + AutoUpdater)");
+            TrayLogger.Reset("DeskDive Skydive Engine v12 (Multi-Provider Hub + Live Streaming ASR + Precision Grounding + AutoUpdater)");
             TrayLogger.Log(string.Format(
                 "INIT HasApiKey={0} HasAnyAiBrain={1} Strategy={2} Tier={3} Model={4} Mode={5} Anchor={6} Compact={7} ExcludeCapture={8} SettingsVer={9} LocalAsr={10} EffectiveLocalAsr={11} DialogTimeoutSec={12} LiveAsr={13} Overlay={14} LiveBrainWs={15} AutoUpdate={16}",
                 _client.HasApiKey,
@@ -1176,6 +1227,7 @@ namespace DeskDiveTray
             {
                 _lastSpeechStartTickMs = now;
             }
+            ExtendHeldIncompleteClauseOnSpeechActivity(now);
 
             SyncSoftVadPreFilter();
             SyncLiveStreamingRecorderFlag();
@@ -1522,6 +1574,10 @@ namespace DeskDiveTray
 
             if (Interlocked.CompareExchange(ref item.Completed, 0, 0) == 0)
             {
+                if (HasActiveIncompleteHold())
+                {
+                    ExtendHeldIncompleteClauseOnSpeechActivity(now);
+                }
                 try
                 {
                     timer.Change(LiveAsrWavGraceMs, Timeout.Infinite);
@@ -1762,13 +1818,14 @@ namespace DeskDiveTray
             // (b) Idle / dialog open (or wake word / PTT / SmartHandsFree): show calm live partial + speculatively pre-warm capture!
             if (!taskActive)
             {
+                ExtendHeldIncompleteClauseOnSpeechActivity(now);
                 bool convOpen = IsConversationWindowOpen();
                 bool isPtt = string.Equals(_listeningMode, UserSettings.ModePushToTalk, StringComparison.OrdinalIgnoreCase);
                 bool isSmartHandsFree = string.Equals(_listeningMode, UserSettings.ModeSmartHandsFree, StringComparison.OrdinalIgnoreCase);
                 string wakeStripped;
                 bool hasWake = VoicePolicy.TryStripWakeWord(text, out wakeStripped);
 
-                if (isPtt || isSmartHandsFree || convOpen || hasWake)
+                if (isPtt || isSmartHandsFree || convOpen || hasWake || HasActiveIncompleteHold())
                 {
                     string displayPartial = (hasWake && !string.IsNullOrWhiteSpace(wakeStripped)) ? wakeStripped.Trim() : text;
                     SafeBeginInvoke(delegate
@@ -1852,6 +1909,7 @@ namespace DeskDiveTray
                 if (!hasCompoundStopAndCmd && VoicePolicy.IsStopCommand(taskNorm))
                 {
                     MarkLiveUtteranceDispatched(now);
+                    CancelHeldIncompleteClause("live_stop");
                     if (readingActive)
                     {
                         try { DesktopOps.ControlReadingScroll("stop"); } catch { }
@@ -1880,6 +1938,21 @@ namespace DeskDiveTray
                 string cleanHeard = hasCompoundStopAndCmd ? trailingCmd.Trim() : taskNorm;
                 bool hadWakeInTask = hadWakeTop;
                 if (string.IsNullOrEmpty(cleanHeard)) return;
+
+                // v12 S3: Prevent late/stale Live ASR final of a WAV-dispatched command from falsely steering or duplicating!
+                string dedupedHeard;
+                bool skippedHeardDup;
+                bool extractedHeardTail;
+                TryCheckRecentCommandTextDedup(cleanHeard, now, latencyMs, true, out dedupedHeard, out skippedHeardDup, out extractedHeardTail);
+                if (skippedHeardDup)
+                {
+                    MarkLiveUtteranceDispatched(now);
+                    return;
+                }
+                if (extractedHeardTail && !string.IsNullOrWhiteSpace(dedupedHeard))
+                {
+                    cleanHeard = dedupedHeard.Trim();
+                }
 
                 string activeCmd = _activeCommandText ?? "";
                 bool isSteeringPhrase = !hasCompoundStopAndCmd && VoicePolicy.LooksLikeMidTaskSteering(cleanHeard);
@@ -1910,6 +1983,7 @@ namespace DeskDiveTray
                 if (stillSameActiveTask && !hasCompoundStopAndCmd && VoicePolicy.IsPureCancellationNotSteering(cleanHeard))
                 {
                     MarkLiveUtteranceDispatched(now);
+                    CancelHeldIncompleteClause("live_pure_cancel");
                     if (readingActive)
                     {
                         try { DesktopOps.ControlReadingScroll("stop"); } catch { }
@@ -1942,6 +2016,7 @@ namespace DeskDiveTray
                     (isSteeringPhrase || isUrgentRepeatSteering || ShouldWrapBargeInRefinement(cleanHeard, activeCmd, stillSameActiveTask, _engine)))
                 {
                     MarkLiveUtteranceDispatched(now);
+                    RecordDispatchedCommandText(cleanHeard, now, false);
                     MarkConversationCommand();
                     _engine.InjectLiveSteering(cleanHeard);
                     TrayLogger.Log(string.Format(
@@ -1976,6 +2051,8 @@ namespace DeskDiveTray
                 }
 
                 MarkLiveUtteranceDispatched(now);
+                CancelHeldIncompleteClause("live_new_task_bargein");
+                RecordDispatchedCommandText(cleanHeard, now, false);
                 if (readingActive)
                 {
                     try { DesktopOps.ControlReadingScroll("stop"); } catch { }
@@ -2000,14 +2077,15 @@ namespace DeskDiveTray
                 return;
             }
 
-            // Branch B: Idle / dialog open -> WakeWord & Directness gate -> RunAgentAsync directly!
+            // Branch B: Idle / dialog open -> WakeWord & Directness gate -> 25s text dedup -> 1600ms incomplete-clause hold -> RunAgentAsync!
+            bool hasHeldClause = HasActiveIncompleteHold();
             bool convOpen = IsConversationWindowOpen();
             bool wakeReq = IsWakeWordRequired(convOpen);
             bool isPtt = string.Equals(_listeningMode, UserSettings.ModePushToTalk, StringComparison.OrdinalIgnoreCase);
 
             string strippedCmd;
             bool hadWake = VoicePolicy.TryStripWakeWord(norm, out strippedCmd);
-            if (wakeReq && !isPtt)
+            if (wakeReq && !isPtt && !hasHeldClause)
             {
                 if (!hadWake)
                 {
@@ -2044,9 +2122,21 @@ namespace DeskDiveTray
 
             if (VoicePolicy.IsStopCommand(cleanCmd))
             {
+                if (hasHeldClause)
+                {
+                    MarkLiveUtteranceDispatched(now);
+                    CancelHeldIncompleteClause("stop_cmd");
+                    SafeBeginInvoke(delegate
+                    {
+                        if (!_exiting && !_disposed)
+                        {
+                            _capsule.SetLivePartialTranscript("");
+                        }
+                    });
+                }
                 return;
             }
-            if (!isPtt && VoicePolicy.IsLikelyAmbientNoiseTranscript(cleanCmd, convOpen))
+            if (!isPtt && VoicePolicy.IsLikelyAmbientNoiseTranscript(cleanCmd, convOpen || hasHeldClause))
             {
                 return;
             }
@@ -2054,29 +2144,75 @@ namespace DeskDiveTray
             {
                 return;
             }
-            if (!isPtt && !hadWake && !convOpen && !VoicePolicy.LooksLikeDirectAssistantUtterance(cleanCmd))
+            if (!isPtt && !hadWake && !convOpen && !hasHeldClause && !VoicePolicy.LooksLikeDirectAssistantUtterance(cleanCmd))
             {
                 return;
             }
 
-            string lastCompleted;
-            ulong lastCompletedTick;
-            lock (_lastCmdLock)
+            // v12 S3: 25s normalized token/prefix dedup & continuation tail extraction against recent WAV/Live commands
+            string dedupedCmd;
+            bool skippedTextDup;
+            bool extractedTextTail;
+            TryCheckRecentCommandTextDedup(cleanCmd, now, latencyMs, false, out dedupedCmd, out skippedTextDup, out extractedTextTail);
+            if (skippedTextDup)
             {
-                lastCompleted = _lastCompletedCommand;
-                lastCompletedTick = _lastCompletedTickMs;
+                MarkLiveUtteranceDispatched(now);
+                return;
             }
-            if (lastCompletedTick > 0UL &&
-                now >= lastCompletedTick &&
-                (now - lastCompletedTick) < 2500UL &&
-                !string.IsNullOrEmpty(lastCompleted) &&
-                ComputeTextSimilarity(cleanCmd, lastCompleted) >= BargeInEchoThreshold)
+            if (extractedTextTail && !string.IsNullOrWhiteSpace(dedupedCmd))
             {
-                TrayLogger.Log("LIVE_ASR_DUP_COMPLETED_DROPPED text=" + SecurityPolicy.RedactIgnoredTranscriptForLog(cleanCmd));
+                cleanCmd = dedupedCmd.Trim();
+            }
+
+            // v12 S3: Semantic incomplete-clause coalescing hold (1600ms) + clean continuation fragment merge
+            ulong heldElapsedMs;
+            HeldIncompleteClause prevHeld = TakeActiveIncompleteHold(out heldElapsedMs);
+            int nextMergeCount = 0;
+            ulong firstHoldTick = now;
+            IntPtr capturedHwnd = IntPtr.Zero;
+            if (prevHeld != null)
+            {
+                cleanCmd = MergeIncompleteClauseFragments(prevHeld.Text, cleanCmd);
+                nextMergeCount = prevHeld.MergeCount + 1;
+                firstHoldTick = prevHeld.FirstHoldTickMs;
+                isPtt = isPtt || prevHeld.IsExplicitPtt;
+                capturedHwnd = prevHeld.TargetHwnd;
+                TrayLogger.Log(string.Format(
+                    "VOICE_INCOMPLETE_MERGED hold_ms={0} merges={1} text={2}",
+                    heldElapsedMs,
+                    nextMergeCount,
+                    SecurityPolicy.ScrubSpokenCredentialsForLog(cleanCmd)));
+            }
+
+            if (nextMergeCount < MaxIncompleteHoldMerges && ShouldHoldIncompleteClause(cleanCmd))
+            {
+                MarkLiveUtteranceDispatched(now);
+                if (capturedHwnd == IntPtr.Zero)
+                {
+                    ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+                    capturedHwnd = ScreenAndUia.LastExternalHwnd;
+                }
+                StartOrContinueIncompleteClauseHold(cleanCmd, isPtt, capturedHwnd, firstHoldTick, nextMergeCount);
                 return;
             }
 
             MarkLiveUtteranceDispatched(now);
+            DispatchLiveFinalCommandNow(cleanCmd, isPtt, capturedHwnd, latencyMs, langCode, hadWake, convOpen);
+        }
+
+        private void DispatchLiveFinalCommandNow(
+            string cleanCmd,
+            bool isPtt,
+            IntPtr targetHwnd,
+            long latencyMs,
+            string langCode,
+            bool hadWake,
+            bool convOpen)
+        {
+            if (_exiting || _disposed || string.IsNullOrWhiteSpace(cleanCmd)) return;
+
+            ulong now = NativeMethods.GetTickCount64();
+            RecordDispatchedCommandText(cleanCmd, now, false);
             TrayLogger.Log(string.Format(
                 "LIVE_ASR_FINAL_DISPATCH latency_ms={0} lang={1} wake={2} conv={3} text={4}",
                 latencyMs,
@@ -2089,10 +2225,455 @@ namespace DeskDiveTray
                 if (_exiting || _disposed) return;
                 _capsule.SetLivePartialTranscript("");
                 _capsule.SetRecognizingPulse(false);
-                ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+                if (targetHwnd == IntPtr.Zero)
+                {
+                    ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+                }
                 ClearPendingAsrQueue();
-                RunAgentAsync(cleanCmd, null, isPtt, null);
+                RunAgentAsync(cleanCmd, null, isPtt, null, targetHwnd);
             });
+        }
+
+        private bool HasActiveIncompleteHold()
+        {
+            lock (_incompleteHoldLock)
+            {
+                return _heldIncompleteClause != null &&
+                       Interlocked.CompareExchange(ref _heldIncompleteClause.Completed, 0, 0) == 0;
+            }
+        }
+
+        private HeldIncompleteClause TakeActiveIncompleteHold(out ulong heldDurationMs)
+        {
+            heldDurationMs = 0UL;
+            HeldIncompleteClause prev = null;
+            lock (_incompleteHoldLock)
+            {
+                prev = _heldIncompleteClause;
+                _heldIncompleteClause = null;
+            }
+            if (prev == null) return null;
+            if (Interlocked.Exchange(ref prev.Completed, 1) != 0) return null;
+            try { if (prev.Timer != null) prev.Timer.Dispose(); } catch { }
+            ulong now = NativeMethods.GetTickCount64();
+            if (prev.FirstHoldTickMs > 0UL && now >= prev.FirstHoldTickMs)
+            {
+                heldDurationMs = now - prev.FirstHoldTickMs;
+            }
+            return prev;
+        }
+
+        private void CancelHeldIncompleteClause(string reason)
+        {
+            ulong heldMs;
+            HeldIncompleteClause cancelled = TakeActiveIncompleteHold(out heldMs);
+            if (cancelled != null)
+            {
+                TrayLogger.Log(string.Format(
+                    "VOICE_INCOMPLETE_HOLD_CANCELLED reason={0} hold_ms={1}",
+                    reason ?? "unknown",
+                    heldMs));
+            }
+        }
+
+        private void ExtendHeldIncompleteClauseOnSpeechActivity(ulong nowTickMs)
+        {
+            lock (_incompleteHoldLock)
+            {
+                HeldIncompleteClause held = _heldIncompleteClause;
+                if (held == null || Interlocked.CompareExchange(ref held.Completed, 0, 0) != 0)
+                {
+                    return;
+                }
+                if (held.FirstHoldTickMs > 0UL &&
+                    nowTickMs >= held.FirstHoldTickMs &&
+                    (nowTickMs - held.FirstHoldTickMs) >= IncompleteClauseMaxWaitMs)
+                {
+                    return;
+                }
+                try
+                {
+                    if (held.Timer != null)
+                    {
+                        held.Timer.Change(IncompleteClauseHoldMs, Timeout.Infinite);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private void StartOrContinueIncompleteClauseHold(
+            string text,
+            bool isExplicitPtt,
+            IntPtr targetHwnd,
+            ulong firstHoldTickMs,
+            int mergeCount)
+        {
+            ulong now = NativeMethods.GetTickCount64();
+            var item = new HeldIncompleteClause
+            {
+                Text = text,
+                IsExplicitPtt = isExplicitPtt,
+                TargetHwnd = targetHwnd,
+                FirstHoldTickMs = firstHoldTickMs > 0UL ? firstHoldTickMs : now,
+                MergeCount = mergeCount,
+                Completed = 0
+            };
+
+            var timer = new System.Threading.Timer(OnHeldIncompleteClauseTimerFired, item, Timeout.Infinite, Timeout.Infinite);
+            item.Timer = timer;
+
+            bool disposedDuringInstall = false;
+            HeldIncompleteClause oldHeld = null;
+            lock (_incompleteHoldLock)
+            {
+                if (_exiting || _disposed)
+                {
+                    disposedDuringInstall = true;
+                }
+                else
+                {
+                    oldHeld = _heldIncompleteClause;
+                    _heldIncompleteClause = item;
+                }
+            }
+
+            if (disposedDuringInstall)
+            {
+                Interlocked.Exchange(ref item.Completed, 1);
+                try { timer.Dispose(); } catch { }
+                return;
+            }
+
+            if (oldHeld != null && Interlocked.Exchange(ref oldHeld.Completed, 1) == 0)
+            {
+                try { if (oldHeld.Timer != null) oldHeld.Timer.Dispose(); } catch { }
+            }
+
+            MarkConversationCommand();
+            TriggerSpeculativePreWarmCapture();
+            TrayLogger.Log(string.Format(
+                "VOICE_INCOMPLETE_HOLD ms={0} merges={1} text={2}",
+                IncompleteClauseHoldMs,
+                mergeCount,
+                SecurityPolicy.ScrubSpokenCredentialsForLog(text)));
+
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed || _isTaskExecuting) return;
+                _capsule.SetLivePartialTranscript(text + "…");
+            });
+
+            if (Interlocked.CompareExchange(ref item.Completed, 0, 0) == 0)
+            {
+                try
+                {
+                    timer.Change(IncompleteClauseHoldMs, Timeout.Infinite);
+                }
+                catch
+                {
+                    if (Interlocked.Exchange(ref item.Completed, 1) == 0)
+                    {
+                        try { timer.Dispose(); } catch { }
+                        DispatchLiveFinalCommandNow(item.Text, item.IsExplicitPtt, item.TargetHwnd, 0L, "", false, true);
+                    }
+                }
+            }
+        }
+
+        private HeldIncompleteClause TryPinActiveIncompleteHoldForWav()
+        {
+            lock (_incompleteHoldLock)
+            {
+                if (_exiting || _disposed) return null;
+                HeldIncompleteClause cur = _heldIncompleteClause;
+                if (cur == null || Interlocked.CompareExchange(ref cur.Completed, 0, 0) != 0)
+                {
+                    return null;
+                }
+                cur.InFlightWavWorkers++;
+                try
+                {
+                    if (cur.Timer != null)
+                    {
+                        cur.Timer.Change(13000, Timeout.Infinite);
+                    }
+                }
+                catch { }
+                return cur;
+            }
+        }
+
+        private void ReleasePinnedIncompleteHoldAfterWav(HeldIncompleteClause pinned)
+        {
+            if (pinned == null) return;
+            lock (_incompleteHoldLock)
+            {
+                if (pinned.InFlightWavWorkers > 0)
+                {
+                    pinned.InFlightWavWorkers--;
+                }
+                if (!_exiting && !_disposed &&
+                    pinned.InFlightWavWorkers == 0 &&
+                    object.ReferenceEquals(_heldIncompleteClause, pinned) &&
+                    Interlocked.CompareExchange(ref pinned.Completed, 0, 0) == 0)
+                {
+                    try
+                    {
+                        if (pinned.Timer != null)
+                        {
+                            pinned.Timer.Change(350, Timeout.Infinite);
+                        }
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        internal static bool ShouldDeferIncompleteHoldTimer(bool liveActivePartial, int inFlightWavWorkers, ulong elapsedSinceFirstHoldMs)
+        {
+            if (inFlightWavWorkers > 0 && elapsedSinceFirstHoldMs < (IncompleteClauseMaxWaitMs + 13000UL))
+            {
+                return true;
+            }
+            if (liveActivePartial && elapsedSinceFirstHoldMs < IncompleteClauseMaxWaitMs)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private void OnHeldIncompleteClauseTimerFired(object state)
+        {
+            var item = state as HeldIncompleteClause;
+            if (item == null) return;
+            if (Interlocked.CompareExchange(ref item.Completed, 0, 0) != 0) return;
+
+            ulong now = NativeMethods.GetTickCount64();
+            bool liveActivePartial = (_liveAsr != null && _liveAsr.IsEnabled && _liveAsr.IsConnected && _liveAsr.HasActivePartialSpeech);
+
+            lock (_incompleteHoldLock)
+            {
+                if (!object.ReferenceEquals(_heldIncompleteClause, item)) return;
+                if (Interlocked.CompareExchange(ref item.Completed, 0, 0) != 0) return;
+
+                ulong elapsed = (item.FirstHoldTickMs > 0UL && now >= item.FirstHoldTickMs)
+                    ? (now - item.FirstHoldTickMs)
+                    : 0UL;
+                if (!_exiting && !_disposed &&
+                    ShouldDeferIncompleteHoldTimer(liveActivePartial, item.InFlightWavWorkers, elapsed))
+                {
+                    try
+                    {
+                        if (item.Timer != null)
+                        {
+                            item.Timer.Change(500, Timeout.Infinite);
+                            return;
+                        }
+                    }
+                    catch { }
+                }
+
+                if (Interlocked.Exchange(ref item.Completed, 1) != 0) return;
+                _heldIncompleteClause = null;
+            }
+
+            try { if (item.Timer != null) item.Timer.Dispose(); } catch { }
+
+            if (_exiting || _disposed) return;
+            if (_userMuted && !item.IsExplicitPtt) return;
+            if (_isTaskExecuting || IsTaskRunning()) return;
+
+            DispatchLiveFinalCommandNow(item.Text, item.IsExplicitPtt, item.TargetHwnd, 0L, "", false, true);
+        }
+
+        private void RecordDispatchedCommandText(string text, ulong tickMs, bool fromWav)
+        {
+            string trimmed = (text ?? "").Trim();
+            if (string.IsNullOrEmpty(trimmed)) return;
+            string normNew = NormalizeForCompare(trimmed);
+            if (string.IsNullOrEmpty(normNew)) return;
+
+            lock (_lastCmdLock)
+            {
+                for (int i = _recentDispatchedCommands.Count - 1; i >= 0; i--)
+                {
+                    RecentDispatchedCommand r = _recentDispatchedCommands[i];
+                    if (r == null || (tickMs >= r.TickMs && (tickMs - r.TickMs) > LiveAsrTextDedupWindowMs))
+                    {
+                        _recentDispatchedCommands.RemoveAt(i);
+                    }
+                }
+
+                if (_recentDispatchedCommands.Count > 0)
+                {
+                    RecentDispatchedCommand newest = _recentDispatchedCommands[_recentDispatchedCommands.Count - 1];
+                    if (string.Equals(NormalizeForCompare(newest.Text), normNew, StringComparison.Ordinal))
+                    {
+                        newest.TickMs = tickMs;
+                        newest.FromWav = newest.FromWav || fromWav;
+                        return;
+                    }
+                }
+
+                _recentDispatchedCommands.Add(new RecentDispatchedCommand
+                {
+                    Text = trimmed,
+                    TickMs = tickMs,
+                    FromWav = fromWav
+                });
+                while (_recentDispatchedCommands.Count > 6)
+                {
+                    _recentDispatchedCommands.RemoveAt(0);
+                }
+            }
+        }
+
+        private bool TryCheckRecentCommandTextDedup(
+            string candidateText,
+            ulong nowTickMs,
+            long latencyMs,
+            bool requireWavOrSlow,
+            out string adjustedText,
+            out bool skippedDuplicate,
+            out bool extractedTail)
+        {
+            adjustedText = candidateText;
+            skippedDuplicate = false;
+            extractedTail = false;
+
+            if (string.IsNullOrWhiteSpace(candidateText)) return false;
+
+            List<RecentDispatchedSnapshot> snapshot = null;
+            string lastCompletedSnap = "";
+            ulong lastCompletedTickSnap = 0UL;
+            lock (_lastCmdLock)
+            {
+                if (_recentDispatchedCommands.Count > 0)
+                {
+                    snapshot = new List<RecentDispatchedSnapshot>(_recentDispatchedCommands.Count);
+                    for (int i = _recentDispatchedCommands.Count - 1; i >= 0; i--)
+                    {
+                        RecentDispatchedCommand r = _recentDispatchedCommands[i];
+                        if (r != null && !string.IsNullOrWhiteSpace(r.Text))
+                        {
+                            snapshot.Add(new RecentDispatchedSnapshot(r.Text, r.TickMs, r.FromWav));
+                        }
+                    }
+                }
+                lastCompletedSnap = _lastCompletedCommand;
+                lastCompletedTickSnap = _lastCompletedTickMs;
+            }
+
+            if (snapshot != null)
+            {
+                for (int i = 0; i < snapshot.Count; i++)
+                {
+                    RecentDispatchedSnapshot entry = snapshot[i];
+                    if (string.IsNullOrWhiteSpace(entry.Text)) continue;
+                    if (requireWavOrSlow && !entry.FromWav && latencyMs < 2000L) continue;
+
+                    ulong elapsedMs = (nowTickMs >= entry.TickMs) ? (nowTickMs - entry.TickMs) : 0UL;
+                    string remainingTail;
+                    if (IsDuplicateOrOverlapOfRecentCommand(candidateText, entry.Text, elapsedMs, LiveAsrTextDedupWindowMs, out remainingTail))
+                    {
+                        if (string.IsNullOrEmpty(remainingTail))
+                        {
+                            if (!entry.FromWav && latencyMs < 2000L && elapsedMs >= 3000UL && IsRepeatableShortStepCommand(candidateText))
+                            {
+                                continue;
+                            }
+                            skippedDuplicate = true;
+                            adjustedText = "";
+                            TrayLogger.Log(string.Format(
+                                "LIVE_ASR_TEXT_DEDUP_SKIPPED elapsed_ms={0} latency_ms={1} from_wav={2} text={3}",
+                                elapsedMs,
+                                latencyMs,
+                                entry.FromWav,
+                                SecurityPolicy.RedactIgnoredTranscriptForLog(candidateText)));
+                            return true;
+                        }
+
+                        extractedTail = true;
+                        adjustedText = remainingTail;
+                        TrayLogger.Log(string.Format(
+                            "LIVE_ASR_TAIL_EXTRACTED elapsed_ms={0} latency_ms={1} from_wav={2} orig_len={3} tail_len={4} tail={5}",
+                            elapsedMs,
+                            latencyMs,
+                            entry.FromWav,
+                            candidateText.Length,
+                            remainingTail.Length,
+                            SecurityPolicy.ScrubSpokenCredentialsForLog(remainingTail)));
+                        return true;
+                    }
+                }
+            }
+
+            if (!requireWavOrSlow && !string.IsNullOrWhiteSpace(lastCompletedSnap) && lastCompletedTickSnap > 0UL)
+            {
+                ulong elapsedCompleted = (nowTickMs >= lastCompletedTickSnap) ? (nowTickMs - lastCompletedTickSnap) : 0UL;
+                string remainingTail;
+                if (IsDuplicateOrOverlapOfRecentCommand(candidateText, lastCompletedSnap, elapsedCompleted, LiveAsrTextDedupWindowMs, out remainingTail))
+                {
+                    if (string.IsNullOrEmpty(remainingTail))
+                    {
+                        if (latencyMs < 2000L && elapsedCompleted >= 3000UL && IsRepeatableShortStepCommand(candidateText))
+                        {
+                            return false;
+                        }
+                        skippedDuplicate = true;
+                        adjustedText = "";
+                        TrayLogger.Log(string.Format(
+                            "LIVE_ASR_TEXT_DEDUP_SKIPPED elapsed_ms={0} latency_ms={1} from_wav=False text={2}",
+                            elapsedCompleted,
+                            latencyMs,
+                            SecurityPolicy.RedactIgnoredTranscriptForLog(candidateText)));
+                        return true;
+                    }
+
+                    extractedTail = true;
+                    adjustedText = remainingTail;
+                    TrayLogger.Log(string.Format(
+                        "LIVE_ASR_TAIL_EXTRACTED elapsed_ms={0} latency_ms={1} from_wav=False orig_len={2} tail_len={3} tail={4}",
+                        elapsedCompleted,
+                        latencyMs,
+                        candidateText.Length,
+                        remainingTail.Length,
+                        SecurityPolicy.ScrubSpokenCredentialsForLog(remainingTail)));
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        internal static bool IsRepeatableShortStepCommand(string text)
+        {
+            string norm = NormalizeForCompare(text);
+            if (string.IsNullOrEmpty(norm)) return false;
+            return string.Equals(norm, "погромче", StringComparison.Ordinal) ||
+                   string.Equals(norm, "громче", StringComparison.Ordinal) ||
+                   string.Equals(norm, "потише", StringComparison.Ordinal) ||
+                   string.Equals(norm, "тише", StringComparison.Ordinal) ||
+                   string.Equals(norm, "дальше", StringComparison.Ordinal) ||
+                   string.Equals(norm, "назад", StringComparison.Ordinal) ||
+                   string.Equals(norm, "вперед", StringComparison.Ordinal) ||
+                   string.Equals(norm, "вверх", StringComparison.Ordinal) ||
+                   string.Equals(norm, "вниз", StringComparison.Ordinal) ||
+                   string.Equals(norm, "ниже", StringComparison.Ordinal) ||
+                   string.Equals(norm, "выше", StringComparison.Ordinal) ||
+                   string.Equals(norm, "пауза", StringComparison.Ordinal) ||
+                   string.Equals(norm, "следующий трек", StringComparison.Ordinal) ||
+                   string.Equals(norm, "предыдущий трек", StringComparison.Ordinal) ||
+                   string.Equals(norm, "закрой вкладку", StringComparison.Ordinal) ||
+                   string.Equals(norm, "новая вкладка", StringComparison.Ordinal) ||
+                   string.Equals(norm, "обнови", StringComparison.Ordinal) ||
+                   string.Equals(norm, "удали", StringComparison.Ordinal) ||
+                   string.Equals(norm, "отмени", StringComparison.Ordinal) ||
+                   string.Equals(norm, "следующая вкладка", StringComparison.Ordinal) ||
+                   string.Equals(norm, "предыдущая вкладка", StringComparison.Ordinal) ||
+                   string.Equals(norm, "переключи вкладку", StringComparison.Ordinal) ||
+                   string.Equals(norm, "еще раз", StringComparison.Ordinal);
         }
 
         private static string FormatScrollControlPulseLabel(string scrollAction, string fallbackText)
@@ -3322,7 +3903,188 @@ namespace DeskDiveTray
             {
                 ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
             }
+
+            HeldIncompleteClause pinnedHold = TryPinActiveIncompleteHoldForWav();
+            if (pinnedHold != null)
+            {
+                IntPtr capturedHwnd = (targetHwndOverride != IntPtr.Zero) ? targetHwndOverride : ScreenAndUia.LastExternalHwnd;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    RunWavContinuationMergeWorker(wavBytes, safeMeta, isExplicitPtt, capturedHwnd, pinnedHold);
+                });
+                return;
+            }
+
             RunAgentAsync(null, wavBytes, isExplicitPtt, safeMeta, targetHwndOverride);
+        }
+
+        private void RunWavContinuationMergeWorker(
+            byte[] wavBytes,
+            RecordedUtteranceMeta safeMeta,
+            bool isExplicitPtt,
+            IntPtr capturedHwnd,
+            HeldIncompleteClause pinnedHold)
+        {
+            try
+            {
+            if (_exiting || _disposed || wavBytes == null || wavBytes.Length < 4000) return;
+            if (_userMuted && !isExplicitPtt) return;
+
+            int voicedMs = safeMeta != null ? safeMeta.VoicedMs : 0;
+            double peakBandRms = safeMeta != null ? safeMeta.PeakBandRms : 0.0;
+
+            using (var cts = new CancellationTokenSource(12000))
+            {
+                try
+                {
+                    LocalAsrSidecar sidecarSnapshot = _localAsr;
+                    if (sidecarSnapshot != null && sidecarSnapshot.IsVadReady)
+                    {
+                        LocalAsrResult vadOnlyRes = sidecarSnapshot.ProcessAudioWav(wavBytes, false, true, cts.Token);
+                        if (_exiting || _disposed) return;
+                        if (vadOnlyRes != null && vadOnlyRes.SidecarHandled && !vadOnlyRes.SpeechDetected)
+                        {
+                            return;
+                        }
+                    }
+
+                    long asrMs;
+                    string heard;
+                    string asrError;
+                    VoiceIntent intent = _client.TranscribeAndClassifyIntent(
+                        wavBytes,
+                        false,
+                        true,
+                        false,
+                        isExplicitPtt,
+                        voicedMs,
+                        peakBandRms,
+                        cts.Token,
+                        out heard,
+                        out asrMs,
+                        out asrError);
+
+                    if (_exiting || _disposed) return;
+                    if (_userMuted && !isExplicitPtt) return;
+
+                    if (intent == VoiceIntent.ApiError)
+                    {
+                        TrayLogger.Log("WAV_CONTINUATION_ASR_ERR: " + SecurityPolicy.ScrubSecretsForLog(asrError ?? "unknown"));
+                        ulong errHeldMs;
+                        HeldIncompleteClause fallbackHeld = TakeActiveIncompleteHold(out errHeldMs);
+                        if (fallbackHeld != null && !_isTaskExecuting && !IsTaskRunning())
+                        {
+                            DispatchLiveFinalCommandNow(fallbackHeld.Text, fallbackHeld.IsExplicitPtt, fallbackHeld.TargetHwnd, 0L, "", false, true);
+                        }
+                        return;
+                    }
+
+                    if (intent == VoiceIntent.Ignore || string.IsNullOrWhiteSpace(heard))
+                    {
+                        return;
+                    }
+
+                    string normWav = VoicePolicy.NormalizeNoisyRussianTranscript(heard);
+                    if (string.IsNullOrWhiteSpace(normWav) || VoicePolicy.IsPromptEchoOrTimestampHallucination(normWav))
+                    {
+                        return;
+                    }
+
+                    string strippedWav;
+                    string cleanWav = (VoicePolicy.TryStripWakeWord(normWav, out strippedWav) && !string.IsNullOrWhiteSpace(strippedWav))
+                        ? strippedWav.Trim()
+                        : normWav;
+                    if (string.IsNullOrEmpty(cleanWav)) return;
+
+                    if (VoicePolicy.IsStopCommand(cleanWav))
+                    {
+                        CancelHeldIncompleteClause("wav_stop");
+                        SafeBeginInvoke(delegate
+                        {
+                            if (!_exiting && !_disposed) _capsule.SetLivePartialTranscript("");
+                        });
+                        return;
+                    }
+
+                    ulong heldElapsedMs;
+                    HeldIncompleteClause prevHeld = TakeActiveIncompleteHold(out heldElapsedMs);
+                    ulong now = NativeMethods.GetTickCount64();
+
+                    if (prevHeld != null)
+                    {
+                        string merged = MergeIncompleteClauseFragments(prevHeld.Text, cleanWav);
+                        int nextMerges = prevHeld.MergeCount + 1;
+                        IntPtr effectiveHwnd = (prevHeld.TargetHwnd != IntPtr.Zero) ? prevHeld.TargetHwnd : capturedHwnd;
+                        bool effectivePtt = isExplicitPtt || prevHeld.IsExplicitPtt;
+                        TrayLogger.Log(string.Format(
+                            "VOICE_INCOMPLETE_MERGED src=wav_fallback hold_ms={0} merges={1} asr_ms={2} text={3}",
+                            heldElapsedMs,
+                            nextMerges,
+                            asrMs,
+                            SecurityPolicy.ScrubSpokenCredentialsForLog(merged)));
+
+                        if (nextMerges < MaxIncompleteHoldMerges && ShouldHoldIncompleteClause(merged))
+                        {
+                            StartOrContinueIncompleteClauseHold(merged, effectivePtt, effectiveHwnd, prevHeld.FirstHoldTickMs, nextMerges);
+                            return;
+                        }
+
+                        if (_isTaskExecuting || IsTaskRunning()) return;
+                        RecordDispatchedCommandText(merged, now, true);
+                        SafeBeginInvoke(delegate
+                        {
+                            if (_exiting || _disposed) return;
+                            _capsule.SetLivePartialTranscript("");
+                            _capsule.SetRecognizingPulse(false);
+                            if (effectiveHwnd == IntPtr.Zero)
+                            {
+                                ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+                            }
+                            ClearPendingAsrQueue();
+                            RunAgentAsync(merged, null, effectivePtt, null, effectiveHwnd);
+                        });
+                        return;
+                    }
+
+                    // Held clause was already claimed/dispatched by Live ASR while WAV was transcribing
+                    string dedupedWav;
+                    bool skippedWavDup;
+                    bool extractedWavTail;
+                    TryCheckRecentCommandTextDedup(cleanWav, now, asrMs, false, out dedupedWav, out skippedWavDup, out extractedWavTail);
+                    if (skippedWavDup) return;
+                    if (extractedWavTail && !string.IsNullOrWhiteSpace(dedupedWav))
+                    {
+                        cleanWav = dedupedWav.Trim();
+                    }
+                    if (_isTaskExecuting || IsTaskRunning()) return;
+
+                    RecordDispatchedCommandText(cleanWav, now, true);
+                    SafeBeginInvoke(delegate
+                    {
+                        if (_exiting || _disposed) return;
+                        _capsule.SetLivePartialTranscript("");
+                        _capsule.SetRecognizingPulse(false);
+                        if (capturedHwnd == IntPtr.Zero)
+                        {
+                            ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
+                        }
+                        ClearPendingAsrQueue();
+                        RunAgentAsync(cleanWav, null, isExplicitPtt, null, capturedHwnd);
+                    });
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    TrayLogger.Log("WAV_CONTINUATION_MERGE_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+                }
+            }
+            }
+            finally
+            {
+                ReleasePinnedIncompleteHoldAfterWav(pinnedHold);
+            }
         }
 
         private static RecordedUtteranceMeta EnsureMeta(RecordedUtteranceMeta meta, int wavBytesLen)
@@ -3809,6 +4571,7 @@ namespace DeskDiveTray
                     }
 
                     MarkConversationCommand();
+                    RecordDispatchedCommandText(cleanHeard, bargeNowTick, true);
                     _engine.InjectLiveSteering(cleanHeard);
                     TrayLogger.Log(string.Format(
                         "LIVE_STEERING_INJECTED src=bargein origin_gen={0} bytes={1} text={2}",
@@ -3874,6 +4637,7 @@ namespace DeskDiveTray
                 }
 
                 string finalCommand = cleanHeard;
+                RecordDispatchedCommandText(finalCommand, bargeNowTick, true);
 
                 SafeBeginInvoke(delegate
                 {
@@ -3908,6 +4672,8 @@ namespace DeskDiveTray
         private void OnCommandSubmitted(string cmd)
         {
             if (_exiting || _disposed) return;
+            CancelHeldIncompleteClause("text_cmd");
+            RecordDispatchedCommandText(cmd, NativeMethods.GetTickCount64(), false);
             ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
             TrayLogger.Log("TEXT_CMD: " + SecurityPolicy.ScrubSpokenCredentialsForLog(cmd ?? ""));
             ClearPendingAsrQueue();
@@ -4120,6 +4886,7 @@ namespace DeskDiveTray
                             {
                                 _lastUserCommand = heardCmd;
                             }
+                            RecordDispatchedCommandText(heardCmd, NativeMethods.GetTickCount64(), audioWav != null);
                             MarkActivity();
                         }
 
@@ -4452,6 +5219,7 @@ namespace DeskDiveTray
             if (!isErr && !isStopped)
             {
                 ClearBgApiErrorStreak();
+                ulong completedTick = NativeMethods.GetTickCount64();
                 lock (_lastCmdLock)
                 {
                     if (!string.IsNullOrEmpty(transcript))
@@ -4459,7 +5227,11 @@ namespace DeskDiveTray
                         _lastCompletedCommand = transcript;
                         _lastUserCommand = transcript;
                     }
-                    _lastCompletedTickMs = NativeMethods.GetTickCount64();
+                    _lastCompletedTickMs = completedTick;
+                }
+                if (!string.IsNullOrEmpty(transcript))
+                {
+                    RecordDispatchedCommandText(transcript, completedTick, audioWav != null);
                 }
                 MarkConversationCommand();
             }
@@ -4469,6 +5241,7 @@ namespace DeskDiveTray
                 {
                     _lastUserCommand = transcript;
                 }
+                RecordDispatchedCommandText(transcript, NativeMethods.GetTickCount64(), audioWav != null);
                 MarkActivity();
             }
 
@@ -4788,6 +5561,7 @@ namespace DeskDiveTray
         private void CancelWork(bool showStoppedMessage)
         {
             CancelHeldWavFallback("cancel_work");
+            CancelHeldIncompleteClause("cancel_work");
             if (DesktopOps.IsReadingScrollActive)
             {
                 try { DesktopOps.ControlReadingScroll("stop"); } catch { }
@@ -5064,6 +5838,7 @@ namespace DeskDiveTray
             try { _updateCts.Cancel(); } catch { }
 
             CancelHeldWavFallback("dispose");
+            CancelHeldIncompleteClause("dispose");
             ClearPendingAsrQueue();
             CancelWorkTokenOnly();
             CancelBargeInTokenOnly();
@@ -5727,6 +6502,502 @@ namespace DeskDiveTray
             if (nowTickMs < wavDispatchTickMs || (nowTickMs - wavDispatchTickMs) > LiveAsrLateFinalDedupMs) return false;
             if (speechStartTickMs > wavDispatchTickMs) return false;
             return true;
+        }
+
+        // === Deterministic v12 Live ASR 25s Text Dedup, Tail Extraction & Incomplete-Clause Helpers ===
+
+        internal static bool IsDuplicateOrOverlapOfRecentCommand(
+            string candidateText,
+            string recentDispatchedText,
+            ulong elapsedMs,
+            ulong maxWindowMs,
+            out string remainingTail)
+        {
+            remainingTail = "";
+            if (string.IsNullOrWhiteSpace(candidateText) || string.IsNullOrWhiteSpace(recentDispatchedText))
+            {
+                return false;
+            }
+
+            ulong effectiveWindow = maxWindowMs > 0UL ? maxWindowMs : LiveAsrTextDedupWindowMs;
+            if (elapsedMs > effectiveWindow)
+            {
+                return false;
+            }
+
+            List<NormalizedTokenSpan> candSpans = TokenizeNormalizedWithSpans(candidateText);
+            List<NormalizedTokenSpan> recentSpans = TokenizeNormalizedWithSpans(recentDispatchedText);
+            if (candSpans.Count == 0 || recentSpans.Count == 0)
+            {
+                return false;
+            }
+
+            string normCand = JoinNormalizedTokens(candSpans);
+            string normRecent = JoinNormalizedTokens(recentSpans);
+            if (normCand.Length == 0 || normRecent.Length == 0)
+            {
+                return false;
+            }
+
+            // 1. Exact duplicate or candidate is a prefix / word-bounded substring of recent command
+            if (string.Equals(normCand, normRecent, StringComparison.Ordinal))
+            {
+                if (elapsedMs >= 3000UL && IsRepeatableShortStepCommand(normCand))
+                {
+                    return false;
+                }
+                return true;
+            }
+            if (IsWordBoundedSubstring(normRecent, normCand))
+            {
+                if (elapsedMs >= 3000UL && IsRepeatableShortStepCommand(normCand))
+                {
+                    return false;
+                }
+                return true;
+            }
+            if (normCand.Length >= 5 && normRecent.StartsWith(normCand, StringComparison.Ordinal))
+            {
+                if (elapsedMs >= 3000UL && IsRepeatableShortStepCommand(normCand))
+                {
+                    return false;
+                }
+                return true;
+            }
+
+            // 2. Candidate extends recent command (exact leading prefix OR >=75% recent tokens in leading prefix)
+            //    Extract ONLY the new undelivered continuation tail (>=12 chars OR short actionable imperative like
+            //    "отправляй"/"и отправь"/"стоп"/"да"/"закрой") BEFORE Jaccard check so meaningful continuations
+            //    are never silently swallowed as full duplicates!
+            int m = recentSpans.Count;
+            int k = candSpans.Count;
+            if (k > m && (m >= 2 || normRecent.Length >= 12))
+            {
+                bool prefixMatched = false;
+                int prefixEndExclusive = 0;
+
+                bool exactTokenPrefix = true;
+                for (int i = 0; i < m; i++)
+                {
+                    if (!string.Equals(candSpans[i].Token, recentSpans[i].Token, StringComparison.Ordinal))
+                    {
+                        exactTokenPrefix = false;
+                        break;
+                    }
+                }
+
+                if (exactTokenPrefix)
+                {
+                    prefixMatched = true;
+                    prefixEndExclusive = m;
+                }
+                else if (normCand.StartsWith(normRecent, StringComparison.Ordinal))
+                {
+                    prefixMatched = true;
+                    prefixEndExclusive = m;
+                }
+                else
+                {
+                    int fuzzyEnd;
+                    if (TryMatchFuzzyLeadingPrefix(candSpans, recentSpans, out fuzzyEnd))
+                    {
+                        prefixMatched = true;
+                        prefixEndExclusive = fuzzyEnd;
+                    }
+                }
+
+                if (prefixMatched && prefixEndExclusive > 0 && prefixEndExclusive < k)
+                {
+                    int tailStartIdx = candSpans[prefixEndExclusive].StartIndex;
+                    if (tailStartIdx >= 0 && tailStartIdx < candidateText.Length)
+                    {
+                        string rawTail = candidateText.Substring(tailStartIdx).Trim();
+                        string normTail = NormalizeForCompare(rawTail);
+                        bool isLongTail = (rawTail.Length >= LiveAsrMinContinuationTailChars && normTail.Length >= 10);
+                        bool isShortImperativeTail = !isLongTail && IsShortActionableImperativeTail(rawTail, normTail);
+                        if (isLongTail || isShortImperativeTail)
+                        {
+                            bool isStutterRepeat = isShortImperativeTail
+                                ? (string.Equals(normRecent, normTail, StringComparison.Ordinal) ||
+                                   normRecent.EndsWith(" " + normTail, StringComparison.Ordinal))
+                                : (string.Equals(normRecent, normTail, StringComparison.Ordinal) ||
+                                   IsWordBoundedSubstring(normRecent, normTail));
+                            if (isStutterRepeat)
+                            {
+                                remainingTail = "";
+                                return true;
+                            }
+                            remainingTail = rawTail;
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            // 3. High token Jaccard overlap (>= 0.72) -> full duplicate
+            double jaccard = ComputeTokenJaccard(candSpans, recentSpans);
+            if (jaccard >= LiveAsrTextDedupJaccardThreshold)
+            {
+                if (elapsedMs >= 3000UL && IsRepeatableShortStepCommand(normCand))
+                {
+                    return false;
+                }
+                remainingTail = "";
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsShortActionableImperativeTail(string rawTail, string normTail)
+        {
+            if (string.IsNullOrEmpty(normTail)) return false;
+            if (VoicePolicy.IsStopCommand(rawTail)) return true;
+
+            string core = normTail;
+            string[] leadConnectors = new string[] { "и ", "а ", "но ", "ну ", "тогда ", "потом ", "теперь ", "давай " };
+            for (int i = 0; i < leadConnectors.Length; i++)
+            {
+                if (core.StartsWith(leadConnectors[i], StringComparison.Ordinal))
+                {
+                    core = core.Substring(leadConnectors[i].Length).Trim();
+                    break;
+                }
+            }
+            if (string.IsNullOrEmpty(core)) return false;
+
+            if (string.Equals(core, "отправляй", StringComparison.Ordinal) ||
+                string.Equals(core, "отправь", StringComparison.Ordinal) ||
+                string.Equals(core, "стоп", StringComparison.Ordinal) ||
+                string.Equals(core, "стой", StringComparison.Ordinal) ||
+                string.Equals(core, "отмена", StringComparison.Ordinal) ||
+                string.Equals(core, "отмени", StringComparison.Ordinal) ||
+                string.Equals(core, "хватит", StringComparison.Ordinal) ||
+                string.Equals(core, "да", StringComparison.Ordinal) ||
+                string.Equals(core, "нет", StringComparison.Ordinal) ||
+                string.Equals(core, "ок", StringComparison.Ordinal) ||
+                string.Equals(core, "окей", StringComparison.Ordinal) ||
+                string.Equals(core, "жми", StringComparison.Ordinal) ||
+                string.Equals(core, "нажми", StringComparison.Ordinal) ||
+                string.Equals(core, "кликни", StringComparison.Ordinal) ||
+                string.Equals(core, "дальше", StringComparison.Ordinal) ||
+                string.Equals(core, "назад", StringComparison.Ordinal) ||
+                string.Equals(core, "вперед", StringComparison.Ordinal) ||
+                string.Equals(core, "закрой", StringComparison.Ordinal) ||
+                string.Equals(core, "открой", StringComparison.Ordinal) ||
+                string.Equals(core, "удали", StringComparison.Ordinal) ||
+                string.Equals(core, "сохрани", StringComparison.Ordinal) ||
+                string.Equals(core, "обнови", StringComparison.Ordinal) ||
+                string.Equals(core, "пауза", StringComparison.Ordinal) ||
+                string.Equals(core, "продолжи", StringComparison.Ordinal) ||
+                string.Equals(core, "продолжай", StringComparison.Ordinal) ||
+                string.Equals(core, "погромче", StringComparison.Ordinal) ||
+                string.Equals(core, "потише", StringComparison.Ordinal) ||
+                string.Equals(core, "ниже", StringComparison.Ordinal) ||
+                string.Equals(core, "выше", StringComparison.Ordinal) ||
+                string.Equals(core, "send", StringComparison.Ordinal) ||
+                string.Equals(core, "stop", StringComparison.Ordinal) ||
+                string.Equals(core, "cancel", StringComparison.Ordinal) ||
+                string.Equals(core, "enter", StringComparison.Ordinal) ||
+                string.Equals(core, "yes", StringComparison.Ordinal) ||
+                string.Equals(core, "no", StringComparison.Ordinal) ||
+                string.Equals(core, "ok", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            return VoicePolicy.IsActionableCommand(core);
+        }
+
+        internal static bool ShouldHoldIncompleteClause(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            string trimmed = text.Trim();
+            if (!VoicePolicy.IsIncompleteRussianClause(trimmed)) return false;
+            if (EndsWithImmediateStopOrSendImperative(trimmed)) return false;
+            return true;
+        }
+
+        internal static string MergeIncompleteClauseFragments(string heldText, string nextFragment)
+        {
+            string h = (heldText ?? "").Trim();
+            string n = (nextFragment ?? "").Trim();
+            if (string.IsNullOrEmpty(h)) return n;
+            if (string.IsNullOrEmpty(n)) return h;
+
+            string cleanHeld = h.TrimEnd('…', '.').Trim();
+            if (string.IsNullOrEmpty(cleanHeld)) return n;
+
+            string overlapTail;
+            if (IsDuplicateOrOverlapOfRecentCommand(n, cleanHeld, 0UL, LiveAsrTextDedupWindowMs, out overlapTail))
+            {
+                if (!string.IsNullOrEmpty(overlapTail))
+                {
+                    return cleanHeld + " " + overlapTail;
+                }
+                return n.Length > cleanHeld.Length ? n : cleanHeld;
+            }
+
+            // Collapse exact 1-word ASR boundary stutter (e.g. "...сделал ли он" + "он этот дизайн..." -> "...сделал ли он этот дизайн...")
+            List<NormalizedTokenSpan> heldSpans = TokenizeNormalizedWithSpans(cleanHeld);
+            List<NormalizedTokenSpan> nextSpans = TokenizeNormalizedWithSpans(n);
+            if (heldSpans.Count >= 2 && nextSpans.Count >= 2 &&
+                string.Equals(heldSpans[heldSpans.Count - 1].Token, nextSpans[0].Token, StringComparison.Ordinal))
+            {
+                int tailStart = nextSpans[1].StartIndex;
+                if (tailStart > 0 && tailStart < n.Length)
+                {
+                    string trimmedNext = n.Substring(tailStart).TrimStart(' ', ',', ';', ':', '-', '—', '–');
+                    if (trimmedNext.Length > 0)
+                    {
+                        return cleanHeld + " " + trimmedNext;
+                    }
+                }
+            }
+
+            return cleanHeld + " " + n;
+        }
+
+        private static bool EndsWithImmediateStopOrSendImperative(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            if (VoicePolicy.IsStopCommand(text)) return true;
+
+            List<NormalizedTokenSpan> spans = TokenizeNormalizedWithSpans(text);
+            int count = spans.Count;
+            if (count == 0) return false;
+
+            string last = spans[count - 1].Token;
+            string prev1 = (count >= 2) ? spans[count - 2].Token : "";
+            string prev2 = (count >= 3) ? spans[count - 3].Token : "";
+            string prev3 = (count >= 4) ? spans[count - 4].Token : "";
+
+            // Trailing stop imperative (1-2 words, e.g. "... стоп", "... хватит", "... отмена", "... стоп пожалуйста")
+            if (IsStopImperativeToken(last))
+            {
+                return true;
+            }
+            if (string.Equals(last, "пожалуйста", StringComparison.Ordinal) && IsStopImperativeToken(prev1))
+            {
+                return true;
+            }
+
+            // Trailing send imperative (1-3 words, NEVER mid-sentence like "как только скажу отправляй, тогда отправишь. Напиши промпт и")
+            if (IsSendImperativeToken(last) && !string.Equals(prev1, "не", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (IsSendImperativeToken(prev1) &&
+                !string.Equals(prev2, "не", StringComparison.Ordinal) &&
+                IsSendTargetModifierToken(last))
+            {
+                return true;
+            }
+            if (IsSendImperativeToken(prev2) &&
+                !string.Equals(prev3, "не", StringComparison.Ordinal) &&
+                (string.Equals(prev1, "этот", StringComparison.Ordinal) ||
+                 string.Equals(prev1, "это", StringComparison.Ordinal) ||
+                 string.Equals(prev1, "прямо", StringComparison.Ordinal) ||
+                 string.Equals(prev1, "свой", StringComparison.Ordinal)) &&
+                IsSendTargetModifierToken(last))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsStopImperativeToken(string tok)
+        {
+            return string.Equals(tok, "стоп", StringComparison.Ordinal) ||
+                   string.Equals(tok, "стой", StringComparison.Ordinal) ||
+                   string.Equals(tok, "отмена", StringComparison.Ordinal) ||
+                   string.Equals(tok, "отмени", StringComparison.Ordinal) ||
+                   string.Equals(tok, "отбой", StringComparison.Ordinal) ||
+                   string.Equals(tok, "хватит", StringComparison.Ordinal) ||
+                   string.Equals(tok, "stop", StringComparison.Ordinal) ||
+                   string.Equals(tok, "cancel", StringComparison.Ordinal) ||
+                   string.Equals(tok, "abort", StringComparison.Ordinal);
+        }
+
+        private static bool IsSendImperativeToken(string tok)
+        {
+            return string.Equals(tok, "отправляй", StringComparison.Ordinal) ||
+                   string.Equals(tok, "отправь", StringComparison.Ordinal) ||
+                   string.Equals(tok, "send", StringComparison.Ordinal);
+        }
+
+        private static bool IsSendTargetModifierToken(string tok)
+        {
+            return string.Equals(tok, "промпт", StringComparison.Ordinal) ||
+                   string.Equals(tok, "сообщение", StringComparison.Ordinal) ||
+                   string.Equals(tok, "текст", StringComparison.Ordinal) ||
+                   string.Equals(tok, "это", StringComparison.Ordinal) ||
+                   string.Equals(tok, "сейчас", StringComparison.Ordinal) ||
+                   string.Equals(tok, "уже", StringComparison.Ordinal) ||
+                   string.Equals(tok, "сразу", StringComparison.Ordinal) ||
+                   string.Equals(tok, "пожалуйста", StringComparison.Ordinal) ||
+                   string.Equals(tok, "его", StringComparison.Ordinal) ||
+                   string.Equals(tok, "ее", StringComparison.Ordinal) ||
+                   string.Equals(tok, "now", StringComparison.Ordinal);
+        }
+
+        private static List<NormalizedTokenSpan> TokenizeNormalizedWithSpans(string s)
+        {
+            var result = new List<NormalizedTokenSpan>(16);
+            if (string.IsNullOrEmpty(s)) return result;
+
+            int len = s.Length;
+            int i = 0;
+            var sb = new StringBuilder(32);
+            while (i < len)
+            {
+                while (i < len && !char.IsLetterOrDigit(s[i]))
+                {
+                    i++;
+                }
+                if (i >= len) break;
+
+                int start = i;
+                sb.Length = 0;
+                while (i < len && char.IsLetterOrDigit(s[i]))
+                {
+                    char ch = char.ToLowerInvariant(s[i]);
+                    if (ch == 'ё') ch = 'е';
+                    sb.Append(ch);
+                    i++;
+                }
+
+                if (sb.Length > 0)
+                {
+                    NormalizedTokenSpan span;
+                    span.Token = sb.ToString();
+                    span.StartIndex = start;
+                    result.Add(span);
+                }
+            }
+            return result;
+        }
+
+        private static string JoinNormalizedTokens(List<NormalizedTokenSpan> spans)
+        {
+            if (spans == null || spans.Count == 0) return "";
+            var sb = new StringBuilder(spans.Count * 8);
+            for (int i = 0; i < spans.Count; i++)
+            {
+                if (i > 0) sb.Append(' ');
+                sb.Append(spans[i].Token);
+            }
+            return sb.ToString();
+        }
+
+        private static bool IsWordBoundedSubstring(string haystackNorm, string needleNorm)
+        {
+            if (string.IsNullOrEmpty(haystackNorm) || string.IsNullOrEmpty(needleNorm)) return false;
+            if (needleNorm.Length > haystackNorm.Length) return false;
+            string paddedHaystack = " " + haystackNorm + " ";
+            string paddedNeedle = " " + needleNorm + " ";
+            return paddedHaystack.IndexOf(paddedNeedle, StringComparison.Ordinal) >= 0;
+        }
+
+        private static bool TryMatchFuzzyLeadingPrefix(
+            List<NormalizedTokenSpan> candSpans,
+            List<NormalizedTokenSpan> recentSpans,
+            out int prefixEndExclusive)
+        {
+            prefixEndExclusive = 0;
+            int m = recentSpans.Count;
+            int k = candSpans.Count;
+            if (m <= 0 || k <= m) return false;
+
+            int searchLimit = Math.Min(k, m + Math.Max(2, (m + 3) / 4));
+            if (m > 220 || searchLimit > 280)
+            {
+                // Bounded O(m) fallback for unusually long transcripts
+                var leadSet = new HashSet<string>(StringComparer.Ordinal);
+                for (int j = 0; j < Math.Min(k, m + 4); j++)
+                {
+                    leadSet.Add(candSpans[j].Token);
+                }
+                int hits = 0;
+                for (int i = 0; i < m; i++)
+                {
+                    if (leadSet.Contains(recentSpans[i].Token)) hits++;
+                }
+                if (((double)hits / (double)m) >= LiveAsrTextPrefixTokenMatchThreshold)
+                {
+                    prefixEndExclusive = m;
+                    return true;
+                }
+                return false;
+            }
+
+            int[,] dp = new int[m + 1, searchLimit + 1];
+            for (int i = 1; i <= m; i++)
+            {
+                string rTok = recentSpans[i - 1].Token;
+                for (int j = 1; j <= searchLimit; j++)
+                {
+                    if (string.Equals(rTok, candSpans[j - 1].Token, StringComparison.Ordinal))
+                    {
+                        dp[i, j] = dp[i - 1, j - 1] + 1;
+                    }
+                    else
+                    {
+                        int up = dp[i - 1, j];
+                        int left = dp[i, j - 1];
+                        dp[i, j] = up >= left ? up : left;
+                    }
+                }
+            }
+
+            int bestLen = dp[m, searchLimit];
+            if (bestLen <= 0 || ((double)bestLen / (double)m) < LiveAsrTextPrefixTokenMatchThreshold)
+            {
+                return false;
+            }
+
+            int minJ = searchLimit;
+            for (int j = 1; j <= searchLimit; j++)
+            {
+                if (dp[m, j] == bestLen)
+                {
+                    minJ = j;
+                    break;
+                }
+            }
+
+            int minI = m;
+            for (int i = 1; i <= m; i++)
+            {
+                if (dp[i, minJ] == bestLen)
+                {
+                    minI = i;
+                    break;
+                }
+            }
+
+            prefixEndExclusive = Math.Min(k, minJ + (m - minI));
+            return prefixEndExclusive > 0 && prefixEndExclusive < k;
+        }
+
+        private static double ComputeTokenJaccard(
+            List<NormalizedTokenSpan> a,
+            List<NormalizedTokenSpan> b)
+        {
+            if (a == null || b == null || a.Count == 0 || b.Count == 0) return 0.0;
+            var setA = new HashSet<string>(StringComparer.Ordinal);
+            var setB = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < a.Count; i++) setA.Add(a[i].Token);
+            for (int i = 0; i < b.Count; i++) setB.Add(b[i].Token);
+            int inter = 0;
+            foreach (string w in setA)
+            {
+                if (setB.Contains(w)) inter++;
+            }
+            int union = setA.Count + setB.Count - inter;
+            if (union <= 0) return 0.0;
+            return (double)inter / (double)union;
         }
 
         // === Deterministic v7/v11 Barge-In / Policy Helpers ===

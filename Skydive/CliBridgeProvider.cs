@@ -27,7 +27,10 @@ namespace DeskDiveTray
         public const string BridgeClaude = "claude_cli";
         public const string BridgeCodex = "codex_cli";
 
-        private const int ProbeTimeoutMs = 15000;
+        internal const int ProbeTimeoutMs = 15000;
+        internal const int MaxWarmTurnsBeforeRotate = 4;
+        internal const int MaxWarmCacheReadTokensBeforeRotate = 18000;
+
         private const int DefaultFastTimeoutMs = 18000;
         private const int DefaultDeepTimeoutMs = 35000;
         private const int MaxStdoutChars = 2 * 1024 * 1024;
@@ -35,8 +38,7 @@ namespace DeskDiveTray
         private const ulong StatusCacheTtlMs = 20000UL;
         private const ulong StatusCachePositiveTtlMs = 300000UL;
         private const ulong StandbyMaxIdleMs = 15UL * 60UL * 1000UL;
-        private const int MaxWarmTurnsPerWorker = 12;
-        private const int CompactSystemPromptMaxChars = 13500;
+        private const int CompactSystemPromptMaxChars = 15000;
         private const string ClaudeFallbackFastModel = "claude-haiku-5-5";
 
         private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
@@ -82,12 +84,16 @@ namespace DeskDiveTray
             public ulong LastUsedTick;
             public int TurnsUsed;
             public int LastConsumedContentCount;
+            public int LastCacheReadTokens;
 
             private readonly Process _proc;
+            private readonly int _pid;
+            private readonly bool _attachedToJob;
             private IntPtr _jobHandle;
             private readonly object _ioLock = new object();
             private readonly Queue<string> _stdoutQueue = new Queue<string>(32);
             private readonly AutoResetEvent _stdoutSignal = new AutoResetEvent(false);
+            private bool _signalDisposed;
             private bool _stdoutEof;
             private readonly StringBuilder _stderrTail = new StringBuilder(1024);
             private bool _disposed;
@@ -95,12 +101,15 @@ namespace DeskDiveTray
             private WarmClaudeWorker(
                 Process proc,
                 IntPtr jobHandle,
+                bool attachedToJob,
                 string model,
                 string effort,
                 string sysPromptHash)
             {
                 _proc = proc;
+                try { _pid = proc != null ? proc.Id : 0; } catch { _pid = 0; }
                 _jobHandle = jobHandle;
+                _attachedToJob = attachedToJob && jobHandle != IntPtr.Zero;
                 Model = model;
                 Effort = effort;
                 SysPromptHash = sysPromptHash;
@@ -108,6 +117,7 @@ namespace DeskDiveTray
                 LastUsedTick = CreatedTick;
                 TurnsUsed = 0;
                 LastConsumedContentCount = 0;
+                LastCacheReadTokens = 0;
 
                 Thread outThread = new Thread(ReadStdoutLoop);
                 outThread.IsBackground = true;
@@ -137,6 +147,7 @@ namespace DeskDiveTray
             {
                 get
                 {
+                    if (_pid > 0) return _pid;
                     try { return _proc != null ? _proc.Id : 0; }
                     catch { return 0; }
                 }
@@ -213,12 +224,18 @@ namespace DeskDiveTray
                         return null;
                     }
 
-                    NativeMethods.TryAttachProcessToKillOnCloseJob(proc, out jobHandle);
-                    return new WarmClaudeWorker(proc, jobHandle, model, effort, sysPromptHash);
+                    bool attachedToJob = NativeMethods.TryAttachProcessToKillOnCloseJob(proc, out jobHandle);
+                    return new WarmClaudeWorker(proc, jobHandle, attachedToJob, model, effort, sysPromptHash);
                 }
                 catch (Exception ex)
                 {
                     launchError = ex.Message;
+                    int failPid = 0;
+                    try { if (proc != null && !proc.HasExited) failPid = proc.Id; } catch { failPid = 0; }
+                    if (jobHandle == IntPtr.Zero && failPid > 0)
+                    {
+                        TryKillProcessTreeFallback(failPid);
+                    }
                     try { if (proc != null && !proc.HasExited) proc.Kill(); } catch { }
                     try { if (proc != null) proc.Dispose(); } catch { }
                     if (jobHandle != IntPtr.Zero)
@@ -306,7 +323,7 @@ namespace DeskDiveTray
                             }
                             else
                             {
-                                eofNow = _stdoutEof;
+                                eofNow = _stdoutEof || _signalDisposed;
                             }
                         }
 
@@ -390,7 +407,19 @@ namespace DeskDiveTray
                         }
 
                         int waitSlice = Math.Min(remaining, 80);
-                        try { _stdoutSignal.WaitOne(waitSlice); } catch { break; }
+                        try { _stdoutSignal.WaitOne(waitSlice); }
+                        catch (ObjectDisposedException)
+                        {
+                            res.WorkerDied = true;
+                            res.ErrorDetail = "worker_disposed";
+                            break;
+                        }
+                        catch
+                        {
+                            res.WorkerDied = true;
+                            res.ErrorDetail = "worker_wait_failed";
+                            break;
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -427,7 +456,13 @@ namespace DeskDiveTray
                     _disposed = true;
                     _stdoutEof = true;
                 }
-                try { _stdoutSignal.Set(); } catch { }
+                SignalStdoutSafe();
+                bool procAlive = false;
+                try { procAlive = (_proc != null && !_proc.HasExited); } catch { procAlive = false; }
+                if (procAlive && !_attachedToJob && _pid > 0)
+                {
+                    TryKillProcessTreeFallback(_pid);
+                }
                 try { if (_proc != null && !_proc.HasExited) _proc.Kill(); } catch { }
                 if (_jobHandle != IntPtr.Zero)
                 {
@@ -435,6 +470,33 @@ namespace DeskDiveTray
                     _jobHandle = IntPtr.Zero;
                 }
                 try { if (_proc != null) _proc.Dispose(); } catch { }
+                DisposeStdoutSignalSafe();
+            }
+
+            private void SignalStdoutSafe()
+            {
+                lock (_ioLock)
+                {
+                    if (_signalDisposed) return;
+                    try { _stdoutSignal.Set(); }
+                    catch (ObjectDisposedException) { }
+                    catch { }
+                }
+            }
+
+            private void DisposeStdoutSignalSafe()
+            {
+                lock (_ioLock)
+                {
+                    if (_signalDisposed) return;
+                    _signalDisposed = true;
+                    try { _stdoutSignal.Set(); }
+                    catch (ObjectDisposedException) { }
+                    catch { }
+                    try { _stdoutSignal.Dispose(); }
+                    catch (ObjectDisposedException) { }
+                    catch { }
+                }
             }
 
             public void RetireAsync()
@@ -470,14 +532,14 @@ namespace DeskDiveTray
                                 _stdoutQueue.Enqueue(ln);
                             }
                         }
-                        try { _stdoutSignal.Set(); } catch { }
+                        SignalStdoutSafe();
                     }
                 }
                 catch { }
                 finally
                 {
                     lock (_ioLock) { _stdoutEof = true; }
-                    try { _stdoutSignal.Set(); } catch { }
+                    SignalStdoutSafe();
                 }
             }
 
@@ -987,6 +1049,12 @@ namespace DeskDiveTray
             }
         }
 
+        internal static bool ShouldRotateWarmWorker(int turnsUsed, int lastCacheReadTokens)
+        {
+            return turnsUsed >= MaxWarmTurnsBeforeRotate ||
+                   lastCacheReadTokens >= MaxWarmCacheReadTokensBeforeRotate;
+        }
+
         public static void ShutdownAllWarmWorkers()
         {
             WarmClaudeWorker active;
@@ -1215,18 +1283,25 @@ namespace DeskDiveTray
             bool isDeltaTurn = false;
             int deltaStartIdx = 0;
             string modeLabel = "cold_warm";
+            bool rotatedForBloat = false;
+            int rotatedTurns = 0;
+            int rotatedCacheRead = 0;
 
             lock (WarmPoolLock)
             {
-                // 1. Reuse active task worker for Steps 2..N (incremental delta + 95% Prompt Cache hit!)
-                if (_activeClaudeWorker != null &&
+                bool activeMatchesTask =
+                    _activeClaudeWorker != null &&
                     _activeClaudeWorker.IsAlive &&
                     string.Equals(_activeClaudeWorker.Model, model, StringComparison.OrdinalIgnoreCase) &&
                     string.Equals(_activeClaudeWorker.Effort, effort, StringComparison.OrdinalIgnoreCase) &&
                     string.Equals(_activeClaudeWorker.SysPromptHash, sysHash, StringComparison.Ordinal) &&
-                    _activeClaudeWorker.TurnsUsed < MaxWarmTurnsPerWorker &&
                     _activeClaudeWorker.LastConsumedContentCount > 0 &&
-                    totalContents > _activeClaudeWorker.LastConsumedContentCount)
+                    totalContents > _activeClaudeWorker.LastConsumedContentCount;
+
+                // 1. Reuse active task worker for Steps 2..N (incremental delta + Prompt Cache hit!),
+                //    unless v12 context-bloat guard triggers auto-rotation to a fresh standby worker.
+                if (activeMatchesTask &&
+                    !ShouldRotateWarmWorker(_activeClaudeWorker.TurnsUsed, _activeClaudeWorker.LastCacheReadTokens))
                 {
                     worker = _activeClaudeWorker;
                     _activeClaudeWorker = null;
@@ -1236,6 +1311,13 @@ namespace DeskDiveTray
                 }
                 else
                 {
+                    if (activeMatchesTask)
+                    {
+                        rotatedForBloat = true;
+                        rotatedTurns = _activeClaudeWorker.TurnsUsed;
+                        rotatedCacheRead = _activeClaudeWorker.LastCacheReadTokens;
+                    }
+
                     staleToRetire = _activeClaudeWorker;
                     _activeClaudeWorker = null;
 
@@ -1249,9 +1331,23 @@ namespace DeskDiveTray
                     {
                         worker = _standbyClaudeWorker;
                         _standbyClaudeWorker = null;
-                        modeLabel = "standby_promoted";
+                        modeLabel = rotatedForBloat ? "standby_rotated" : "standby_promoted";
+                    }
+                    else if (rotatedForBloat)
+                    {
+                        modeLabel = "cold_rotated";
                     }
                 }
+            }
+
+            if (rotatedForBloat)
+            {
+                TrayLogger.Log(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "CLI_WARM_ROTATE_BLOAT turns={0} cache_read={1} mode={2}",
+                    rotatedTurns,
+                    rotatedCacheRead,
+                    modeLabel));
             }
 
             if (staleToRetire != null)
@@ -1333,11 +1429,12 @@ namespace DeskDiveTray
             {
                 worker.TurnsUsed++;
                 worker.LastConsumedContentCount = totalContents;
+                worker.LastCacheReadTokens = turn.CacheReadTokens;
 
                 bool parked = false;
                 lock (WarmPoolLock)
                 {
-                    if (!_shutdownRequested && _activeClaudeWorker == null && worker.IsAlive && worker.TurnsUsed < MaxWarmTurnsPerWorker)
+                    if (!_shutdownRequested && _activeClaudeWorker == null && worker.IsAlive)
                     {
                         _activeClaudeWorker = worker;
                         parked = true;
@@ -2166,6 +2263,8 @@ namespace DeskDiveTray
             var sw = Stopwatch.StartNew();
             Process proc = null;
             IntPtr jobHandle = IntPtr.Zero;
+            bool attachedToJob = false;
+            int childPid = 0;
             object killLock = new object();
             bool terminated = false;
             int cancelCallbackFired = 0;
@@ -2176,6 +2275,12 @@ namespace DeskDiveTray
                 {
                     if (terminated) return;
                     terminated = true;
+                }
+                bool alive = false;
+                try { alive = (proc != null && !proc.HasExited); } catch { alive = false; }
+                if (alive && !attachedToJob && childPid > 0)
+                {
+                    TryKillProcessTreeFallback(childPid);
                 }
                 try
                 {
@@ -2263,9 +2368,10 @@ namespace DeskDiveTray
                     return res;
                 }
                 res.Started = true;
+                try { childPid = proc.Id; } catch { childPid = 0; }
 
                 // Attach child to Win32 KILL_ON_JOB_CLOSE Job Object so parent exit/cancel atomically kills the entire process tree.
-                NativeMethods.TryAttachProcessToKillOnCloseJob(proc, out jobHandle);
+                attachedToJob = NativeMethods.TryAttachProcessToKillOnCloseJob(proc, out jobHandle) && jobHandle != IntPtr.Zero;
 
                 var outSb = new StringBuilder(4096);
                 var errSb = new StringBuilder(1024);
@@ -2408,6 +2514,49 @@ namespace DeskDiveTray
                 if (proc != null)
                 {
                     try { proc.Dispose(); } catch { }
+                }
+            }
+        }
+
+        internal static void TryKillProcessTreeFallback(int pid)
+        {
+            if (pid <= 0) return;
+            Process tk = null;
+            try
+            {
+                string taskkillExe = Path.Combine(Environment.SystemDirectory, "taskkill.exe");
+                if (!File.Exists(taskkillExe))
+                {
+                    taskkillExe = "taskkill.exe";
+                }
+                var psi = new ProcessStartInfo();
+                psi.FileName = taskkillExe;
+                psi.Arguments = "/T /F /PID " + pid.ToString(CultureInfo.InvariantCulture);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+
+                tk = new Process();
+                tk.StartInfo = psi;
+                tk.OutputDataReceived += delegate { };
+                tk.ErrorDataReceived += delegate { };
+                if (tk.Start())
+                {
+                    try { tk.BeginOutputReadLine(); } catch { }
+                    try { tk.BeginErrorReadLine(); } catch { }
+                    if (!tk.WaitForExit(5000))
+                    {
+                        try { tk.Kill(); } catch { }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (tk != null)
+                {
+                    try { tk.Dispose(); } catch { }
                 }
             }
         }

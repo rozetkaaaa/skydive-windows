@@ -36,10 +36,13 @@ namespace DeskDiveTray
         private const int PreRollBytes = BytesPerMs * PreRollMs;             // 6400 B (200ms)
         private const int FrameMs = 100;
         private const int FrameBytes = BytesPerMs * FrameMs;                 // 3200 B (100ms)
-        private const int AutoEndSilenceMs = 1350;                           // Safety fallback > WaveInRecorder 1250ms dialog tail (never preempts SpeechEnded)
+        internal const int AutoEndSilenceMs = 1750;                          // Safety fallback > WaveInRecorder 1600ms long-dictation dialog tail (never preempts SpeechEnded)
         private const int AutoEndSilenceBytes = BytesPerMs * AutoEndSilenceMs;
         private const ulong ActivePartialSpeechWindowMs = 1400UL;
         private const ulong GoAwayMaxDrainMs = 8000UL;
+        internal const long StaleTurnLatencyThresholdMs = 6000L;
+        internal const int StaleTurnConsecutiveThreshold = 2;
+        internal const ulong StalePostSpeechStallMs = 8000UL;
         private const int KeyCooldownQuotaSec = 1800;
         private const int KeyCooldownAuthSec = 1800;
 
@@ -1134,6 +1137,7 @@ namespace DeskDiveTray
 
             _reconnectAfterTurn = false;
             Interlocked.Exchange(ref _goAwayReceivedTickMs, 0L);
+            ResetTurnStateForDisconnect();
 
             Uri wsUri;
             try
@@ -1157,6 +1161,7 @@ namespace DeskDiveTray
             CancellationTokenSource connCts = null;
             Task receiveTask = null;
             Stopwatch sessionSw = Stopwatch.StartNew();
+            ReceiveOutcome recvOutcome = new ReceiveOutcome();
             bool connectedAndSetup = false;
 
             try
@@ -1263,6 +1268,11 @@ namespace DeskDiveTray
                     return false;
                 }
 
+                if (!HasPendingAudioWork())
+                {
+                    ResetTurnStateForDisconnect();
+                }
+
                 connectedAndSetup = true;
                 _activeModel = model;
                 _isConnected = true;
@@ -1274,7 +1284,6 @@ namespace DeskDiveTray
                     sessionSw.ElapsedMilliseconds));
 
                 // Step 4: Start single dedicated receive loop for this WebSocket
-                ReceiveOutcome recvOutcome = new ReceiveOutcome();
                 ClientWebSocket recvWs = ws;
                 CancellationTokenSource recvConnCts = connCts;
                 Stopwatch recvSessionSw = sessionSw;
@@ -1287,12 +1296,12 @@ namespace DeskDiveTray
                 WaitHandle[] waitHandles = new WaitHandle[] { connCts.Token.WaitHandle, _sendSignal };
                 while (!connCts.IsCancellationRequested && ws.State == WebSocketState.Open && !_disposed)
                 {
+                    ulong nowLoopTick = NativeMethods.GetTickCount64();
                     if (_reconnectAfterTurn)
                     {
                         long goAwayStartRaw = Interlocked.Read(ref _goAwayReceivedTickMs);
                         ulong goAwayStart = unchecked((ulong)goAwayStartRaw);
-                        ulong nowCheck = NativeMethods.GetTickCount64();
-                        bool drainedTimeout = (goAwayStart > 0UL && nowCheck >= goAwayStart && (nowCheck - goAwayStart) >= GoAwayMaxDrainMs);
+                        bool drainedTimeout = (goAwayStart > 0UL && nowLoopTick >= goAwayStart && (nowLoopTick - goAwayStart) >= GoAwayMaxDrainMs);
                         if (!IsUtteranceInFlight() || drainedTimeout)
                         {
                             TrayLogger.Log(string.Format(
@@ -1306,6 +1315,21 @@ namespace DeskDiveTray
                         }
                     }
 
+                    ulong postSpeechStallMs;
+                    bool awaitingPostSpeechFinal = TryGetPostSpeechStallMs(nowLoopTick, out postSpeechStallMs);
+                    if (awaitingPostSpeechFinal && ShouldTriggerStaleRefresh(0, 0L, postSpeechStallMs))
+                    {
+                        ResetTurnStateForDisconnect();
+                        TrayLogger.Log(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "LIVE_ASR_STALE_REFRESH model={0} reason=post_speech_stall stall_ms={1}",
+                            model,
+                            postSpeechStallMs));
+                        _reconnectAfterTurn = false;
+                        recvOutcome.ProactiveReconnect = true;
+                        break;
+                    }
+
                     if (!_isEnabled)
                     {
                         WaitHandle.WaitAny(waitHandles, 1000);
@@ -1315,7 +1339,8 @@ namespace DeskDiveTray
                     OutboundFrame frame = TryDequeueFreshFrame();
                     if (frame == null)
                     {
-                        WaitHandle.WaitAny(waitHandles, _reconnectAfterTurn ? 250 : 1500);
+                        int waitMs = _reconnectAfterTurn ? 250 : (awaitingPostSpeechFinal ? 500 : 1500);
+                        WaitHandle.WaitAny(waitHandles, waitMs);
                         continue;
                     }
 
@@ -1360,7 +1385,11 @@ namespace DeskDiveTray
             }
             catch (OperationCanceledException)
             {
-                if (connectedAndSetup && !handle.Cts.IsCancellationRequested && sessionSw.ElapsedMilliseconds >= CleanIdleCloseThresholdMs)
+                if (recvOutcome.ProactiveReconnect)
+                {
+                    proactiveReconnect = true;
+                }
+                else if (connectedAndSetup && !handle.Cts.IsCancellationRequested && sessionSw.ElapsedMilliseconds >= CleanIdleCloseThresholdMs)
                 {
                     cleanIdleDisconnect = true;
                 }
@@ -1421,11 +1450,7 @@ namespace DeskDiveTray
                 _reconnectAfterTurn = false;
                 Interlocked.Exchange(ref _goAwayReceivedTickMs, 0L);
 
-                lock (_turnLock)
-                {
-                    _lastInterimTickMs = 0UL;
-                    _serverVadActive = false;
-                }
+                ResetTurnStateForDisconnect();
 
                 if (connCts != null)
                 {
@@ -1470,6 +1495,7 @@ namespace DeskDiveTray
             Stopwatch sessionSw,
             ReceiveOutcome outcome)
         {
+            int consecutiveSlowTurns = 0;
             try
             {
                 while (!connCts.IsCancellationRequested && ws.State == WebSocketState.Open && !_disposed)
@@ -1610,6 +1636,7 @@ namespace DeskDiveTray
                     string emitFinal = null;
                     string emitLang = string.Empty;
                     long emitLatencyMs = 0L;
+                    long emitPostSpeechLatencyMs = 0L;
                     bool turnCompletedNow = false;
 
                     lock (_turnLock)
@@ -1663,6 +1690,9 @@ namespace DeskDiveTray
                             emitFinal = resolvedFinal;
                             emitLang = langCode.Length > 0 ? langCode : _turnLangCode;
                             emitLatencyMs = ComputeLatencyMsLocked();
+                            emitPostSpeechLatencyMs = (_speechEndTickMs > 0UL && nowTick >= _speechEndTickMs)
+                                ? (long)(nowTick - _speechEndTickMs)
+                                : 0L;
                             turnCompletedNow = true;
 
                             _turnModelText.Length = 0;
@@ -1696,6 +1726,9 @@ namespace DeskDiveTray
                                     emitFinal = fallbackFinal;
                                     emitLang = langCode.Length > 0 ? langCode : _turnLangCode;
                                     emitLatencyMs = ComputeLatencyMsLocked();
+                                    emitPostSpeechLatencyMs = (_speechEndTickMs > 0UL && nowTick >= _speechEndTickMs)
+                                        ? (long)(nowTick - _speechEndTickMs)
+                                        : 0L;
                                 }
                             }
 
@@ -1717,9 +1750,22 @@ namespace DeskDiveTray
                         RaiseInterimTranscriptUpdated(emitInterim);
                     }
 
+                    bool staleLatencyRefresh = false;
                     if (!string.IsNullOrEmpty(emitFinal))
                     {
                         RaiseFinalTranscriptReady(emitFinal, emitLang, emitLatencyMs);
+                        if (emitPostSpeechLatencyMs > StaleTurnLatencyThresholdMs)
+                        {
+                            consecutiveSlowTurns++;
+                            if (ShouldTriggerStaleRefresh(consecutiveSlowTurns, emitPostSpeechLatencyMs, 0UL))
+                            {
+                                staleLatencyRefresh = true;
+                            }
+                        }
+                        else
+                        {
+                            consecutiveSlowTurns = 0;
+                        }
                     }
 
                     if (goAway)
@@ -1749,6 +1795,26 @@ namespace DeskDiveTray
                         outcome.ProactiveReconnect = true;
                         break;
                     }
+                    else if (staleLatencyRefresh)
+                    {
+                        bool inFlight = IsUtteranceInFlight();
+                        TrayLogger.Log(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "LIVE_ASR_STALE_REFRESH model={0} reason=consecutive_high_latency slow_turns={1} latency_ms={2} inflight={3} action={4}",
+                            model,
+                            consecutiveSlowTurns,
+                            emitPostSpeechLatencyMs,
+                            inFlight,
+                            inFlight ? "defer_until_final" : "reconnect_now"));
+                        if (!inFlight)
+                        {
+                            _reconnectAfterTurn = false;
+                            outcome.ProactiveReconnect = true;
+                            break;
+                        }
+                        _reconnectAfterTurn = true;
+                        Interlocked.CompareExchange(ref _goAwayReceivedTickMs, unchecked((long)nowTick), 0L);
+                    }
                 }
             }
             catch (OperationCanceledException)
@@ -1766,6 +1832,64 @@ namespace DeskDiveTray
                 try { connCts.Cancel(); } catch { }
                 SignalSendSafe();
             }
+        }
+
+        internal void ResetTurnStateForDisconnect()
+        {
+            lock (_turnLock)
+            {
+                _turnModelText.Length = 0;
+                _lastInterimText = string.Empty;
+                _lastEmittedInterim = string.Empty;
+                _lastInterimTickMs = 0UL;
+                _serverVadActive = false;
+                _turnLangCode = string.Empty;
+                _turnFinalEmitted = false;
+                _speechStartTickMs = 0UL;
+                _speechEndTickMs = 0UL;
+            }
+        }
+
+        internal static bool ShouldTriggerStaleRefresh(
+            int consecutiveSlowTurns,
+            long lastTurnPostSpeechLatencyMs,
+            ulong postSpeechStallMs)
+        {
+            if (postSpeechStallMs > StalePostSpeechStallMs)
+            {
+                return true;
+            }
+            if (consecutiveSlowTurns >= StaleTurnConsecutiveThreshold &&
+                lastTurnPostSpeechLatencyMs > StaleTurnLatencyThresholdMs)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private bool TryGetPostSpeechStallMs(ulong nowTickMs, out ulong stallMs)
+        {
+            stallMs = 0UL;
+            lock (_audioLock)
+            {
+                if (_speechActive || _batchLen > 0 || _sendQueue.Count > 0)
+                {
+                    return false;
+                }
+            }
+            lock (_turnLock)
+            {
+                if (_speechEndTickMs == 0UL || _turnFinalEmitted)
+                {
+                    return false;
+                }
+                if (nowTickMs >= _speechEndTickMs)
+                {
+                    stallMs = nowTickMs - _speechEndTickMs;
+                    return true;
+                }
+            }
+            return false;
         }
 
         private bool IsUtteranceInFlight()

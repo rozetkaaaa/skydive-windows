@@ -383,7 +383,7 @@ namespace DeskDiveTray
             _workingSettings = CloneSettings(currentSettings);
             _liveOpCts = new CancellationTokenSource();
 
-            Title = "Skydive v11 · Настройки и AI Hub";
+            Title = "Skydive v12 · Настройки и AI Hub";
             Width = WindowWidthDip;
             Height = WindowHeightDip;
             MinWidth = 860.0;
@@ -402,7 +402,7 @@ namespace DeskDiveTray
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.Grayscale);
             RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality);
 
-            AutomationProperties.SetName(this, "Skydive v11 Настройки и AI Hub");
+            AutomationProperties.SetName(this, "Skydive v12 Настройки и AI Hub");
 
             if (!_isQaSnapshotMode)
             {
@@ -854,7 +854,7 @@ namespace DeskDiveTray
             var titleTextStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             titleTextStack.Children.Add(new TextBlock
             {
-                Text = "Skydive v11 · Настройки и AI Hub",
+                Text = "Skydive v12 · Настройки и AI Hub",
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 14.0,
                 FontWeight = FontWeights.SemiBold,

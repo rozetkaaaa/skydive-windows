@@ -130,6 +130,35 @@ namespace DeskDiveTray
             MonitorEnumProc lpfnEnum,
             IntPtr dwData);
 
+        private const uint IoReparseTagMountPoint = 0xA0000003u;
+        private const uint IoReparseTagSymlink = 0xA000000Cu;
+        private static readonly IntPtr InvalidFindHandle = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WIN32_FIND_DATAW
+        {
+            public uint dwFileAttributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+            public uint dwReserved0;
+            public uint dwReserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string cFileName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+            public string cAlternateFileName;
+        }
+
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport("kernel32.dll", EntryPoint = "FindFirstFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr FindFirstFileW(string lpFileName, out WIN32_FIND_DATAW lpFindFileData);
+
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FindClose(IntPtr hFindFile);
+
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO lpmi);
@@ -207,11 +236,20 @@ namespace DeskDiveTray
             }
         }
 
+        internal const int MaxStaQueueDepth = 32;
+
         private sealed class StaWorkItem
         {
             public Action Work;
             public TwoPartySignalGate Gate;
             public Exception Error;
+            public int Cancelled;
+        }
+
+        private sealed class ScreenshotFileCandidate
+        {
+            public FileInfo Info;
+            public string CanonicalDir;
         }
 
         private sealed class WinRtOpHolder<T>
@@ -338,6 +376,38 @@ namespace DeskDiveTray
             "vivaldi",
             "teams",
             "ms-teams"
+        };
+
+        private static readonly HashSet<string> ElectronOrChromiumExactNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "antigravity",
+            "chrome",
+            "chromium",
+            "opera",
+            "msedge",
+            "edge",
+            "code",
+            "vscode",
+            "t3",
+            "electron",
+            "discord",
+            "slack",
+            "telegram",
+            "spotify",
+            "brave",
+            "vivaldi",
+            "arc",
+            "cursor",
+            "windsurf",
+            "obsidian",
+            "claude",
+            "chatgpt",
+            "codex",
+            "teams",
+            "ms-teams",
+            "notion",
+            "yandex",
+            "browser"
         };
 
         private static readonly string[] TrappedSpecialBrowserTabMarkers = new string[]
@@ -1603,6 +1673,158 @@ namespace DeskDiveTray
             return string.Format(CultureInfo.InvariantCulture, "hovered ({0:0},{1:0})", cx, cy);
         }
 
+        internal static bool IsElectronOrChromiumProcessName(string procName)
+        {
+            if (string.IsNullOrWhiteSpace(procName)) return false;
+            string p = procName.Trim().ToLowerInvariant();
+            int slash = p.LastIndexOf('\\');
+            int fslash = p.LastIndexOf('/');
+            int sep = slash > fslash ? slash : fslash;
+            if (sep >= 0 && sep + 1 < p.Length)
+            {
+                p = p.Substring(sep + 1).Trim();
+            }
+            if (p.EndsWith(".exe", StringComparison.Ordinal))
+            {
+                p = p.Substring(0, p.Length - 4).Trim();
+            }
+            if (p.Length == 0) return false;
+
+            if (ElectronOrChromiumExactNames.Contains(p))
+            {
+                return true;
+            }
+
+            if (p.StartsWith("antigravity", StringComparison.Ordinal) ||
+                p.StartsWith("chrome", StringComparison.Ordinal) ||
+                p.StartsWith("chromium", StringComparison.Ordinal) ||
+                p.StartsWith("opera", StringComparison.Ordinal) ||
+                p.StartsWith("msedge", StringComparison.Ordinal) ||
+                p.StartsWith("electron", StringComparison.Ordinal) ||
+                p.StartsWith("discord", StringComparison.Ordinal) ||
+                p.StartsWith("slack", StringComparison.Ordinal) ||
+                p.StartsWith("telegram", StringComparison.Ordinal) ||
+                p.StartsWith("spotify", StringComparison.Ordinal) ||
+                p.StartsWith("cursor", StringComparison.Ordinal) ||
+                p.StartsWith("windsurf", StringComparison.Ordinal) ||
+                p.StartsWith("notion", StringComparison.Ordinal) ||
+                p.StartsWith("yandex", StringComparison.Ordinal) ||
+                p.StartsWith("code ", StringComparison.Ordinal) ||
+                p.StartsWith("code-", StringComparison.Ordinal) ||
+                p.StartsWith("code_", StringComparison.Ordinal) ||
+                p.StartsWith("t3 ", StringComparison.Ordinal) ||
+                p.StartsWith("t3-", StringComparison.Ordinal) ||
+                p.StartsWith("t3_", StringComparison.Ordinal) ||
+                p.IndexOf("t3 code", StringComparison.Ordinal) >= 0 ||
+                p.IndexOf("electron", StringComparison.Ordinal) >= 0 ||
+                p.IndexOf("chromium", StringComparison.Ordinal) >= 0)
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool ShouldAutoFocusWindowBeforeClick(IntPtr rootHwnd, IntPtr fgHwnd)
+        {
+            if (rootHwnd == IntPtr.Zero || rootHwnd == fgHwnd) return false;
+            if (!NativeMethods.IsWindow(rootHwnd) || !NativeMethods.IsWindowVisible(rootHwnd)) return false;
+            if (IsOwnProcessWindow(rootHwnd)) return false;
+            if (NativeMethods.IsWindowHung(rootHwnd)) return false;
+
+            try
+            {
+                // Do not steal focus onto a dropdown/popup owned by the already-active foreground window
+                if (fgHwnd != IntPtr.Zero && NativeMethods.GetWindow(rootHwnd, NativeMethods.GW_OWNER) == fgHwnd)
+                {
+                    return false;
+                }
+
+                long exStyle = NativeMethods.GetWindowExStyle(rootHwnd).ToInt64();
+                if ((exStyle & (long)NativeMethods.WS_EX_NOACTIVATE) != 0L) return false;
+                if ((exStyle & (long)NativeMethods.WS_EX_TOOLWINDOW) != 0L) return false;
+            }
+            catch
+            {
+                return false;
+            }
+
+            string title = GetWindowTitleSafe(rootHwnd);
+            if (IsIgnoredWindowTitle(title)) return false;
+
+            return true;
+        }
+
+        private static bool TryFocusRootWindowFast(IntPtr rootHwnd)
+        {
+            if (rootHwnd == IntPtr.Zero || !NativeMethods.IsWindow(rootHwnd)) return false;
+            if (NativeMethods.GetForegroundWindow() == rootHwnd) return true;
+            if (NativeMethods.IsWindowHung(rootHwnd)) return false;
+
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                NativeMethods.TryAllowSetForegroundWindow(NativeMethods.ASFW_ANY);
+                NativeMethods.BringWindowToTop(rootHwnd);
+                bool sfw = NativeMethods.SetForegroundWindow(rootHwnd);
+
+                if (!sfw && NativeMethods.GetForegroundWindow() != rootHwnd)
+                {
+                    IntPtr fgNow = NativeMethods.GetForegroundWindow();
+                    uint curTid = NativeMethods.GetCurrentThreadId();
+                    uint fgTid = 0u;
+                    if (fgNow != IntPtr.Zero && !NativeMethods.IsWindowHung(fgNow))
+                    {
+                        uint fgPid;
+                        fgTid = NativeMethods.GetWindowThreadProcessId(fgNow, out fgPid);
+                    }
+
+                    bool attachedFg = false;
+                    try
+                    {
+                        if (fgTid != 0u && fgTid != curTid)
+                        {
+                            attachedFg = NativeMethods.AttachThreadInput(curTid, fgTid, true);
+                        }
+                        NativeMethods.BringWindowToTop(rootHwnd);
+                        sfw = NativeMethods.SetForegroundWindow(rootHwnd);
+                    }
+                    finally
+                    {
+                        if (attachedFg)
+                        {
+                            try { NativeMethods.AttachThreadInput(curTid, fgTid, false); } catch { }
+                        }
+                    }
+                }
+
+                if (!sfw && NativeMethods.GetForegroundWindow() != rootHwnd && !IsForegroundUipiBlocked())
+                {
+                    NativeMethods.ActivateWithAltBypass(rootHwnd);
+                }
+
+                while (sw.ElapsedMilliseconds < 45)
+                {
+                    if (NativeMethods.GetForegroundWindow() == rootHwnd)
+                    {
+                        long rem = 45 - sw.ElapsedMilliseconds;
+                        if (rem >= 10)
+                        {
+                            Thread.Sleep(10);
+                        }
+                        return true;
+                    }
+                    Thread.Sleep(5);
+                }
+
+                return NativeMethods.GetForegroundWindow() == rootHwnd;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public static string Click(double x1000, double y1000, string button, bool doubleClick)
         {
             return Click(x1000, y1000, button, doubleClick, 0);
@@ -1641,8 +1863,30 @@ namespace DeskDiveTray
                 upFlag = NativeMethods.MOUSEEVENTF_MIDDLEUP;
             }
 
+            IntPtr rootHwnd = NativeMethods.GetRootWindowAtPoint(physX, physY);
+            string targetProc = rootHwnd != IntPtr.Zero ? GetProcessNameSafe(rootHwnd) : "";
+            bool isElectronOrChromium = IsElectronOrChromiumProcessName(targetProc);
+
+            // v12: Fast auto-focus unfocused top-level window before left-click so Click #1 activates UI instead of WM_MOUSEACTIVATE
+            bool autoFocused = false;
+            if (btn == "left")
+            {
+                IntPtr fgHwnd = NativeMethods.GetForegroundWindow();
+                if (ShouldAutoFocusWindowBeforeClick(rootHwnd, fgHwnd))
+                {
+                    autoFocused = TryFocusRootWindowFast(rootHwnd);
+                    TrayLogger.Log(
+                        "CLICK_AUTO_FOCUS proc=" + (string.IsNullOrEmpty(targetProc) ? "?" : targetProc) +
+                        " ok=" + autoFocused);
+                }
+            }
+
             uint absFlags = NativeMethods.MOUSEEVENTF_ABSOLUTE | NativeMethods.MOUSEEVENTF_VIRTUALDESK;
-            int effectiveHoverMs = hoverBeforeClickMs > 0 ? Math.Min(hoverBeforeClickMs, 350) : 0;
+
+            // v12: Automatically apply 25ms hover-settle on Chromium/Electron windows when hoverBeforeClickMs <= 0
+            int effectiveHoverMs = hoverBeforeClickMs > 0
+                ? Math.Min(hoverBeforeClickMs, 350)
+                : (isElectronOrChromium ? 25 : 0);
 
             bool uipiBlocked;
             if (!MoveCursorSmoothToPhysical(physX, physY, effectiveHoverMs > 0, out uipiBlocked) && uipiBlocked)
@@ -1672,12 +1916,13 @@ namespace DeskDiveTray
 
             return string.Format(
                 CultureInfo.InvariantCulture,
-                "clicked ({0:0},{1:0}) {2}{3}{4}",
+                "clicked ({0:0},{1:0}) {2}{3}{4}{5}",
                 cx,
                 cy,
                 btn,
                 doubleClick ? " double" : "",
-                effectiveHoverMs > 0 ? (" hover=" + effectiveHoverMs + "ms") : "");
+                effectiveHoverMs > 0 ? (" hover=" + effectiveHoverMs + "ms") : "",
+                autoFocused ? " autofocus=1" : "");
         }
 
         public static string Drag(double x1, double y1, double x2, double y2)
@@ -6684,12 +6929,455 @@ namespace DeskDiveTray
                     return ListProcessesCompact(topN);
                 }
 
+                if (act == "clipboard_image_info" || act == "clipboard_image")
+                {
+                    return GetClipboardImageInfo();
+                }
+
+                if (act == "latest_screenshot" || act == "last_screenshot")
+                {
+                    return GetLatestScreenshot();
+                }
+
                 return "error: unknown_system_action: " + action;
             }
             catch (Exception ex)
             {
                 return "error: system_control: " + ex.Message;
             }
+        }
+
+        // Safe read-only STA probe for clipboard image presence & dimensions (ZERO text read!)
+        public static string GetClipboardImageInfo()
+        {
+            lock (ClipboardLock)
+            {
+                bool hasImage = false;
+                int width = 0;
+                int height = 0;
+                Exception err;
+
+                bool completed = RunOnStaWorker(delegate()
+                {
+                    for (int attempt = 0; attempt < 3; attempt++)
+                    {
+                        try
+                        {
+                            hasImage = System.Windows.Forms.Clipboard.ContainsImage();
+                            if (!hasImage)
+                            {
+                                return;
+                            }
+
+                            using (System.Drawing.Image img = System.Windows.Forms.Clipboard.GetImage())
+                            {
+                                if (img != null)
+                                {
+                                    width = img.Width;
+                                    height = img.Height;
+                                }
+                            }
+
+                            if ((width <= 0 || height <= 0) && System.Windows.Clipboard.ContainsImage())
+                            {
+                                BitmapSource bs = System.Windows.Clipboard.GetImage();
+                                if (bs != null)
+                                {
+                                    width = bs.PixelWidth;
+                                    height = bs.PixelHeight;
+                                }
+                            }
+                            return;
+                        }
+                        catch
+                        {
+                            if (attempt == 2) throw;
+                            Thread.Sleep(20);
+                        }
+                    }
+                }, 1200, out err);
+
+                if (!completed) return "error: clipboard_image_info: timeout";
+                if (err != null) return "error: clipboard_image_info: " + err.Message;
+                if (!hasImage) return "clipboard_image=false";
+                return string.Format(
+                    CultureInfo.InvariantCulture,
+                    "clipboard_image=true size={0}x{1}",
+                    width,
+                    height);
+            }
+        }
+
+        // Safe read-only newest PNG/JPG lookup in Pictures\Screenshots and OneDrive\Pictures\Screenshots
+        // Hardened against NTFS junctions/symlinks, secret directory escapes, and control/bidi spoofing
+        public static string GetLatestScreenshot()
+        {
+            try
+            {
+                var dirs = new List<string>(6);
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (!string.IsNullOrEmpty(userProfile))
+                {
+                    TryAddScreenshotDirCandidate(Path.Combine(userProfile, @"Pictures\Screenshots"), dirs, seen);
+                    TryAddScreenshotDirCandidate(Path.Combine(userProfile, @"OneDrive\Pictures\Screenshots"), dirs, seen);
+                }
+
+                string myPictures = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
+                if (!string.IsNullOrEmpty(myPictures))
+                {
+                    TryAddScreenshotDirCandidate(Path.Combine(myPictures, "Screenshots"), dirs, seen);
+                    TryAddScreenshotDirCandidate(Path.Combine(myPictures, "Снимки экрана"), dirs, seen);
+                }
+
+                string oneDrive = Environment.GetEnvironmentVariable("OneDrive");
+                if (!string.IsNullOrEmpty(oneDrive))
+                {
+                    TryAddScreenshotDirCandidate(Path.Combine(oneDrive, @"Pictures\Screenshots"), dirs, seen);
+                    TryAddScreenshotDirCandidate(Path.Combine(oneDrive, @"Рисунки\Screenshots"), dirs, seen);
+                }
+
+                string oneDriveConsumer = Environment.GetEnvironmentVariable("OneDriveConsumer");
+                if (!string.IsNullOrEmpty(oneDriveConsumer))
+                {
+                    TryAddScreenshotDirCandidate(Path.Combine(oneDriveConsumer, @"Pictures\Screenshots"), dirs, seen);
+                    TryAddScreenshotDirCandidate(Path.Combine(oneDriveConsumer, @"Рисунки\Screenshots"), dirs, seen);
+                }
+
+                var candidates = new List<ScreenshotFileCandidate>(64);
+                var seenCanonicalDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                for (int i = 0; i < dirs.Count; i++)
+                {
+                    string dir = dirs[i];
+                    if (!Directory.Exists(dir)) continue;
+
+                    string canonicalDir;
+                    string dirDeny;
+                    if (!TryValidateScreenshotDirectory(dir, out canonicalDir, out dirDeny))
+                    {
+                        continue;
+                    }
+                    if (!seenCanonicalDirs.Add(canonicalDir))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        var di = new DirectoryInfo(canonicalDir);
+                        foreach (FileInfo fi in di.EnumerateFiles())
+                        {
+                            try
+                            {
+                                string ext = fi.Extension;
+                                if (!IsAllowedScreenshotExtension(ext))
+                                {
+                                    continue;
+                                }
+
+                                var cand = new ScreenshotFileCandidate();
+                                cand.Info = fi;
+                                cand.CanonicalDir = canonicalDir;
+                                candidates.Add(cand);
+                            }
+                            catch { }
+                        }
+                    }
+                    catch { }
+                }
+
+                if (candidates.Count == 0)
+                {
+                    return "latest_screenshot: none";
+                }
+
+                // Sort newest-first so we validate full physical policy starting from the newest file
+                candidates.Sort(delegate(ScreenshotFileCandidate a, ScreenshotFileCandidate b)
+                {
+                    DateTime wa = DateTime.MinValue;
+                    DateTime wb = DateTime.MinValue;
+                    try { wa = a.Info.LastWriteTimeUtc; } catch { }
+                    try { wb = b.Info.LastWriteTimeUtc; } catch { }
+                    int cmp = wb.CompareTo(wa);
+                    if (cmp != 0) return cmp;
+
+                    DateTime ca = DateTime.MinValue;
+                    DateTime cb = DateTime.MinValue;
+                    try { ca = a.Info.CreationTimeUtc; } catch { }
+                    try { cb = b.Info.CreationTimeUtc; } catch { }
+                    return cb.CompareTo(ca);
+                });
+
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    ScreenshotFileCandidate cand = candidates[i];
+                    try
+                    {
+                        string canonicalFile;
+                        string fileDeny;
+                        if (!TryValidateScreenshotFile(cand.Info.FullName, cand.CanonicalDir, out canonicalFile, out fileDeny))
+                        {
+                            continue;
+                        }
+
+                        string safePath = SanitizeScreenshotPathForOutput(canonicalFile);
+                        if (string.IsNullOrEmpty(safePath))
+                        {
+                            continue;
+                        }
+
+                        DateTime bestWriteUtc = cand.Info.LastWriteTimeUtc;
+                        long bestLength = cand.Info.Length;
+                        double ageSec = (DateTime.UtcNow - bestWriteUtc).TotalSeconds;
+                        if (ageSec < 0.0) ageSec = 0.0;
+                        long ageSecRounded = (long)Math.Round(ageSec);
+                        long kb = bestLength > 0L ? Math.Max(1L, (bestLength + 512L) / 1024L) : 0L;
+
+                        return string.Format(
+                            CultureInfo.InvariantCulture,
+                            "latest_screenshot: {0} ({1}s ago, {2} KB)",
+                            safePath,
+                            ageSecRounded,
+                            kb);
+                    }
+                    catch { }
+                }
+
+                return "latest_screenshot: none";
+            }
+            catch (Exception ex)
+            {
+                return "error: latest_screenshot: " + ex.Message;
+            }
+        }
+
+        private static bool IsAllowedScreenshotExtension(string ext)
+        {
+            return string.Equals(ext, ".png", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(ext, ".jpg", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(ext, ".jpeg", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsPathJunctionOrSymlink(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return true;
+            string clean = path.Trim().Trim('"').TrimEnd('\\', '/');
+            if (clean.Length <= 2) return false;
+
+            try
+            {
+                uint attrs = NativeMethods.GetFileAttributesW(clean);
+                if (attrs == NativeMethods.INVALID_FILE_ATTRIBUTES)
+                {
+                    return false;
+                }
+                if ((attrs & NativeMethods.FILE_ATTRIBUTE_REPARSE_POINT) == 0u)
+                {
+                    return false;
+                }
+
+                WIN32_FIND_DATAW findData;
+                IntPtr hFind = FindFirstFileW(clean, out findData);
+                if (hFind == IntPtr.Zero || hFind == InvalidFindHandle)
+                {
+                    // Fail-closed when a reparse point tag cannot be inspected
+                    return true;
+                }
+                try
+                {
+                    uint tag = findData.dwReserved0;
+                    // Reject NTFS junctions (mount points) & symlinks while preserving OneDrive cloud placeholders
+                    return tag == IoReparseTagMountPoint || tag == IoReparseTagSymlink;
+                }
+                finally
+                {
+                    FindClose(hFind);
+                }
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private static bool HasJunctionOrSymlinkInHierarchy(string fullPath)
+        {
+            if (string.IsNullOrWhiteSpace(fullPath)) return true;
+            string cur = fullPath.Trim().Trim('"').Replace('/', '\\').TrimEnd('\\');
+            int guard = 0;
+            while (!string.IsNullOrEmpty(cur) && cur.Length > 3 && guard < 64)
+            {
+                guard++;
+                if (IsPathJunctionOrSymlink(cur))
+                {
+                    return true;
+                }
+                string parent = null;
+                try { parent = Path.GetDirectoryName(cur); }
+                catch { return true; }
+                if (string.IsNullOrEmpty(parent)) break;
+                string parentTrim = parent.TrimEnd('\\', '/');
+                if (string.Equals(parentTrim, cur, StringComparison.OrdinalIgnoreCase)) break;
+                cur = parentTrim;
+            }
+            return false;
+        }
+
+        private static bool IsSafeScreenshotsCanonicalDir(string canonicalDir)
+        {
+            if (string.IsNullOrWhiteSpace(canonicalDir)) return false;
+            string norm = canonicalDir.Replace('/', '\\').TrimEnd('\\').ToLowerInvariant();
+            if (norm.Length < 10) return false;
+            return norm.EndsWith(@"\pictures\screenshots", StringComparison.Ordinal) ||
+                   norm.EndsWith(@"\рисунки\screenshots", StringComparison.Ordinal) ||
+                   norm.EndsWith(@"\pictures\снимки экрана", StringComparison.Ordinal) ||
+                   norm.EndsWith(@"\рисунки\снимки экрана", StringComparison.Ordinal);
+        }
+
+        internal static bool TryValidateScreenshotDirectory(string rawDir, out string canonicalDir, out string denyReason)
+        {
+            canonicalDir = string.Empty;
+            denyReason = string.Empty;
+
+            if (string.IsNullOrWhiteSpace(rawDir))
+            {
+                denyReason = "empty_dir";
+                return false;
+            }
+            if (HasJunctionOrSymlinkInHierarchy(rawDir))
+            {
+                denyReason = "reparse_junction_or_symlink";
+                return false;
+            }
+            if (!SecurityPolicy.ValidateFilePathPolicy(rawDir, false, out canonicalDir, out denyReason))
+            {
+                return false;
+            }
+            if (HasJunctionOrSymlinkInHierarchy(canonicalDir))
+            {
+                canonicalDir = string.Empty;
+                denyReason = "canonical_reparse_junction_or_symlink";
+                return false;
+            }
+            if (!IsSafeScreenshotsCanonicalDir(canonicalDir))
+            {
+                canonicalDir = string.Empty;
+                denyReason = "outside_screenshots_dir";
+                return false;
+            }
+            return true;
+        }
+
+        internal static bool TryValidateScreenshotFile(string rawFilePath, string validatedCanonicalDir, out string canonicalFile, out string denyReason)
+        {
+            canonicalFile = string.Empty;
+            denyReason = string.Empty;
+
+            if (string.IsNullOrWhiteSpace(rawFilePath) || string.IsNullOrWhiteSpace(validatedCanonicalDir))
+            {
+                denyReason = "empty_file_or_dir";
+                return false;
+            }
+            if (HasJunctionOrSymlinkInHierarchy(rawFilePath))
+            {
+                denyReason = "file_reparse_junction_or_symlink";
+                return false;
+            }
+            if (!SecurityPolicy.ValidateFilePathPolicy(rawFilePath, false, out canonicalFile, out denyReason))
+            {
+                return false;
+            }
+            if (HasJunctionOrSymlinkInHierarchy(canonicalFile))
+            {
+                canonicalFile = string.Empty;
+                denyReason = "canonical_file_reparse_junction_or_symlink";
+                return false;
+            }
+
+            string ext = string.Empty;
+            try { ext = Path.GetExtension(canonicalFile) ?? string.Empty; } catch { }
+            if (!IsAllowedScreenshotExtension(ext))
+            {
+                canonicalFile = string.Empty;
+                denyReason = "disallowed_extension";
+                return false;
+            }
+
+            string normDir = validatedCanonicalDir.Replace('/', '\\').TrimEnd('\\') + "\\";
+            string normFile = canonicalFile.Replace('/', '\\');
+            if (!normFile.StartsWith(normDir, StringComparison.OrdinalIgnoreCase))
+            {
+                canonicalFile = string.Empty;
+                denyReason = "file_escaped_screenshots_dir";
+                return false;
+            }
+
+            string parentDir = string.Empty;
+            try { parentDir = Path.GetDirectoryName(normFile) ?? string.Empty; } catch { }
+            if (!IsSafeScreenshotsCanonicalDir(parentDir))
+            {
+                canonicalFile = string.Empty;
+                denyReason = "parent_outside_screenshots_dir";
+                return false;
+            }
+            return true;
+        }
+
+        internal static string SanitizeScreenshotPathForOutput(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return string.Empty;
+            var sb = new StringBuilder(path.Length);
+            for (int i = 0; i < path.Length; i++)
+            {
+                char c = path[i];
+                if (c < 0x20 || c == 0x7F || c == '\u0085' || c == '\u2028' || c == '\u2029')
+                {
+                    continue;
+                }
+                if ((c >= '\u200B' && c <= '\u200F') ||
+                    (c >= '\u202A' && c <= '\u202E') ||
+                    (c >= '\u2066' && c <= '\u2069') ||
+                    c == '\u061C' ||
+                    c == '\u00AD' ||
+                    c == '\u034F' ||
+                    c == '\u180E' ||
+                    c == '\u2060' ||
+                    c == '\uFEFF' ||
+                    c == '\uFFFC' ||
+                    c == '\uFFFD')
+                {
+                    continue;
+                }
+                UnicodeCategory cat = CharUnicodeInfo.GetUnicodeCategory(c);
+                if (cat == UnicodeCategory.Control ||
+                    cat == UnicodeCategory.Format ||
+                    cat == UnicodeCategory.LineSeparator ||
+                    cat == UnicodeCategory.ParagraphSeparator)
+                {
+                    continue;
+                }
+                sb.Append(c);
+            }
+            return sb.ToString().Trim();
+        }
+
+        private static void TryAddScreenshotDirCandidate(string rawDir, List<string> dirs, HashSet<string> seen)
+        {
+            if (string.IsNullOrWhiteSpace(rawDir)) return;
+            try
+            {
+                string trimmed = rawDir.Trim().Trim('"');
+                if (trimmed.Length == 0 || IsUncPath(trimmed)) return;
+                string full = Path.GetFullPath(trimmed).TrimEnd('\\', '/');
+                if (full.Length == 0 || IsUncPath(full)) return;
+                if (seen.Add(full))
+                {
+                    dirs.Add(full);
+                }
+            }
+            catch { }
         }
 
         private static bool TryControlMediaViaGsmtc(bool play)
@@ -8756,6 +9444,24 @@ namespace DeskDiveTray
             t.Start();
         }
 
+        private static void PruneCancelledStaItemsLocked()
+        {
+            int count = StaQueue.Count;
+            for (int i = 0; i < count; i++)
+            {
+                StaWorkItem queued = StaQueue.Dequeue();
+                if (queued == null) continue;
+                if (Interlocked.CompareExchange(ref queued.Cancelled, 0, 0) != 0)
+                {
+                    queued.Gate.SignalAndReleaseWorker();
+                }
+                else
+                {
+                    StaQueue.Enqueue(queued);
+                }
+            }
+        }
+
         private static void StaWorkerLoop()
         {
             while (true)
@@ -8763,9 +9469,17 @@ namespace DeskDiveTray
                 StaWorkItem item = null;
                 lock (StaWorkerLock)
                 {
-                    if (StaQueue.Count > 0)
+                    while (StaQueue.Count > 0)
                     {
-                        item = StaQueue.Dequeue();
+                        StaWorkItem candidate = StaQueue.Dequeue();
+                        if (candidate == null) continue;
+                        if (Interlocked.CompareExchange(ref candidate.Cancelled, 0, 0) != 0)
+                        {
+                            candidate.Gate.SignalAndReleaseWorker();
+                            continue;
+                        }
+                        item = candidate;
+                        break;
                     }
                 }
 
@@ -8777,7 +9491,7 @@ namespace DeskDiveTray
 
                 try
                 {
-                    if (item.Work != null)
+                    if (Interlocked.CompareExchange(ref item.Cancelled, 0, 0) == 0 && item.Work != null)
                     {
                         item.Work();
                     }
@@ -8796,12 +9510,25 @@ namespace DeskDiveTray
         private static bool RunOnStaWorker(Action work, int timeoutMs, out Exception error)
         {
             error = null;
+            int safeTimeoutMs = timeoutMs < 0 ? 0 : timeoutMs;
             var item = new StaWorkItem();
             item.Work = work;
             item.Gate = new TwoPartySignalGate();
+            item.Cancelled = 0;
 
             lock (StaWorkerLock)
             {
+                if (StaQueue.Count >= MaxStaQueueDepth)
+                {
+                    PruneCancelledStaItemsLocked();
+                }
+                if (StaQueue.Count >= MaxStaQueueDepth)
+                {
+                    error = new InvalidOperationException("sta_queue_full");
+                    item.Gate.SignalAndReleaseWorker();
+                    item.Gate.ReleaseCaller();
+                    return false;
+                }
                 EnsureStaWorkerStartedLocked();
                 StaQueue.Enqueue(item);
                 StaWakeEvent.Set();
@@ -8809,16 +9536,76 @@ namespace DeskDiveTray
 
             try
             {
-                bool ok = item.Gate.Wait(timeoutMs);
-                if (ok)
+                bool ok = item.Gate.Wait(safeTimeoutMs);
+                if (!ok)
                 {
-                    error = item.Error;
+                    Interlocked.Exchange(ref item.Cancelled, 1);
+                    return false;
                 }
-                return ok;
+                error = item.Error;
+                return true;
             }
             finally
             {
                 item.Gate.ReleaseCaller();
+            }
+        }
+
+        internal static bool TestStaTimeoutCancelsStaleWorkItem()
+        {
+            using (var blockerEntered = new ManualResetEventSlim(false))
+            using (var releaseBlocker = new ManualResetEventSlim(false))
+            {
+                int staleExecuted = 0;
+                int sentinelExecuted = 0;
+                bool blockerRan = false;
+
+                var holdThread = new Thread(delegate()
+                {
+                    Exception holdErr;
+                    blockerRan = RunOnStaWorker(delegate()
+                    {
+                        blockerEntered.Set();
+                        releaseBlocker.Wait(1500);
+                    }, 2000, out holdErr);
+                });
+                holdThread.IsBackground = true;
+                holdThread.Start();
+
+                try
+                {
+                    if (!blockerEntered.Wait(1000))
+                    {
+                        return false;
+                    }
+
+                    Exception staleErr;
+                    bool staleCompleted = RunOnStaWorker(delegate()
+                    {
+                        Interlocked.Increment(ref staleExecuted);
+                    }, 25, out staleErr);
+
+                    releaseBlocker.Set();
+                    holdThread.Join(1500);
+
+                    Exception sentinelErr;
+                    bool sentinelCompleted = RunOnStaWorker(delegate()
+                    {
+                        Interlocked.Increment(ref sentinelExecuted);
+                    }, 1000, out sentinelErr);
+
+                    return blockerRan &&
+                           !staleCompleted &&
+                           sentinelCompleted &&
+                           sentinelErr == null &&
+                           Interlocked.CompareExchange(ref sentinelExecuted, 0, 0) == 1 &&
+                           Interlocked.CompareExchange(ref staleExecuted, 0, 0) == 0;
+                }
+                finally
+                {
+                    try { releaseBlocker.Set(); } catch { }
+                    try { holdThread.Join(1500); } catch { }
+                }
             }
         }
 

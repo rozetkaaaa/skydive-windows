@@ -25,13 +25,13 @@ namespace DeskDiveTray
 
     internal sealed class LocalAsrSidecar : IDisposable
     {
-        public const string ExpectedSidecarSha256Hex = "5f8461e570ca7553b08cc4813d054a463d890bf9f167e91eb3ad31894dd2ef75"; // pinned to skydive_asr_sidecar.py; non-empty enforces strict hash
+        public const string ExpectedSidecarSha256Hex = "8c2315625a2b07702edf64a0fada5220ffa3ab348cb576c7b2c7cd0bf608bfac"; // pinned to skydive_asr_sidecar.py (66s / 2112000B PCM cap)
 
         private const int StartupHealthTimeoutMs = 18000;
         private const int TranscribeHardTimeoutMs = 4000;
         private const int ControlOpTimeoutMs = 1500;
         private const int MaxResponseLineBytes = 8192;
-        private const int MaxPcmBytes = 1920000; // 60s @ 16kHz mono s16le
+        internal const int MaxPcmBytes = 2112000; // 66s @ 16kHz mono s16le (matches WaveInRecorder 60s + 1.2s soft-cap grace + pre-roll)
         private const int DialogMaxWhisperPcmBytes = 76800; // 2.4s @ 16kHz mono s16le; longer dialog clips always escalate to gemini-transcribe-1
         private const int DialogMaxWhisperWavBytes = 76844; // 44-byte canonical WAV header + 2.4s PCM
         private const ulong RamThresholdForWhisperMb = 1400UL;

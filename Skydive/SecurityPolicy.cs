@@ -98,6 +98,7 @@ namespace DeskDiveTray
             {
                 "env",
                 ".env",
+                "auth.toml",
                 "credentials.toml",
                 "credentials",
                 "credentials.json",
@@ -323,8 +324,85 @@ namespace DeskDiveTray
 
         // Shell hard-block patterns (secret exfiltration)
         private static readonly Regex ShellSecretHardBlockRegex = new Regex(
-            @"(?i)(deskdive[\\/]+env\b|\.config[\\/]+deskdive|\.gemini[\\/]+config(?:[\\/]|$|\b)|\bconfig\.json\b|(?:^|[\\/\s""'])\.env(?:\.[a-z0-9_\-]+)?\b|\bcredentials\.(?:json|toml)\b|\.(?:pem|key|pfx|p12|kdbx|ppk|jks)\b|\.(?:git-credentials|netrc|npmrc|pypirc)\b|gemini_api_key|api_key\.dpapi|agent-desktop-apps\.json|\.ssh[\\/]+id_|[\\/]\.ssh(?:[\\/]|$)|\blogin\s+data\b|\bweb\s+data(?:-journal)?\b|\bsecure\s+preferences\b|\blocal\s+state\b|\bcookies(?:-journal)?\b|\btdata\b|microsoft[\\/]+protect|[\\/]+protect\b|cryptunprotectdata|protecteddata|key4\.db|logins\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.gnupg[\\/]|(?:get-childitem|gci|get-item|gi|dir|ls|get-content|gc|cat|type|set-location|sl|cd|chdir|push-location|pushd)\b[^\r\n|;]*?\benv\s*:|getenvironmentvariables?\s*\(|\bcmd(?:\.exe)?\b[^\r\n]*\s/[ck]\s+[""']?set\b)",
+            @"(?i)(deskdive[\\/]+env\b|\.config[\\/]+deskdive|\.gemini[\\/]+config(?:[\\/]|$|\b)|\bauth\.toml\b|\bconfig\.json\b|(?:^|[\\/\s""'])\.env(?:\.[a-z0-9_\-]+)?\b|\bcredentials\.(?:json|toml)\b|\.(?:pem|key|pfx|p12|kdbx|ppk|jks)\b|\.(?:git-credentials|netrc|npmrc|pypirc)\b|gemini_api_key|api_key\.dpapi|agent-desktop-apps\.json|\.ssh[\\/]+id_|[\\/]\.ssh(?:[\\/]|$)|\blogin\s+data\b|\bweb\s+data(?:-journal)?\b|\bsecure\s+preferences\b|\blocal\s+state\b|\bcookies(?:-journal)?\b|\btdata\b|microsoft[\\/]+protect|[\\/]+protect\b|cryptunprotectdata|protecteddata|key4\.db|logins\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.gnupg[\\/]|(?:get-childitem|gci|get-item|gi|dir|ls|get-content|gc|cat|type|set-location|sl|cd|chdir|push-location|pushd)\b[^\r\n|;]*?\benv\s*:|(?:^|[\s""'=:;(\[,|{])env\s*:|\benvironment\s*::|\bgetenvironmentvariables?\b|\bcmd(?:\.exe)?\b[^\r\n]*?[-/][ckr](?:\s*[""'(]*\s*|(?:\s|[""'(])[^\r\n]*?[&|(\s""'])set\b)",
             RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        // Non-env subset of ShellSecretHardBlockRegex (defense-in-depth inside IsSafeClipboardImageCheckShell)
+        private static readonly Regex ShellSecretHardBlockNonEnvRegex = new Regex(
+            @"(?i)(deskdive[\\/]+env\b|\.config[\\/]+deskdive|\.gemini[\\/]+config(?:[\\/]|$|\b)|\bauth\.toml\b|\bconfig\.json\b|(?:^|[\\/\s""'])\.env(?:\.[a-z0-9_\-]+)?\b|\bcredentials\.(?:json|toml)\b|\.(?:pem|key|pfx|p12|kdbx|ppk|jks)\b|\.(?:git-credentials|netrc|npmrc|pypirc)\b|gemini_api_key|api_key\.dpapi|agent-desktop-apps\.json|\.ssh[\\/]+id_|[\\/]\.ssh(?:[\\/]|$)|\blogin\s+data\b|\bweb\s+data(?:-journal)?\b|\bsecure\s+preferences\b|\blocal\s+state\b|\bcookies(?:-journal)?\b|\btdata\b|microsoft[\\/]+protect|[\\/]+protect\b|cryptunprotectdata|protecteddata|key4\.db|logins\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.gnupg[\\/]|(?:^|[\s""'=:;(\[,|{])env\s*:|\benvironment\s*::|\bgetenvironmentvariables?\b|\bcmd(?:\.exe)?\b[^\r\n]*?[-/][ckr](?:\s*[""'(]*\s*|(?:\s|[""'(])[^\r\n]*?[&|(\s""'])set\b)",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        // Shell hard-block patterns for clipboard text/data/image exfiltration
+        // (strictly NO Get-Clipboard/gcb/GetClipboardData/OpenClipboard/GetText/GetData/GetDataObject/GetFileDropList/GetContent/GetImage in ANY order or alias)
+        private static readonly Regex ShellClipboardExfilHardBlockRegex = new Regex(
+            @"(?i)(?:\bget-clipboard\b|\bgcb\b|\bgetclipboarddata\b|\bopenclipboard\b|\bgetdataobject\s*\(|\bgetfiledroplist\s*\(|::\s*(?:gettext|getdata|getdataobject|getfiledroplist|getcontent|getimage|getaudiostream)\b|\bclipboard\b.*?\b(?:gettext|getdata|getdataobject|getfiledroplist|getcontent|getimage|getaudiostream)\b|\b(?:gettext|getdata|getdataobject|getfiledroplist|getcontent|getimage|getaudiostream)\b.*?\bclipboard\b)",
+            RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled);
+
+        // Colon-less local CDP port 9222 detector in shell commands (e.g. -Port 9222, TcpClient('127.0.0.1', 9222), localhost 9222)
+        private static readonly Regex StandalonePort9222Regex = new Regex(
+            @"(?<![0-9])9222(?![0-9])",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        private static readonly Regex ColonlessCdpContextRegex = new Regex(
+            @"(?i)(?:[-/](?:local|remote)?port\b|\bport\s*[:=]\s*9222(?![0-9])|\b(?:127(?:\.\d{1,3}){3}|localhost|ip6-localhost|ip6-loopback|0\.0\.0\.0)\b|(?:^|[\s""'(\[,=])::1(?=$|[\s""')\],;/])|\b(?:tcpclient|udpclient|socket|sockets|connect|create_connection|test-netconnection|tnc|nc|ncat|netcat|telnet|socat|http|https|ws|wss|websocket|wscat|curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod|webclient|httpclient|chrome|chromium|msedge|edge|opera|brave|vivaldi|electron|antigravity|cdp|devtools|debugger|remote-debugging)\b)",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        // Safe read-only Add-Type for WinForms/WPF Clipboard assembly ONLY (no -TypeDefinition / -Path / C# compile)
+        private static readonly Regex SafeClipboardAddTypeStmtRegex = new Regex(
+            @"^(?i)Add-Type\s+-(?:AssemblyName|Assembly)\s+(?:System\.Windows\.Forms|PresentationCore|System\.Drawing|'(?:System\.Windows\.Forms|PresentationCore|System\.Drawing)'|""(?:System\.Windows\.Forms|PresentationCore|System\.Drawing)"")(?:\s*,\s*(?:System\.Windows\.Forms|PresentationCore|System\.Drawing|'(?:System\.Windows\.Forms|PresentationCore|System\.Drawing)'|""(?:System\.Windows\.Forms|PresentationCore|System\.Drawing)""))*$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        // Safe read-only Clipboard::ContainsImage() existence probe (strictly NO GetText/GetData/GetImage/Get-Clipboard)
+        private static readonly Regex SafeClipboardContainsImageStmtRegex = new Regex(
+            @"^(?i)(?:(?:Write-Output|Write-Host|echo)\s+)?(?:\(\s*)?(?:(?:'[A-Za-z0-9_=\-:\s]{0,40}'|""[A-Za-z0-9_=\-:\s]{0,40}"")\s*\+\s*)?\[(?:System\.)?Windows(?:\.Forms)?\.Clipboard\]\s*::\s*ContainsImage\s*\(\s*\)(?:\s*\))?(?:\s*\|\s*Out-String)?$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        // Safe read-only interpolated string containing ONLY $([...Clipboard]::ContainsImage())
+        private static readonly Regex SafeClipboardContainsImageInterpStmtRegex = new Regex(
+            @"^(?i)(?:(?:Write-Output|Write-Host|echo)\s+)?""[A-Za-z0-9_=\-:\s]{0,40}\$\(\s*\[(?:System\.)?Windows(?:\.Forms)?\.Clipboard\]\s*::\s*ContainsImage\s*\(\s*\)\s*\)[A-Za-z0-9_=\-:\s]{0,20}""(?:\s*\|\s*Out-String)?$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        // Safe screenshots directory patterns (strictly Pictures\Screenshots, Рисунки\Screenshots, or OneDrive variants; NO traversal/secrets)
+        private static readonly Regex SafeScreenshotsDirPathRegex = new Regex(
+            @"^(?i)(?:\$env:USERPROFILE\\(?:OneDrive(?: - [A-Za-z0-9_\u0400-\u04FF ]{1,32})?\\)?|\$env:OneDrive\\|%USERPROFILE%\\(?:OneDrive(?: - [A-Za-z0-9_\u0400-\u04FF ]{1,32})?\\)?|~\\(?:OneDrive(?: - [A-Za-z0-9_\u0400-\u04FF ]{1,32})?\\)?|\$HOME\\(?:OneDrive(?: - [A-Za-z0-9_\u0400-\u04FF ]{1,32})?\\)?|[A-Za-z]:\\Users\\[^\\/:*?""<>|\s][^\\/:*?""<>|]{0,80}\\(?:OneDrive(?: - [A-Za-z0-9_\u0400-\u04FF ]{1,32})?\\)?|(?:OneDrive\\)?)(?:Pictures|Рисунки)\\(?:Screenshots|Снимки экрана)(?:\\(?:\*|\*\.(?:png|jpg|jpeg|bmp|webp|gif)))?$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        private static readonly Regex SafeScreenshotsFilterPatternRegex = new Regex(
+            @"^[A-Za-z0-9_.*?,\-\s]{1,48}$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        private static readonly Regex SafeDigitsRegex = new Regex(
+            @"^\d{1,4}$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        private static readonly Regex SafeWhereLiteralRegex = new Regex(
+            @"^(?i)(?:\$true|\$false|\d{1,12}|'[A-Za-z0-9_.*?\-\\()|^$+]{1,48}'|""[A-Za-z0-9_.*?\-\\()|^$+]{1,48}""|\.[A-Za-z0-9]{1,8})$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        private static readonly HashSet<string> SafeScreenshotsListCmdlets = new HashSet<string>(
+            new string[] { "get-childitem", "gci", "dir", "ls" },
+            StringComparer.OrdinalIgnoreCase);
+
+        private static readonly HashSet<string> SafeScreenshotsProperties = new HashSet<string>(
+            new string[]
+            {
+                "Name", "FullName", "LastWriteTime", "LastWriteTimeUtc",
+                "CreationTime", "CreationTimeUtc", "Length", "Extension",
+                "BaseName", "DirectoryName", "PSIsContainer"
+            },
+            StringComparer.OrdinalIgnoreCase);
+
+        private static readonly HashSet<string> SafeErrorActionValues = new HashSet<string>(
+            new string[] { "SilentlyContinue", "Ignore", "Continue", "Stop" },
+            StringComparer.OrdinalIgnoreCase);
+
+        private static readonly HashSet<string> SafeWhereOperators = new HashSet<string>(
+            new string[]
+            {
+                "-eq", "-ne", "-gt", "-ge", "-lt", "-le",
+                "-like", "-notlike", "-match", "-notmatch", "-in", "-notin"
+            },
+            StringComparer.OrdinalIgnoreCase);
 
         // Shell high-risk patterns requiring 1-click inline confirmation
         private static readonly Regex ShellDownloadExecRegex = new Regex(
@@ -340,7 +418,7 @@ namespace DeskDiveTray
             RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled);
 
         private static readonly Regex ShellRecursiveForceDeleteRegex = new Regex(
-            @"(?i)\b(?:remove-item|rm|ri|del|erase|rd|rmdir)\b(?:(?=.*?(?:\s-r(?:ecurse)?\b|\s/s\b))(?=.*?(?:\s-fo(?:rce)?\b|\s/q\b))|(?=.*?(?:\s-rf\b|\s-fr\b)))",
+            @"(?i)\b(?:remove-item|rm|ri|del|erase|rd|rmdir)\b(?:(?=.*?(?:\s-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?\b|(?:\s|(?<=rd|rmdir|del|erase)|/[a-z])/s(?=$|[\s/""'])))(?=.*?(?:\s-fo(?:r(?:c(?:e)?)?)?\b|(?:\s|(?<=rd|rmdir|del|erase)|/[a-z])/q(?=$|[\s/""'])))|(?=.*?(?:\s-rf\b|\s-fr\b)))",
             RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled);
 
         static SecurityPolicy()
@@ -2662,6 +2740,14 @@ namespace DeskDiveTray
                 {
                     sb.Append('/');
                 }
+                else if (c == '\u2018' || c == '\u2019' || c == '\u201A' || c == '\u201B' || c == '\uFF07')
+                {
+                    sb.Append('\'');
+                }
+                else if (c == '\u201C' || c == '\u201D' || c == '\u201E' || c == '\u201F' || c == '\uFF02')
+                {
+                    sb.Append('"');
+                }
                 else if (char.IsWhiteSpace(c))
                 {
                     sb.Append(' ');
@@ -2798,6 +2884,1015 @@ namespace DeskDiveTray
                    target.StartsWith("https:", StringComparison.OrdinalIgnoreCase);
         }
 
+        public static bool IsSafeClipboardImageCheckShell(string command)
+        {
+            if (string.IsNullOrWhiteSpace(command)) return false;
+            if (command.Length > 2048) return false;
+
+            // Reject control chars, Unicode invisible/format chars, Unicode smart quotes, backtick obfuscation, scriptblocks, and shell operators
+            for (int i = 0; i < command.Length; i++)
+            {
+                char c = command[i];
+                if (c == '\0' || c == '`' || c == '{' || c == '}' || c == '&' || c == '<')
+                {
+                    return false;
+                }
+                if (IsUnicodeSmartQuote(c))
+                {
+                    return false;
+                }
+                if (c < 0x20 && c != '\t' && c != '\r' && c != '\n')
+                {
+                    return false;
+                }
+                if (c == 0x7F || c == '\u0085' || c == '\u2028' || c == '\u2029')
+                {
+                    return false;
+                }
+                if (IsBidiOrInvisibleFormatChar(c))
+                {
+                    return false;
+                }
+                if (c == '\u2010' || c == '\u2011' || c == '\u2012' || c == '\u2013' ||
+                    c == '\u2014' || c == '\u2015' || c == '\u2212' || c == '\uFE58' ||
+                    c == '\uFE63' || c == '\uFF0D' || c == '\uFF0F')
+                {
+                    return false;
+                }
+                UnicodeCategory cat = CharUnicodeInfo.GetUnicodeCategory(c);
+                if (cat == UnicodeCategory.Format ||
+                    cat == UnicodeCategory.LineSeparator ||
+                    cat == UnicodeCategory.ParagraphSeparator)
+                {
+                    return false;
+                }
+            }
+
+            if (command.IndexOf("..", StringComparison.Ordinal) >= 0 ||
+                command.IndexOf("${", StringComparison.Ordinal) >= 0)
+            {
+                return false;
+            }
+
+            if (!HasOnlySafeNullStderrRedirection(command))
+            {
+                return false;
+            }
+
+            string deobf = NormalizeShellCommandDeobf(command);
+            string unquotedDeobf = StripQuotesForFlagScan(deobf);
+
+            // Defense-in-depth: NEVER allow any secret, clipboard text/data/image exfil, CDP, browser flag, or high-risk pattern
+            if (ShellSecretHardBlockNonEnvRegex.IsMatch(command) ||
+                ShellSecretHardBlockNonEnvRegex.IsMatch(deobf) ||
+                ShellClipboardExfilHardBlockRegex.IsMatch(command) ||
+                ShellClipboardExfilHardBlockRegex.IsMatch(deobf) ||
+                IsBlockedCdpNavigationInput(command) ||
+                IsBlockedCdpNavigationInput(deobf) ||
+                IsBlockedColonlessCdpShell(command) ||
+                IsBlockedColonlessCdpShell(deobf) ||
+                IsBlockedColonlessCdpShell(unquotedDeobf) ||
+                ContainsDangerousBrowserFlag(command) ||
+                ContainsDangerousBrowserFlag(deobf) ||
+                ShellDownloadExecRegex.IsMatch(command) ||
+                ShellDownloadExecRegex.IsMatch(deobf) ||
+                ShellEncodedCommandRegex.IsMatch(command) ||
+                ShellEncodedCommandRegex.IsMatch(deobf) ||
+                ShellEncodedCommandRegex.IsMatch(unquotedDeobf) ||
+                ShellDestructiveOrPersistenceRegex.IsMatch(command) ||
+                ShellDestructiveOrPersistenceRegex.IsMatch(deobf) ||
+                ShellDestructiveOrPersistenceRegex.IsMatch(unquotedDeobf) ||
+                ShellRecursiveForceDeleteRegex.IsMatch(command) ||
+                ShellRecursiveForceDeleteRegex.IsMatch(deobf) ||
+                ShellRecursiveForceDeleteRegex.IsMatch(unquotedDeobf))
+            {
+                return false;
+            }
+
+            List<string> statements;
+            if (!TrySplitPowerShellStatements(command, out statements) || statements.Count == 0)
+            {
+                return false;
+            }
+
+            bool hasClipboardImageCheck = false;
+            bool hasScreenshotsList = false;
+
+            for (int i = 0; i < statements.Count; i++)
+            {
+                string stmt = statements[i].Trim();
+                if (stmt.Length == 0) continue;
+
+                if (IsSafeClipboardAddTypeStatement(stmt))
+                {
+                    continue;
+                }
+
+                if (IsSafeClipboardContainsImageStatement(stmt))
+                {
+                    hasClipboardImageCheck = true;
+                    continue;
+                }
+
+                if (stmt.IndexOf("$(", StringComparison.Ordinal) >= 0)
+                {
+                    return false;
+                }
+
+                if (IsSafeScreenshotsTestPathStatement(stmt))
+                {
+                    continue;
+                }
+
+                if (IsSafeScreenshotsListingStatement(stmt))
+                {
+                    hasScreenshotsList = true;
+                    continue;
+                }
+
+                return false;
+            }
+
+            return hasClipboardImageCheck || hasScreenshotsList;
+        }
+
+        private static bool HasOnlySafeNullStderrRedirection(string command)
+        {
+            if (string.IsNullOrEmpty(command)) return true;
+            int idx = command.IndexOf('>');
+            while (idx >= 0)
+            {
+                // Allow ONLY exact standalone "2>$null" (never file redirection "> path" or ">> path")
+                bool prefixOk = (idx >= 2 &&
+                    command[idx - 1] == '2' &&
+                    char.IsWhiteSpace(command[idx - 2]));
+                bool suffixOk = (idx + 6 <= command.Length &&
+                    string.Compare(command, idx + 1, "$null", 0, 5, StringComparison.OrdinalIgnoreCase) == 0 &&
+                    (idx + 6 == command.Length ||
+                     char.IsWhiteSpace(command[idx + 6]) ||
+                     command[idx + 6] == '|' ||
+                     command[idx + 6] == ';'));
+                if (!prefixOk || !suffixOk)
+                {
+                    return false;
+                }
+                idx = command.IndexOf('>', idx + 1);
+            }
+            return true;
+        }
+
+        private static bool TrySplitPowerShellStatements(string command, out List<string> statements)
+        {
+            statements = new List<string>();
+            if (string.IsNullOrEmpty(command)) return false;
+
+            var cur = new StringBuilder();
+            bool inQuote = false;
+            char quoteChar = '\0';
+
+            for (int i = 0; i < command.Length; i++)
+            {
+                char c = command[i];
+                if (inQuote)
+                {
+                    cur.Append(c);
+                    if (c == quoteChar)
+                    {
+                        inQuote = false;
+                    }
+                }
+                else
+                {
+                    if (c == '\'' || c == '"')
+                    {
+                        inQuote = true;
+                        quoteChar = c;
+                        cur.Append(c);
+                    }
+                    else if (c == ';' || c == '\r' || c == '\n')
+                    {
+                        string piece = cur.ToString().Trim();
+                        if (piece.Length > 0)
+                        {
+                            statements.Add(piece);
+                        }
+                        cur.Length = 0;
+                    }
+                    else
+                    {
+                        cur.Append(c);
+                    }
+                }
+            }
+
+            if (inQuote) return false;
+
+            string tail = cur.ToString().Trim();
+            if (tail.Length > 0)
+            {
+                statements.Add(tail);
+            }
+            return statements.Count > 0;
+        }
+
+        private static bool IsSafeClipboardAddTypeStatement(string stmt)
+        {
+            if (string.IsNullOrEmpty(stmt)) return false;
+            if (stmt.IndexOf("$(", StringComparison.Ordinal) >= 0) return false;
+            return SafeClipboardAddTypeStmtRegex.IsMatch(stmt);
+        }
+
+        private static bool IsSafeClipboardContainsImageStatement(string stmt)
+        {
+            if (string.IsNullOrEmpty(stmt)) return false;
+            if (SafeClipboardContainsImageStmtRegex.IsMatch(stmt))
+            {
+                return stmt.IndexOf("$(", StringComparison.Ordinal) < 0;
+            }
+            return SafeClipboardContainsImageInterpStmtRegex.IsMatch(stmt);
+        }
+
+        private static bool IsSafeScreenshotsTestPathStatement(string stmt)
+        {
+            if (string.IsNullOrEmpty(stmt)) return false;
+            if (stmt.IndexOf('|') >= 0) return false;
+
+            List<string> tokens;
+            if (!TryTokenizePowerShellStage(stmt, out tokens) || tokens.Count < 2)
+            {
+                return false;
+            }
+
+            if (!string.Equals(tokens[0], "Test-Path", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            int pathCount = 0;
+            for (int i = 1; i < tokens.Count; i++)
+            {
+                string tok = tokens[i];
+                if (string.Equals(tok, "2>$null", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string paramName;
+                string paramVal;
+                if (TrySplitPowerShellParamColon(tok, out paramName, out paramVal))
+                {
+                    if (string.Equals(paramName, "-Path", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(paramName, "-LiteralPath", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int added;
+                        if (!AreAllSafeScreenshotsDirectoryPaths(paramVal, out added)) return false;
+                        pathCount += added;
+                        continue;
+                    }
+                    return false;
+                }
+
+                if (tok.StartsWith("-", StringComparison.Ordinal))
+                {
+                    if (string.Equals(tok, "-Path", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(tok, "-LiteralPath", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (i + 1 >= tokens.Count) return false;
+                        i++;
+                        int added;
+                        if (!AreAllSafeScreenshotsDirectoryPaths(tokens[i], out added)) return false;
+                        pathCount += added;
+                        continue;
+                    }
+                    return false;
+                }
+
+                int posAdded;
+                if (!AreAllSafeScreenshotsDirectoryPaths(tok, out posAdded)) return false;
+                pathCount += posAdded;
+            }
+
+            return pathCount > 0;
+        }
+
+        private static bool IsSafeScreenshotsListingStatement(string stmt)
+        {
+            if (string.IsNullOrEmpty(stmt)) return false;
+
+            List<string> stages;
+            if (!TrySplitPowerShellPipeline(stmt, out stages) || stages.Count == 0 || stages.Count > 6)
+            {
+                return false;
+            }
+
+            if (!IsSafeScreenshotsListingStage(stages[0]))
+            {
+                return false;
+            }
+
+            for (int i = 1; i < stages.Count; i++)
+            {
+                if (!IsSafeScreenshotsPostStage(stages[i]))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool TrySplitPowerShellPipeline(string stmt, out List<string> stages)
+        {
+            stages = new List<string>();
+            if (string.IsNullOrEmpty(stmt)) return false;
+
+            var cur = new StringBuilder();
+            bool inQuote = false;
+            char quoteChar = '\0';
+
+            for (int i = 0; i < stmt.Length; i++)
+            {
+                char c = stmt[i];
+                if (inQuote)
+                {
+                    cur.Append(c);
+                    if (c == quoteChar)
+                    {
+                        inQuote = false;
+                    }
+                }
+                else
+                {
+                    if (c == '\'' || c == '"')
+                    {
+                        inQuote = true;
+                        quoteChar = c;
+                        cur.Append(c);
+                    }
+                    else if (c == '|')
+                    {
+                        string piece = cur.ToString().Trim();
+                        if (piece.Length == 0) return false;
+                        stages.Add(piece);
+                        cur.Length = 0;
+                    }
+                    else
+                    {
+                        cur.Append(c);
+                    }
+                }
+            }
+
+            if (inQuote) return false;
+
+            string tail = cur.ToString().Trim();
+            if (tail.Length == 0) return false;
+            stages.Add(tail);
+            return stages.Count > 0;
+        }
+
+        private static bool IsSafeScreenshotsListingStage(string stage)
+        {
+            List<string> tokens;
+            if (!TryTokenizePowerShellStage(stage, out tokens) || tokens.Count < 2)
+            {
+                return false;
+            }
+
+            if (!SafeScreenshotsListCmdlets.Contains(tokens[0]))
+            {
+                return false;
+            }
+
+            int pathCount = 0;
+            for (int i = 1; i < tokens.Count; i++)
+            {
+                string tok = tokens[i];
+                if (string.Equals(tok, "2>$null", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string paramName;
+                string paramVal;
+                if (TrySplitPowerShellParamColon(tok, out paramName, out paramVal))
+                {
+                    if (string.Equals(paramName, "-Path", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(paramName, "-LiteralPath", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int added;
+                        if (!AreAllSafeScreenshotsDirectoryPaths(paramVal, out added)) return false;
+                        pathCount += added;
+                        continue;
+                    }
+                    if (string.Equals(paramName, "-ErrorAction", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(paramName, "-EA", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string eaVal = UnquotePowerShellToken(paramVal);
+                        if (eaVal == null || !SafeErrorActionValues.Contains(eaVal)) return false;
+                        continue;
+                    }
+                    if (string.Equals(paramName, "-Filter", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(paramName, "-Include", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(paramName, "-Exclude", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!AreAllSafeScreenshotsFilterItems(paramVal)) return false;
+                        continue;
+                    }
+                    if (string.Equals(paramName, "-Depth", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string depthVal = UnquotePowerShellToken(paramVal);
+                        if (depthVal == null || !SafeDigitsRegex.IsMatch(depthVal)) return false;
+                        continue;
+                    }
+                    return false;
+                }
+
+                if (tok.StartsWith("-", StringComparison.Ordinal))
+                {
+                    if (string.Equals(tok, "-File", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(tok, "-Name", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    if (string.Equals(tok, "-Path", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(tok, "-LiteralPath", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (i + 1 >= tokens.Count) return false;
+                        i++;
+                        int added;
+                        if (!AreAllSafeScreenshotsDirectoryPaths(tokens[i], out added)) return false;
+                        pathCount += added;
+                        continue;
+                    }
+                    if (string.Equals(tok, "-ErrorAction", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(tok, "-EA", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (i + 1 >= tokens.Count) return false;
+                        i++;
+                        string eaVal = UnquotePowerShellToken(tokens[i]);
+                        if (eaVal == null || !SafeErrorActionValues.Contains(eaVal)) return false;
+                        continue;
+                    }
+                    if (string.Equals(tok, "-Filter", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(tok, "-Include", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(tok, "-Exclude", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (i + 1 >= tokens.Count) return false;
+                        i++;
+                        if (!AreAllSafeScreenshotsFilterItems(tokens[i])) return false;
+                        continue;
+                    }
+                    if (string.Equals(tok, "-Depth", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (i + 1 >= tokens.Count) return false;
+                        i++;
+                        string depthVal = UnquotePowerShellToken(tokens[i]);
+                        if (depthVal == null || !SafeDigitsRegex.IsMatch(depthVal)) return false;
+                        continue;
+                    }
+                    return false;
+                }
+
+                int posAdded;
+                if (!AreAllSafeScreenshotsDirectoryPaths(tok, out posAdded)) return false;
+                pathCount += posAdded;
+            }
+
+            return pathCount > 0;
+        }
+
+        private static bool IsSafeScreenshotsPostStage(string stage)
+        {
+            List<string> tokens;
+            if (!TryTokenizePowerShellStage(stage, out tokens) || tokens.Count == 0)
+            {
+                return false;
+            }
+
+            string cmd = tokens[0].ToLowerInvariant();
+
+            if (cmd == "sort-object" || cmd == "sort")
+            {
+                for (int i = 1; i < tokens.Count; i++)
+                {
+                    string tok = tokens[i];
+                    string pName;
+                    string pVal;
+                    if (TrySplitPowerShellParamColon(tok, out pName, out pVal))
+                    {
+                        if (string.Equals(pName, "-Property", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!AreAllSafeScreenshotsProperties(pVal)) return false;
+                            continue;
+                        }
+                        if (string.Equals(pName, "-Top", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(pName, "-Bottom", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string n = UnquotePowerShellToken(pVal);
+                            if (n == null || !SafeDigitsRegex.IsMatch(n)) return false;
+                            continue;
+                        }
+                        return false;
+                    }
+                    if (tok.StartsWith("-", StringComparison.Ordinal))
+                    {
+                        if (string.Equals(tok, "-Descending", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(tok, "-Desc", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(tok, "-Unique", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(tok, "-CaseSensitive", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        if (string.Equals(tok, "-Property", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (i + 1 >= tokens.Count) return false;
+                            i++;
+                            if (!AreAllSafeScreenshotsProperties(tokens[i])) return false;
+                            continue;
+                        }
+                        if (string.Equals(tok, "-Top", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(tok, "-Bottom", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (i + 1 >= tokens.Count) return false;
+                            i++;
+                            string n = UnquotePowerShellToken(tokens[i]);
+                            if (n == null || !SafeDigitsRegex.IsMatch(n)) return false;
+                            continue;
+                        }
+                        return false;
+                    }
+                    if (!AreAllSafeScreenshotsProperties(tok)) return false;
+                }
+                return true;
+            }
+
+            if (cmd == "select-object" || cmd == "select")
+            {
+                for (int i = 1; i < tokens.Count; i++)
+                {
+                    string tok = tokens[i];
+                    string pName;
+                    string pVal;
+                    if (TrySplitPowerShellParamColon(tok, out pName, out pVal))
+                    {
+                        if (string.Equals(pName, "-Property", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!AreAllSafeScreenshotsProperties(pVal)) return false;
+                            continue;
+                        }
+                        if (string.Equals(pName, "-ExpandProperty", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string prop = UnquotePowerShellToken(pVal);
+                            if (prop == null || !SafeScreenshotsProperties.Contains(prop)) return false;
+                            continue;
+                        }
+                        if (string.Equals(pName, "-First", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(pName, "-Last", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(pName, "-Skip", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(pName, "-SkipLast", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string n = UnquotePowerShellToken(pVal);
+                            if (n == null || !SafeDigitsRegex.IsMatch(n)) return false;
+                            continue;
+                        }
+                        return false;
+                    }
+                    if (tok.StartsWith("-", StringComparison.Ordinal))
+                    {
+                        if (string.Equals(tok, "-Unique", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        if (string.Equals(tok, "-Property", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (i + 1 >= tokens.Count) return false;
+                            i++;
+                            if (!AreAllSafeScreenshotsProperties(tokens[i])) return false;
+                            continue;
+                        }
+                        if (string.Equals(tok, "-ExpandProperty", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (i + 1 >= tokens.Count) return false;
+                            i++;
+                            string prop = UnquotePowerShellToken(tokens[i]);
+                            if (prop == null || !SafeScreenshotsProperties.Contains(prop)) return false;
+                            continue;
+                        }
+                        if (string.Equals(tok, "-First", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(tok, "-Last", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(tok, "-Skip", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(tok, "-SkipLast", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (i + 1 >= tokens.Count) return false;
+                            i++;
+                            string n = UnquotePowerShellToken(tokens[i]);
+                            if (n == null || !SafeDigitsRegex.IsMatch(n)) return false;
+                            continue;
+                        }
+                        return false;
+                    }
+                    if (!AreAllSafeScreenshotsProperties(tok)) return false;
+                }
+                return true;
+            }
+
+            if (cmd == "format-table" || cmd == "ft" || cmd == "format-list" || cmd == "fl")
+            {
+                for (int i = 1; i < tokens.Count; i++)
+                {
+                    string tok = tokens[i];
+                    string pName;
+                    string pVal;
+                    if (TrySplitPowerShellParamColon(tok, out pName, out pVal))
+                    {
+                        if (string.Equals(pName, "-Property", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!AreAllSafeScreenshotsProperties(pVal)) return false;
+                            continue;
+                        }
+                        return false;
+                    }
+                    if (tok.StartsWith("-", StringComparison.Ordinal))
+                    {
+                        if (string.Equals(tok, "-AutoSize", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(tok, "-Auto", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(tok, "-HideTableHeaders", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(tok, "-Wrap", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        if (string.Equals(tok, "-Property", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (i + 1 >= tokens.Count) return false;
+                            i++;
+                            if (!AreAllSafeScreenshotsProperties(tokens[i])) return false;
+                            continue;
+                        }
+                        return false;
+                    }
+                    if (!AreAllSafeScreenshotsProperties(tok)) return false;
+                }
+                return true;
+            }
+
+            if (cmd == "out-string")
+            {
+                for (int i = 1; i < tokens.Count; i++)
+                {
+                    string tok = tokens[i];
+                    string pName;
+                    string pVal;
+                    if (TrySplitPowerShellParamColon(tok, out pName, out pVal))
+                    {
+                        if (string.Equals(pName, "-Width", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string w = UnquotePowerShellToken(pVal);
+                            if (w == null || !SafeDigitsRegex.IsMatch(w)) return false;
+                            continue;
+                        }
+                        return false;
+                    }
+                    if (string.Equals(tok, "-Stream", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    if (string.Equals(tok, "-Width", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (i + 1 >= tokens.Count) return false;
+                        i++;
+                        string w = UnquotePowerShellToken(tokens[i]);
+                        if (w == null || !SafeDigitsRegex.IsMatch(w)) return false;
+                        continue;
+                    }
+                    return false;
+                }
+                return true;
+            }
+
+            if (cmd == "measure-object" || cmd == "measure")
+            {
+                for (int i = 1; i < tokens.Count; i++)
+                {
+                    string tok = tokens[i];
+                    if (string.Equals(tok, "-Sum", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(tok, "-Average", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(tok, "-Maximum", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(tok, "-Minimum", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    if (string.Equals(tok, "-Property", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (i + 1 >= tokens.Count) return false;
+                        i++;
+                        if (!AreAllSafeScreenshotsProperties(tokens[i])) return false;
+                        continue;
+                    }
+                    if (!tok.StartsWith("-", StringComparison.Ordinal) && AreAllSafeScreenshotsProperties(tok))
+                    {
+                        continue;
+                    }
+                    return false;
+                }
+                return true;
+            }
+
+            if (cmd == "convertto-json")
+            {
+                for (int i = 1; i < tokens.Count; i++)
+                {
+                    string tok = tokens[i];
+                    if (string.Equals(tok, "-Compress", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    if (string.Equals(tok, "-Depth", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (i + 1 >= tokens.Count) return false;
+                        i++;
+                        string d = UnquotePowerShellToken(tokens[i]);
+                        if (d == null || !SafeDigitsRegex.IsMatch(d)) return false;
+                        continue;
+                    }
+                    return false;
+                }
+                return true;
+            }
+
+            if (cmd == "where-object" || cmd == "where" || cmd == "?")
+            {
+                // Strictly comparison-statement syntax (NO scriptblocks): Where-Object [-Property] Prop -op Literal
+                int idx = 1;
+                if (idx < tokens.Count && string.Equals(tokens[idx], "-Property", StringComparison.OrdinalIgnoreCase))
+                {
+                    idx++;
+                }
+                if (idx + 3 != tokens.Count) return false;
+                string prop = UnquotePowerShellToken(tokens[idx]);
+                string op = tokens[idx + 1];
+                string val = tokens[idx + 2];
+                if (prop == null || !SafeScreenshotsProperties.Contains(prop)) return false;
+                if (!SafeWhereOperators.Contains(op)) return false;
+                return AreAllSafeWhereLiterals(val);
+            }
+
+            return false;
+        }
+
+        private static bool TryTokenizePowerShellStage(string stage, out List<string> tokens)
+        {
+            tokens = new List<string>();
+            if (string.IsNullOrWhiteSpace(stage)) return false;
+
+            var raw = new List<string>();
+            var cur = new StringBuilder();
+            bool inQuote = false;
+            char quoteChar = '\0';
+
+            for (int i = 0; i < stage.Length; i++)
+            {
+                char c = stage[i];
+                if (inQuote)
+                {
+                    cur.Append(c);
+                    if (c == quoteChar)
+                    {
+                        inQuote = false;
+                    }
+                }
+                else
+                {
+                    if (c == '\'' || c == '"')
+                    {
+                        inQuote = true;
+                        quoteChar = c;
+                        cur.Append(c);
+                    }
+                    else if (char.IsWhiteSpace(c))
+                    {
+                        if (cur.Length > 0)
+                        {
+                            raw.Add(cur.ToString());
+                            cur.Length = 0;
+                        }
+                    }
+                    else
+                    {
+                        cur.Append(c);
+                    }
+                }
+            }
+
+            if (inQuote) return false;
+            if (cur.Length > 0)
+            {
+                raw.Add(cur.ToString());
+            }
+            if (raw.Count == 0) return false;
+
+            // Merge comma-separated list continuations across whitespace (e.g. "a", "b" or "a" , "b" -> "a","b")
+            for (int i = 0; i < raw.Count; i++)
+            {
+                string tok = raw[i];
+                if (tokens.Count > 0 &&
+                    (EndsWithUnquotedComma(tokens[tokens.Count - 1]) || StartsWithUnquotedComma(tok)))
+                {
+                    tokens[tokens.Count - 1] = tokens[tokens.Count - 1] + tok;
+                }
+                else
+                {
+                    tokens.Add(tok);
+                }
+            }
+
+            return tokens.Count > 0;
+        }
+
+        private static bool EndsWithUnquotedComma(string tok)
+        {
+            if (string.IsNullOrEmpty(tok) || tok[tok.Length - 1] != ',') return false;
+            bool inQuote = false;
+            char quoteChar = '\0';
+            for (int i = 0; i < tok.Length - 1; i++)
+            {
+                char c = tok[i];
+                if (inQuote)
+                {
+                    if (c == quoteChar) inQuote = false;
+                }
+                else if (c == '\'' || c == '"')
+                {
+                    inQuote = true;
+                    quoteChar = c;
+                }
+            }
+            return !inQuote;
+        }
+
+        private static bool StartsWithUnquotedComma(string tok)
+        {
+            return !string.IsNullOrEmpty(tok) && tok[0] == ',';
+        }
+
+        private static bool TrySplitTopLevelCommas(string text, out List<string> items)
+        {
+            items = new List<string>();
+            if (string.IsNullOrWhiteSpace(text)) return false;
+
+            var cur = new StringBuilder();
+            bool inQuote = false;
+            char quoteChar = '\0';
+
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (inQuote)
+                {
+                    cur.Append(c);
+                    if (c == quoteChar) inQuote = false;
+                }
+                else
+                {
+                    if (c == '\'' || c == '"')
+                    {
+                        inQuote = true;
+                        quoteChar = c;
+                        cur.Append(c);
+                    }
+                    else if (c == ',')
+                    {
+                        string part = cur.ToString().Trim();
+                        if (part.Length == 0) return false;
+                        items.Add(part);
+                        cur.Length = 0;
+                    }
+                    else
+                    {
+                        cur.Append(c);
+                    }
+                }
+            }
+
+            if (inQuote) return false;
+
+            string tail = cur.ToString().Trim();
+            if (tail.Length == 0) return false;
+            items.Add(tail);
+            return items.Count > 0;
+        }
+
+        private static bool TrySplitPowerShellParamColon(string tok, out string paramName, out string paramVal)
+        {
+            paramName = string.Empty;
+            paramVal = string.Empty;
+            if (string.IsNullOrEmpty(tok) || tok[0] != '-') return false;
+
+            int colonIdx = tok.IndexOf(':');
+            if (colonIdx <= 1 || colonIdx + 1 >= tok.Length) return false;
+
+            for (int i = 1; i < colonIdx; i++)
+            {
+                if (!IsAsciiLetter(tok[i])) return false;
+            }
+
+            paramName = tok.Substring(0, colonIdx);
+            paramVal = tok.Substring(colonIdx + 1);
+            return true;
+        }
+
+        private static string UnquotePowerShellToken(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            string s = raw.Trim();
+            if (s.Length >= 2 &&
+                ((s[0] == '"' && s[s.Length - 1] == '"') ||
+                 (s[0] == '\'' && s[s.Length - 1] == '\'')))
+            {
+                s = s.Substring(1, s.Length - 2);
+            }
+            if (s.IndexOf('"') >= 0 || s.IndexOf('\'') >= 0)
+            {
+                return null;
+            }
+            return s.Trim();
+        }
+
+        private static bool IsSafeScreenshotsDirectoryPath(string rawPath)
+        {
+            string unquoted = UnquotePowerShellToken(rawPath);
+            if (string.IsNullOrWhiteSpace(unquoted)) return false;
+            if (unquoted.IndexOf("..", StringComparison.Ordinal) >= 0) return false;
+            if (IsUncOrDevicePath(unquoted)) return false;
+
+            string norm = unquoted.Replace('/', '\\').TrimEnd('\\');
+            if (norm.Length == 0) return false;
+            if (norm.IndexOf(@"\\", StringComparison.Ordinal) >= 0) return false;
+
+            return SafeScreenshotsDirPathRegex.IsMatch(norm);
+        }
+
+        private static bool AreAllSafeScreenshotsDirectoryPaths(string rawList, out int count)
+        {
+            count = 0;
+            List<string> items;
+            if (!TrySplitTopLevelCommas(rawList, out items)) return false;
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (!IsSafeScreenshotsDirectoryPath(items[i])) return false;
+                count++;
+            }
+            return count > 0;
+        }
+
+        private static bool AreAllSafeScreenshotsProperties(string rawList)
+        {
+            List<string> items;
+            if (!TrySplitTopLevelCommas(rawList, out items)) return false;
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                string prop = UnquotePowerShellToken(items[i]);
+                if (prop == null || !SafeScreenshotsProperties.Contains(prop)) return false;
+            }
+            return true;
+        }
+
+        private static bool AreAllSafeScreenshotsFilterItems(string rawList)
+        {
+            List<string> items;
+            if (!TrySplitTopLevelCommas(rawList, out items)) return false;
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                string pat = UnquotePowerShellToken(items[i]);
+                if (string.IsNullOrEmpty(pat)) return false;
+                if (pat.IndexOf("..", StringComparison.Ordinal) >= 0 ||
+                    pat.IndexOf('\\') >= 0 ||
+                    pat.IndexOf('/') >= 0 ||
+                    pat.IndexOf(':') >= 0)
+                {
+                    return false;
+                }
+                if (!SafeScreenshotsFilterPatternRegex.IsMatch(pat)) return false;
+            }
+            return true;
+        }
+
+        private static bool AreAllSafeWhereLiterals(string rawList)
+        {
+            List<string> items;
+            if (!TrySplitTopLevelCommas(rawList, out items)) return false;
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                string lit = items[i].Trim();
+                if (!SafeWhereLiteralRegex.IsMatch(lit)) return false;
+            }
+            return true;
+        }
+
         public static bool CheckShellCommandPolicy(
             string command,
             out bool requiresConfirmation,
@@ -2812,20 +3907,34 @@ namespace DeskDiveTray
                 return false;
             }
 
-            // Create de-obfuscated view (strip PowerShell backtick escapes & invisible format chars; normalize Unicode dashes & fullwidth slash)
+            // Create de-obfuscated view (strip PowerShell backtick escapes & invisible format chars; normalize Unicode dashes, smart quotes, & fullwidth slash)
             string deobf = NormalizeShellCommandDeobf(command);
+            string unquotedDeobf = StripQuotesForFlagScan(deobf);
 
-            // 1. Hard block: secret file / credential / API key exfiltration (NEVER allowed, no confirm)
-            if (ShellSecretHardBlockRegex.IsMatch(command) || ShellSecretHardBlockRegex.IsMatch(deobf))
+            // 0. Explicitly allow strictly validated read-only clipboard image existence probe & Pictures\Screenshots (or Рисунки\Screenshots) listing
+            //    (keeps 100% of existing secret/env:/Get-Clipboard/auth.toml/CDP/:9222/high-risk blocks intact)
+            if (IsSafeClipboardImageCheckShell(command))
+            {
+                return true;
+            }
+
+            // 1. Hard block: secret file / credential / API key / clipboard exfiltration (NEVER allowed, no confirm)
+            if (ShellSecretHardBlockRegex.IsMatch(command) ||
+                ShellSecretHardBlockRegex.IsMatch(deobf) ||
+                ShellClipboardExfilHardBlockRegex.IsMatch(command) ||
+                ShellClipboardExfilHardBlockRegex.IsMatch(deobf))
             {
                 requiresConfirmation = false;
                 denyReason = "blocked_secret_access_in_shell";
                 return false;
             }
 
-            // 1b. Hard block: local CDP :9222 access or dangerous browser/Electron debug flags in shell commands
+            // 1b. Hard block: local CDP :9222 (colon or colon-less) access or dangerous browser/Electron debug flags in shell commands
             if (IsBlockedCdpNavigationInput(command) ||
                 IsBlockedCdpNavigationInput(deobf) ||
+                IsBlockedColonlessCdpShell(command) ||
+                IsBlockedColonlessCdpShell(deobf) ||
+                IsBlockedColonlessCdpShell(unquotedDeobf) ||
                 ContainsDangerousBrowserFlag(command) ||
                 ContainsDangerousBrowserFlag(deobf))
             {
@@ -2835,35 +3944,91 @@ namespace DeskDiveTray
             }
 
             // 2. High-risk destructive / persistence / download-exec / encoded commands -> require 1-click confirm
-            if (ShellDownloadExecRegex.IsMatch(command) || ShellDownloadExecRegex.IsMatch(deobf))
+            if (ShellDownloadExecRegex.IsMatch(command) ||
+                ShellDownloadExecRegex.IsMatch(deobf))
             {
                 requiresConfirmation = true;
                 denyReason = "confirm_required_download_exec";
                 return false;
             }
 
-            if (ShellEncodedCommandRegex.IsMatch(command) || ShellEncodedCommandRegex.IsMatch(deobf))
+            if (ShellEncodedCommandRegex.IsMatch(command) ||
+                ShellEncodedCommandRegex.IsMatch(deobf) ||
+                ShellEncodedCommandRegex.IsMatch(unquotedDeobf))
             {
                 requiresConfirmation = true;
                 denyReason = "confirm_required_encoded_command";
                 return false;
             }
 
-            if (ShellDestructiveOrPersistenceRegex.IsMatch(command) || ShellDestructiveOrPersistenceRegex.IsMatch(deobf))
+            if (ShellDestructiveOrPersistenceRegex.IsMatch(command) ||
+                ShellDestructiveOrPersistenceRegex.IsMatch(deobf) ||
+                ShellDestructiveOrPersistenceRegex.IsMatch(unquotedDeobf))
             {
                 requiresConfirmation = true;
                 denyReason = "confirm_required_destructive_or_persistence";
                 return false;
             }
 
-            if (ShellRecursiveForceDeleteRegex.IsMatch(command) || ShellRecursiveForceDeleteRegex.IsMatch(deobf))
+            if (ShellRecursiveForceDeleteRegex.IsMatch(command) ||
+                ShellRecursiveForceDeleteRegex.IsMatch(deobf) ||
+                ShellRecursiveForceDeleteRegex.IsMatch(unquotedDeobf))
             {
                 requiresConfirmation = true;
                 denyReason = "confirm_required_recursive_force_delete";
                 return false;
             }
 
+            // 3. Hard block Unicode smart-quote smuggling (PowerShell lexer treats \u2018..\u201F / \uFF02 / \uFF07 as string delimiters)
+            if (ContainsUnicodeSmartQuote(command))
+            {
+                requiresConfirmation = false;
+                denyReason = "blocked_unicode_smart_quote_in_shell";
+                return false;
+            }
+
             return true;
+        }
+
+        private static bool IsUnicodeSmartQuote(char c)
+        {
+            return (c >= '\u2018' && c <= '\u201F') || c == '\uFF02' || c == '\uFF07';
+        }
+
+        private static bool ContainsUnicodeSmartQuote(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (IsUnicodeSmartQuote(text[i])) return true;
+            }
+            return false;
+        }
+
+        private static bool IsBlockedColonlessCdpShell(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            if (!StandalonePort9222Regex.IsMatch(raw)) return false;
+            return ColonlessCdpContextRegex.IsMatch(raw);
+        }
+
+        private static string StripQuotesForFlagScan(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return string.Empty;
+            var sb = new StringBuilder(text.Length);
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c == '\'' || c == '"' || c == ',' || c == '(' || c == ')')
+                {
+                    sb.Append(' ');
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            return sb.ToString();
         }
 
         private static string NormalizeShellCommandDeobf(string command)
@@ -2890,6 +4055,14 @@ namespace DeskDiveTray
                 else if (c == '\uFF0F')
                 {
                     sb.Append('/');
+                }
+                else if (c == '\u2018' || c == '\u2019' || c == '\u201A' || c == '\u201B' || c == '\uFF07')
+                {
+                    sb.Append('\'');
+                }
+                else if (c == '\u201C' || c == '\u201D' || c == '\u201E' || c == '\u201F' || c == '\uFF02')
+                {
+                    sb.Append('"');
                 }
                 else
                 {

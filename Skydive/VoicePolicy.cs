@@ -754,7 +754,8 @@ namespace DeskDiveTray
             "abort"
         };
 
-        // v11 Spoken credential / secret hint phrases & stems (never log spoken passwords/PINs/CVV)
+        // v11/v12 Spoken credential / secret hint phrases & stems (never log spoken passwords/PINs/CVV;
+        // strictly word-start / standalone bounded so normal words like "параллельный", "турбо-рой", "промпт" never trigger)
         private static readonly string[] SpokenCredentialStems = new string[]
         {
             "парол",
@@ -781,6 +782,258 @@ namespace DeskDiveTray
             "секретному коду",
             "секретное слово",
             "секретного слова"
+        };
+
+        // v12 Semantic incomplete Russian/EN clause endings (dangling connectors, prepositions, relative pronouns)
+        private static readonly HashSet<string> IncompleteTrailingSingleTokens = BuildNormalizedSet(new string[]
+        {
+            // Russian conjunctions & subordinating connectors
+            "и",
+            "а",
+            "но",
+            "или",
+            "либо",
+            "что",
+            "чтобы",
+            "чтоб",
+            "если",
+            "потому",
+            "поэтому",
+            "зато",
+            "хотя",
+            "будто",
+            "например",
+            // Russian relative pronouns
+            "который",
+            "которая",
+            "которое",
+            "которые",
+            "которого",
+            "которой",
+            "которому",
+            "которую",
+            "которым",
+            "которых",
+            "которыми",
+            // Russian prepositions
+            "на",
+            "в",
+            "во",
+            "к",
+            "ко",
+            "с",
+            "со",
+            "по",
+            "про",
+            "для",
+            "о",
+            "об",
+            "обо",
+            "от",
+            "до",
+            "из",
+            "у",
+            "при",
+            "без",
+            "под",
+            "над",
+            "перед",
+            "между",
+            "через",
+            "вместо",
+            "кроме",
+            "ради",
+            "среди",
+            "возле",
+            "около",
+            // English dangling connectors & prepositions
+            "and",
+            "or",
+            "but",
+            "because",
+            "with",
+            "about",
+            "from",
+            "into",
+            "which",
+            "for",
+            "to",
+            "whether"
+        });
+
+        private static readonly string[] IncompleteTrailingMultiWordPhrases = new string[]
+        {
+            "потому что",
+            "то есть",
+            "о том",
+            "о том что",
+            "о том чтобы",
+            "сделал ли он",
+            "сделала ли она",
+            "сделали ли они",
+            "сделал ли",
+            "сделала ли",
+            "сделали ли",
+            "research на",
+            "ресерч на",
+            "то есть агент",
+            "то есть агенты",
+            "то есть он",
+            "то есть она",
+            "то есть они",
+            "то есть ты",
+            "то есть мы",
+            "то есть это",
+            "так как",
+            "так что",
+            "для того чтобы",
+            "для того чтоб",
+            "для того",
+            "из за",
+            "из за того",
+            "из за того что",
+            "при том что",
+            "несмотря на",
+            "несмотря на то что",
+            "а именно",
+            "как будто",
+            "как только",
+            "прежде чем",
+            "после того как",
+            "перед тем как",
+            "вместо того чтобы",
+            "чтобы он",
+            "чтобы она",
+            "чтобы они",
+            "чтобы ты",
+            "чтобы мы",
+            "чтобы я",
+            "если он",
+            "если она",
+            "если они",
+            "если ты",
+            "если мы",
+            "если я",
+            "если это"
+        };
+
+        // Tokens in IncompleteTrailingSingleTokens that validly end a complete question when punctuated with '?'
+        private static readonly HashSet<string> CompleteQuestionTrailingTokens = BuildNormalizedSet(new string[]
+        {
+            "что",
+            "а",
+            "который",
+            "которая",
+            "которое",
+            "которые",
+            "которого",
+            "которой",
+            "которому",
+            "которую",
+            "которым",
+            "которых",
+            "которыми",
+            "for",
+            "to",
+            "about",
+            "with",
+            "from",
+            "which"
+        });
+
+        private static readonly HashSet<string> CrispCompleteStandaloneCommands = BuildNormalizedSet(new string[]
+        {
+            "стоп",
+            "стой",
+            "пауза",
+            "паузу",
+            "отправляй",
+            "отправь",
+            "отмена",
+            "отмени",
+            "хватит",
+            "да",
+            "нет",
+            "ок",
+            "окей",
+            "ладно",
+            "хорошо",
+            "готово",
+            "дальше",
+            "назад",
+            "вверх",
+            "вниз",
+            "выше",
+            "ниже",
+            "медленнее",
+            "быстрее",
+            "продолжай",
+            "продолжи",
+            "stop",
+            "pause",
+            "send",
+            "cancel",
+            "yes",
+            "no",
+            "ok",
+            "okay"
+        });
+
+        // v12 Explicit dictation-hold phrases (keep dictating, do NOT press Enter/Send yet)
+        private static readonly string[] DictationHoldPhrases = new string[]
+        {
+            "сейчас я тебе диктую",
+            "сейчас тебе диктую",
+            "я тебе диктую",
+            "тебе диктую",
+            "я диктую",
+            "я еще диктую",
+            "сейчас диктую",
+            "диктую тебе",
+            "не отправляй",
+            "пока не отправляй",
+            "не отправляй пока",
+            "не отправлять",
+            "пока не отправлять",
+            "не надо отправлять",
+            "не спеши отправлять",
+            "без отправки",
+            "не отсылай",
+            "пока не отсылай",
+            "не отсылать",
+            "как только скажу отправляй",
+            "как только скажу отправь",
+            "когда скажу отправляй",
+            "когда скажу отправь",
+            "как скажу отправляй",
+            "как скажу отправь",
+            "не нажимай enter",
+            "не нажимай на enter",
+            "не нажимай энтер",
+            "не нажимай на энтер",
+            "не жми enter",
+            "не жми энтер",
+            "без enter",
+            "без энтера",
+            "додиктую",
+            "еще не додиктовал",
+            "еще не додиктовала",
+            "я не додиктовал",
+            "я не додиктовала",
+            "не додиктовал",
+            "не додиктовала",
+            "дай додиктовать",
+            "я еще не закончил",
+            "я еще не закончила",
+            "еще не закончил диктовать",
+            "еще не закончила диктовать",
+            "не закончил диктовать",
+            "не закончила диктовать",
+            "don t send",
+            "do not send",
+            "dont send",
+            "don t press enter",
+            "do not press enter"
         };
 
         // v11 Casual off-topic room conversation / anecdote markers (filtered during active task barge-in)
@@ -1128,7 +1381,14 @@ namespace DeskDiveTray
         {
             if (string.IsNullOrWhiteSpace(transcript)) return false;
 
-            string lower = transcript.ToLowerInvariant().Replace('ё', 'е');
+            string lower = transcript.ToLowerInvariant()
+                .Replace('ё', 'е')
+                .Replace('\u2010', '-')
+                .Replace('\u2011', '-')
+                .Replace('\u2012', '-')
+                .Replace('\u2013', '-')
+                .Replace('\u2014', '-');
+
             for (int i = 0; i < SpokenCredentialStems.Length; i++)
             {
                 if (ContainsStemAtWordStart(lower, SpokenCredentialStems[i]))
@@ -1143,6 +1403,105 @@ namespace DeskDiveTray
             }
 
             return false;
+        }
+
+        public static bool IsIncompleteRussianClause(string transcript)
+        {
+            if (string.IsNullOrWhiteSpace(transcript)) return false;
+
+            string trimmed = transcript.Trim();
+            if (trimmed.Length == 0) return false;
+
+            string withoutTags = AnyBracketedTagRegex.Replace(trimmed, " ").Trim();
+            if (withoutTags.Length == 0) return false;
+
+            // Crisp standalone stop/cancel commands MUST never be held as incomplete
+            if (IsStopCommand(withoutTags) || IsPureCancellationNotSteering(withoutTags))
+            {
+                return false;
+            }
+
+            string trimmedForPunct = withoutTags.TrimEnd(' ', '"', '\'', '«', '»', '`', ')', ']');
+            if (trimmedForPunct.Length == 0) return false;
+
+            bool endsWithEllipsis =
+                trimmedForPunct.EndsWith("...", StringComparison.Ordinal) ||
+                trimmedForPunct.EndsWith("\u2026", StringComparison.Ordinal);
+            bool endsWithQuestion =
+                trimmedForPunct.EndsWith("?", StringComparison.Ordinal) ||
+                trimmedForPunct.EndsWith("?!", StringComparison.Ordinal) ||
+                trimmedForPunct.EndsWith("!?", StringComparison.Ordinal);
+
+            string norm = NormalizePhrase(withoutTags);
+            if (norm.Length == 0) return false;
+
+            string commandNorm = norm;
+            string wakeStripped;
+            if (TryStripWakeWord(withoutTags, out wakeStripped) && wakeStripped.Length > 0)
+            {
+                string strippedNorm = NormalizePhrase(wakeStripped);
+                if (strippedNorm.Length > 0)
+                {
+                    commandNorm = strippedNorm;
+                }
+            }
+
+            if (CrispCompleteStandaloneCommands.Contains(norm) ||
+                CrispCompleteStandaloneCommands.Contains(commandNorm))
+            {
+                return false;
+            }
+
+            if (endsWithEllipsis)
+            {
+                return CountSpeechLetters(withoutTags) >= 2;
+            }
+
+            for (int i = 0; i < IncompleteTrailingMultiWordPhrases.Length; i++)
+            {
+                string phrase = IncompleteTrailingMultiWordPhrases[i];
+                if (endsWithQuestion &&
+                    (phrase.StartsWith("то есть", StringComparison.Ordinal) ||
+                     phrase.IndexOf(" ли ", StringComparison.Ordinal) >= 0))
+                {
+                    continue;
+                }
+                if (EndsWithNormalizedPhrase(norm, phrase))
+                {
+                    return true;
+                }
+            }
+
+            int lastSpace = norm.LastIndexOf(' ');
+            string lastWord = (lastSpace >= 0) ? norm.Substring(lastSpace + 1) : norm;
+            if (lastWord.Length == 0) return false;
+
+            if (endsWithQuestion)
+            {
+                if (lastSpace < 0 || CompleteQuestionTrailingTokens.Contains(lastWord))
+                {
+                    return false;
+                }
+            }
+
+            return IncompleteTrailingSingleTokens.Contains(lastWord);
+        }
+
+        public static bool IsDictationHoldCommand(string transcript)
+        {
+            if (string.IsNullOrWhiteSpace(transcript)) return false;
+
+            string norm = NormalizePhrase(transcript);
+            if (norm.Length == 0) return false;
+
+            return ContainsAnyStandalonePhrase(norm, DictationHoldPhrases);
+        }
+
+        private static bool EndsWithNormalizedPhrase(string norm, string phrase)
+        {
+            if (norm.Length < phrase.Length) return false;
+            if (!norm.EndsWith(phrase, StringComparison.Ordinal)) return false;
+            return norm.Length == phrase.Length || norm[norm.Length - phrase.Length - 1] == ' ';
         }
 
         internal static bool IsLikelyRoomSideChatter(string transcript)

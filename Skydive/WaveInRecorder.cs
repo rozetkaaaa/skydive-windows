@@ -137,10 +137,15 @@ namespace DeskDiveTray
         private const int DialogShortSpeechSilenceChunks = 22;          // 1100ms active-dialog natural-pause tail
         private const int StreamingDialogShortSpeechSilenceChunks = 20; // 1000ms active-dialog tail when StreamingAsrActive (bridges natural pauses)
         private const int DialogLongSpeechSilenceChunks = 25;           // 1250ms active-dialog tail for longer phrases
+        internal const int DialogVeryLongSpeechSilenceChunks = 32;      // 1600ms active-dialog tail for long dictation (voicedMs >= 5000)
         private const int LongSpeechDurationMs = 1800;
+        private const int VeryLongSpeechVoicedMs = 5000;
         private const int NoSpeechTimeoutChunks = 190;                  // 9.5s no-speech auto-cancel (single-shot mode only)
-        private const int MaxChunks = 400;                              // 20s hard safety cap per utterance (utteranceChunks only)
-        private const int MaxPcmBytes = BytesPerSecond * 32;            // Accommodates full 20s utterance + pre-roll
+        internal const int MaxUtteranceChunksV12 = 1200;                // 60s continuous uncut dictation (v12)
+        private const int MaxChunks = MaxUtteranceChunksV12;            // 60s soft safety cap per utterance (utteranceChunks only)
+        internal const int SoftCapGraceChunks = 24;                     // +1200ms soft-boundary grace when actively voiced at MaxChunks
+        private const int SoftCapSilenceBoundaryChunks = 3;             // 150ms natural breath/silence boundary during soft-cap grace (>100ms plosive closure)
+        private const int MaxPcmBytes = BytesPerSecond * 66;            // Accommodates full 60s utterance + 1.2s soft-cap grace + pre-roll
         private const int ContinuousPreSpeechKeepBytes = BytesPerMs * 400; // Keep 400ms rolling pre-roll in continuous mode
         private const int ContinuousPreSpeechCompactAt = BytesPerSecond * 2;
         private const double LevelChangeDeadband = 0.025;               // 0 LevelChanged events/sec in silence
@@ -531,7 +536,7 @@ namespace DeskDiveTray
             minVoicedMs = ContinuousMinVoicedMsHard;
         }
 
-        private int GetAdaptiveSilenceTailChunks(int speechDurationMs)
+        private int GetAdaptiveSilenceTailChunks(int speechDurationMs, int voicedMs)
         {
             if (FastBargeInMode)
             {
@@ -541,6 +546,10 @@ namespace DeskDiveTray
             }
             if (_dialogActiveMode)
             {
+                if (voicedMs >= VeryLongSpeechVoicedMs)
+                {
+                    return DialogVeryLongSpeechSilenceChunks;
+                }
                 int dialogShortTail = _streamingAsrActive
                     ? StreamingDialogShortSpeechSilenceChunks
                     : DialogShortSpeechSilenceChunks;
@@ -554,6 +563,19 @@ namespace DeskDiveTray
             return (speechDurationMs <= LongSpeechDurationMs)
                 ? idleShortTail
                 : LongSpeechSilenceChunks;
+        }
+
+        internal static bool ShouldFinalizeAtUtteranceCap(int utteranceChunks, int silentAfterSpeechChunks)
+        {
+            if (utteranceChunks < MaxChunks)
+            {
+                return false;
+            }
+            if (utteranceChunks >= (MaxChunks + SoftCapGraceChunks))
+            {
+                return true;
+            }
+            return silentAfterSpeechChunks >= SoftCapSilenceBoundaryChunks;
         }
 
         private static string QueryWaveInDeviceName(IntPtr hWaveIn)
@@ -997,7 +1019,8 @@ namespace DeskDiveTray
                                         int speechDurationMs = (speechStartByte >= 0 && speechEndByte > speechStartByte)
                                             ? ((speechEndByte - speechStartByte) / BytesPerMs)
                                             : (utteranceChunks * ChunkMs);
-                                        int requiredSilenceChunks = GetAdaptiveSilenceTailChunks(speechDurationMs);
+                                        int voicedMs = activeSpeechChunks * ChunkMs;
+                                        int requiredSilenceChunks = GetAdaptiveSilenceTailChunks(speechDurationMs, voicedMs);
                                         lastTailMs = requiredSilenceChunks * ChunkMs;
 
                                         if (silentAfterSpeech >= requiredSilenceChunks)
@@ -1111,9 +1134,18 @@ namespace DeskDiveTray
                                 else if (smoothedLevel > 1.0) smoothedLevel = 1.0;
                                 EmitLevelIfChanged(smoothedLevel, ref lastEmittedLevel);
 
-                                if (hadSpeech && utteranceChunks >= MaxChunks)
+                                if (hadSpeech && ShouldFinalizeAtUtteranceCap(utteranceChunks, silentAfterSpeech))
                                 {
+                                    bool softBoundary = silentAfterSpeech >= SoftCapSilenceBoundaryChunks;
                                     lastTailMs = silentAfterSpeech * ChunkMs;
+                                    TrayLogger.Log(string.Format(
+                                        CultureInfo.InvariantCulture,
+                                        "MIC_CAP_FINALIZE reason={0} utt_chunks={1} max_chunks={2} grace_used={3} tail_ms={4}",
+                                        softBoundary ? "soft_boundary" : "hard_cap",
+                                        utteranceChunks,
+                                        MaxChunks,
+                                        utteranceChunks - MaxChunks,
+                                        lastTailMs));
                                     if (_continuousMode)
                                     {
                                         if (speechActiveLocal)

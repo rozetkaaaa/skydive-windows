@@ -42,8 +42,8 @@ import onnxruntime as ort
 SAMPLE_RATE = 16000
 VAD_WINDOW_SAMPLES = 512
 VAD_CONTEXT_SAMPLES = 64
-MAX_PCM_BYTES = 1920000          # 60s @ 16kHz mono s16le
-MAX_PCM_B64_CHARS = 2600000
+MAX_PCM_BYTES = 2112000          # 66s @ 16kHz mono s16le (matches WaveInRecorder 60s + 1.2s grace + pre-roll)
+MAX_PCM_B64_CHARS = 2900000
 MAX_OUT_LINE_BYTES = 8192
 ALLOWED_MODELS = ("auto", "base", "tiny")
 

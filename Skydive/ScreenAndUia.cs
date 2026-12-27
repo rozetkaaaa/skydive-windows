@@ -43,6 +43,7 @@ namespace DeskDiveTray
         private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000u;
 
         private const long ProcCacheTtlMs = 5000L;
+        internal const ulong WindowListCacheTtlMs = 1500UL;
         private const long TaskbarCacheTtlMs = 30000L;
         private const long SlowOrBlindUiaCacheTtlMs = 180000L;
         private const long ChromiumWakeCacheTtlMs = 60000L;
@@ -58,10 +59,16 @@ namespace DeskDiveTray
         private const int BfsMaxSiblingsPerNode = 40;
         private const int RichMarksJpegMaxWidth = 1280;
         private const long RichMarksJpegQuality = 68L;
+        internal const int FollowUpJpegMaxWidth = 1080;
+        internal const long FollowUpJpegQuality = 72L;
         private const int LowMarksJpegMaxWidth = 1440;
         private const long LowMarksJpegQuality = 72L;
         private const int RichMarksThreshold = 10;
         private const int GridMarksThreshold = 8;
+        private const int CompactFollowUpMaxSummaryMarks = 48;
+        private const int CompactFollowUpMaxTopChromeMarks = 6;
+        private const int CompactFollowUpMaxLabelChars = 28;
+        private const int CompactFollowUpMaxValueChars = 20;
 
         internal static int CurrentRichJpegMaxWidth
         {
@@ -385,10 +392,18 @@ namespace DeskDiveTray
 
         private static readonly int CurrentProcessId = GetCurrentProcessIdSafe();
 
+        private static readonly object WindowListCacheLock = new object();
+        private static string _windowListCacheValue = null;
+        private static long _windowListCacheTimeMs = -60000L;
+        private static IntPtr _windowListCacheFgHwnd = IntPtr.Zero;
+        private static int _windowListCacheGen;
+
         private static readonly object TaskbarCacheLock = new object();
         private static string _taskbarCacheValue = null;
         private static long _taskbarCacheTimeMs = -60000L;
         private static CaptureViewport _taskbarCacheViewport;
+        private static IntPtr _taskbarCacheFgHwnd = IntPtr.Zero;
+        private static int _taskbarCacheGen;
         private static int _taskbarBgRefreshActive;
 
         private static readonly object SlowOrBlindCacheLock = new object();
@@ -1244,13 +1259,27 @@ namespace DeskDiveTray
             return a.Left == b.Left && a.Top == b.Top && a.Width == b.Width && a.Height == b.Height;
         }
 
-        public static void InvalidateCaches()
+        internal static void InvalidateWindowListCache()
         {
+            lock (WindowListCacheLock)
+            {
+                _windowListCacheGen++;
+                _windowListCacheValue = null;
+                _windowListCacheTimeMs = -60000L;
+                _windowListCacheFgHwnd = IntPtr.Zero;
+            }
             lock (TaskbarCacheLock)
             {
+                _taskbarCacheGen++;
                 _taskbarCacheValue = null;
                 _taskbarCacheTimeMs = -60000L;
+                _taskbarCacheFgHwnd = IntPtr.Zero;
             }
+        }
+
+        public static void InvalidateCaches()
+        {
+            InvalidateWindowListCache();
             lock (SlowOrBlindCacheLock)
             {
                 SlowOrBlindUiaCache.Clear();
@@ -1314,6 +1343,7 @@ namespace DeskDiveTray
                 _lastExternalHwnd = IntPtr.Zero;
                 _desktopActiveUntilMs = untilMs;
             }
+            InvalidateWindowListCache();
             TrayLogger.Log("DESKTOP_ACTIVE_MARKED guard_ms=" + DesktopActiveGuardMs);
         }
 
@@ -1694,6 +1724,47 @@ namespace DeskDiveTray
             out byte[] tinyGrayThumb,
             out bool drewGrid)
         {
+            return CaptureScreenAndInspect(
+                defaultMaxWidth,
+                defaultQuality,
+                lowUiaMaxWidth,
+                lowUiaQuality,
+                maxItems,
+                uiaTimeoutMs,
+                targetHwnd,
+                cancel,
+                false,
+                out imageBase64,
+                out physW,
+                out physH,
+                out uiSummary,
+                out marks,
+                out uiaItemCount,
+                out ocrItemCount,
+                out tinyGrayThumb,
+                out drewGrid);
+        }
+
+        public static string CaptureScreenAndInspect(
+            int defaultMaxWidth,
+            long defaultQuality,
+            int lowUiaMaxWidth,
+            long lowUiaQuality,
+            int maxItems,
+            int uiaTimeoutMs,
+            IntPtr targetHwnd,
+            CancellationToken cancel,
+            bool isFollowUpStep,
+            out string imageBase64,
+            out int physW,
+            out int physH,
+            out string uiSummary,
+            out List<UiMark> marks,
+            out int uiaItemCount,
+            out int ocrItemCount,
+            out byte[] tinyGrayThumb,
+            out bool drewGrid)
+        {
             imageBase64 = "";
             physW = 1920;
             physH = 1080;
@@ -1870,27 +1941,42 @@ namespace DeskDiveTray
                 }
 
                 marks = MergeAndPublishMarks(uiaAnchors, ocrAnchors, physW, physH);
-                uiSummary = FormatCombinedUiSummary(
-                    procName,
-                    winTitle,
-                    uiaItemCount,
-                    ocrItemCount,
-                    uiaElapsedMs,
-                    ocrElapsedMs,
-                    blindCached,
-                    marks);
+                uiSummary = isFollowUpStep
+                    ? FormatCompactUiSummary(procName, winTitle, marks)
+                    : FormatCombinedUiSummary(
+                        procName,
+                        winTitle,
+                        uiaItemCount,
+                        ocrItemCount,
+                        uiaElapsedMs,
+                        ocrElapsedMs,
+                        blindCached,
+                        marks);
 
-                // Separate fast JPEG resize ONLY for Gemini:
-                // marks >= 10 -> 1280px q=68; marks < 10 -> 1440px q=72; cyan grid ONLY when marks < 8
+                // Separate fast JPEG resize ONLY for LLM:
+                // Step 1: marks >= 10 -> 1280px q=68; marks < 10 -> 1440px q=72; cyan grid ONLY when marks < 8
+                // Follow-up steps with richMarks >= 10 -> 1080px q=72 (~40% fewer tokens, ~617ms faster)
                 bool richMarks = (marks.Count >= RichMarksThreshold);
                 drewGrid = (marks.Count < GridMarksThreshold);
 
-                int requestedRichW = (defaultMaxWidth <= 0 || defaultMaxWidth == 768)
-                    ? RichMarksJpegMaxWidth
-                    : Math.Min(defaultMaxWidth, RichMarksJpegMaxWidth);
-                long requestedRichQ = (defaultQuality <= 0L || defaultQuality == 58L)
-                    ? RichMarksJpegQuality
-                    : Math.Min(ClampLong(defaultQuality, 10L, 100L), RichMarksJpegQuality);
+                int requestedRichW;
+                long requestedRichQ;
+                if (isFollowUpStep && richMarks)
+                {
+                    requestedRichW = (defaultMaxWidth <= 0 || defaultMaxWidth == 768)
+                        ? FollowUpJpegMaxWidth
+                        : Math.Min(defaultMaxWidth, FollowUpJpegMaxWidth);
+                    requestedRichQ = FollowUpJpegQuality;
+                }
+                else
+                {
+                    requestedRichW = (defaultMaxWidth <= 0 || defaultMaxWidth == 768)
+                        ? RichMarksJpegMaxWidth
+                        : Math.Min(defaultMaxWidth, RichMarksJpegMaxWidth);
+                    requestedRichQ = (defaultQuality <= 0L || defaultQuality == 58L)
+                        ? RichMarksJpegQuality
+                        : Math.Min(ClampLong(defaultQuality, 10L, 100L), RichMarksJpegQuality);
+                }
                 int requestedLowW = (lowUiaMaxWidth <= 0 || lowUiaMaxWidth == 960)
                     ? LowMarksJpegMaxWidth
                     : Math.Min(lowUiaMaxWidth, LowMarksJpegMaxWidth);
@@ -1905,10 +1991,11 @@ namespace DeskDiveTray
                 int targetJpegW = Math.Min(capturedBmp.Width, finalMaxW);
                 int targetJpegH = (int)Math.Round((double)targetJpegW * (double)physH / (double)physW);
                 if (targetJpegH < 1) targetJpegH = 1;
-                if (richMarks && targetJpegH > RichMarksJpegMaxWidth)
+                int richCapH = isFollowUpStep ? FollowUpJpegMaxWidth : RichMarksJpegMaxWidth;
+                if (richMarks && targetJpegH > richCapH)
                 {
-                    double hScale = (double)RichMarksJpegMaxWidth / (double)targetJpegH;
-                    targetJpegH = RichMarksJpegMaxWidth;
+                    double hScale = (double)richCapH / (double)targetJpegH;
+                    targetJpegH = richCapH;
                     targetJpegW = Math.Max(1, (int)Math.Round(targetJpegW * hScale));
                 }
 
@@ -1930,14 +2017,15 @@ namespace DeskDiveTray
                 totalSw.Stop();
                 return string.Format(
                     CultureInfo.InvariantCulture,
-                    "ok ms={0} uia={1} ocr={2} marks={3} grid={4} w={5} q={6}",
+                    "ok ms={0} uia={1} ocr={2} marks={3} grid={4} w={5} q={6}{7}",
                     totalSw.ElapsedMilliseconds,
                     uiaItemCount,
                     ocrItemCount,
                     marks.Count,
                     drewGrid ? 1 : 0,
                     targetJpegW,
-                    finalQuality);
+                    finalQuality,
+                    isFollowUpStep ? " followup=1" : "");
             }
             catch (Exception ex)
             {
@@ -4271,21 +4359,59 @@ namespace DeskDiveTray
             public int ZOrder;
         }
 
-        public static string ListVisibleWindowsSummary()
+        private static IntPtr ResolveEffectiveForegroundForCache()
         {
             IntPtr fg = NativeMethods.GetForegroundWindow();
-            IntPtr effectiveFg = fg;
-            if (effectiveFg == IntPtr.Zero || IsOwnProcessWindow(effectiveFg))
+            if (fg == IntPtr.Zero || IsOwnProcessWindow(fg))
             {
                 IntPtr saved = LastExternalHwnd;
                 if (saved != IntPtr.Zero && NativeMethods.IsWindowVisible(saved))
                 {
-                    effectiveFg = saved;
+                    return saved;
                 }
+            }
+            return fg;
+        }
+
+        public static string ListVisibleWindowsSummary()
+        {
+            IntPtr effectiveFg = ResolveEffectiveForegroundForCache();
+            long nowMs = UptimeClock.ElapsedMilliseconds;
+            int startGen;
+
+            lock (WindowListCacheLock)
+            {
+                if (_windowListCacheValue != null &&
+                    _windowListCacheFgHwnd == effectiveFg &&
+                    nowMs >= _windowListCacheTimeMs &&
+                    (ulong)(nowMs - _windowListCacheTimeMs) <= WindowListCacheTtlMs)
+                {
+                    return _windowListCacheValue;
+                }
+                if (_windowListCacheFgHwnd != effectiveFg)
+                {
+                    _windowListCacheValue = null;
+                    _windowListCacheTimeMs = -60000L;
+                    _windowListCacheFgHwnd = IntPtr.Zero;
+                }
+                startGen = _windowListCacheGen;
             }
 
             List<VisibleWindowEntry> entries = CollectVisibleWindowEntries(effectiveFg, 60, true);
-            if (entries.Count == 0) return "(no visible windows)";
+            if (entries.Count == 0)
+            {
+                const string noWindows = "(no visible windows)";
+                lock (WindowListCacheLock)
+                {
+                    if (_windowListCacheGen == startGen)
+                    {
+                        _windowListCacheValue = noWindows;
+                        _windowListCacheTimeMs = UptimeClock.ElapsedMilliseconds;
+                        _windowListCacheFgHwnd = effectiveFg;
+                    }
+                }
+                return noWindows;
+            }
 
             // Sort [MAIN] strictly BEFORE [POPUP], preserving Z-order within each bucket
             entries.Sort(delegate(VisibleWindowEntry a, VisibleWindowEntry b)
@@ -4321,7 +4447,20 @@ namespace DeskDiveTray
                 }
             }
 
-            if (selected.Count == 0) return "(no visible windows)";
+            if (selected.Count == 0)
+            {
+                const string noSelected = "(no visible windows)";
+                lock (WindowListCacheLock)
+                {
+                    if (_windowListCacheGen == startGen)
+                    {
+                        _windowListCacheValue = noSelected;
+                        _windowListCacheTimeMs = UptimeClock.ElapsedMilliseconds;
+                        _windowListCacheFgHwnd = effectiveFg;
+                    }
+                }
+                return noSelected;
+            }
 
             StringBuilder sb = new StringBuilder(selected.Count * 84);
             for (int i = 0; i < selected.Count; i++)
@@ -4360,7 +4499,17 @@ namespace DeskDiveTray
                 if (e.IsElevated) sb.Append(" [ADMIN/UIPI]");
             }
 
-            return sb.ToString();
+            string summary = sb.ToString();
+            lock (WindowListCacheLock)
+            {
+                if (_windowListCacheGen == startGen)
+                {
+                    _windowListCacheValue = summary;
+                    _windowListCacheTimeMs = UptimeClock.ElapsedMilliseconds;
+                    _windowListCacheFgHwnd = effectiveFg;
+                }
+            }
+            return summary;
         }
 
         public static string GetOpenAppNamesCompact(int maxChars)
@@ -4521,23 +4670,34 @@ namespace DeskDiveTray
         public static string TryGetCachedTaskbarSummary()
         {
             CaptureViewport vp = GetLastCaptureViewport();
+            IntPtr effectiveFg = ResolveEffectiveForegroundForCache();
             long nowMs = UptimeClock.ElapsedMilliseconds;
+            int startGen;
             lock (TaskbarCacheLock)
             {
                 if (_taskbarCacheValue != null &&
+                    _taskbarCacheFgHwnd == effectiveFg &&
+                    nowMs >= _taskbarCacheTimeMs &&
                     (nowMs - _taskbarCacheTimeMs) <= TaskbarCacheTtlMs &&
                     ViewportsEqual(_taskbarCacheViewport, vp))
                 {
                     return _taskbarCacheValue;
                 }
+                if (_taskbarCacheFgHwnd != effectiveFg)
+                {
+                    _taskbarCacheValue = null;
+                    _taskbarCacheTimeMs = -60000L;
+                    _taskbarCacheFgHwnd = IntPtr.Zero;
+                }
+                startGen = _taskbarCacheGen;
             }
 
             // Kick off a single non-blocking refresh on SkydiveTaskbarUiaWorker so the next call hits cache
-            TriggerBackgroundTaskbarRefresh(vp);
+            TriggerBackgroundTaskbarRefresh(vp, effectiveFg, startGen);
             return null;
         }
 
-        private static void TriggerBackgroundTaskbarRefresh(CaptureViewport vp)
+        private static void TriggerBackgroundTaskbarRefresh(CaptureViewport vp, IntPtr effectiveFg, int startGen)
         {
             if (Interlocked.CompareExchange(ref _taskbarBgRefreshActive, 1, 0) != 0)
             {
@@ -4565,9 +4725,13 @@ namespace DeskDiveTray
                         {
                             lock (TaskbarCacheLock)
                             {
-                                _taskbarCacheValue = summary;
-                                _taskbarCacheTimeMs = UptimeClock.ElapsedMilliseconds;
-                                _taskbarCacheViewport = vp;
+                                if (_taskbarCacheGen == startGen)
+                                {
+                                    _taskbarCacheValue = summary;
+                                    _taskbarCacheTimeMs = UptimeClock.ElapsedMilliseconds;
+                                    _taskbarCacheViewport = vp;
+                                    _taskbarCacheFgHwnd = effectiveFg;
+                                }
                             }
                         }
                     }
@@ -4586,15 +4750,26 @@ namespace DeskDiveTray
         public static string GetTaskbarAppsSummary(int timeoutMs)
         {
             CaptureViewport vp = GetLastCaptureViewport();
+            IntPtr effectiveFg = ResolveEffectiveForegroundForCache();
             long nowMs = UptimeClock.ElapsedMilliseconds;
+            int startGen;
             lock (TaskbarCacheLock)
             {
                 if (_taskbarCacheValue != null &&
+                    _taskbarCacheFgHwnd == effectiveFg &&
+                    nowMs >= _taskbarCacheTimeMs &&
                     (nowMs - _taskbarCacheTimeMs) <= TaskbarCacheTtlMs &&
                     ViewportsEqual(_taskbarCacheViewport, vp))
                 {
                     return _taskbarCacheValue;
                 }
+                if (_taskbarCacheFgHwnd != effectiveFg)
+                {
+                    _taskbarCacheValue = null;
+                    _taskbarCacheTimeMs = -60000L;
+                    _taskbarCacheFgHwnd = IntPtr.Zero;
+                }
+                startGen = _taskbarCacheGen;
             }
 
             if (timeoutMs <= 0) timeoutMs = 250;
@@ -4630,9 +4805,13 @@ namespace DeskDiveTray
 
             lock (TaskbarCacheLock)
             {
-                _taskbarCacheValue = summary;
-                _taskbarCacheTimeMs = UptimeClock.ElapsedMilliseconds;
-                _taskbarCacheViewport = vp;
+                if (_taskbarCacheGen == startGen)
+                {
+                    _taskbarCacheValue = summary;
+                    _taskbarCacheTimeMs = UptimeClock.ElapsedMilliseconds;
+                    _taskbarCacheViewport = vp;
+                    _taskbarCacheFgHwnd = effectiveFg;
+                }
             }
 
             return summary;
@@ -9009,6 +9188,231 @@ namespace DeskDiveTray
             }
 
             return sb.ToString();
+        }
+
+        internal static string FormatCompactUiSummary(
+            string procName,
+            string winTitle,
+            List<UiMark> marks)
+        {
+            int totalCount = (marks != null) ? marks.Count : 0;
+            string headerProc = SanitizeInline(procName, 36);
+            if (string.IsNullOrEmpty(headerProc))
+            {
+                headerProc = SanitizeInline(winTitle, 32);
+            }
+            if (string.IsNullOrEmpty(headerProc))
+            {
+                headerProc = "unknown";
+            }
+
+            if (totalCount == 0)
+            {
+                return "FG: " + headerProc + " (0)\n(no anchors — use [0..1000] grid or zoom_region)";
+            }
+
+            bool[] keep = null;
+            int keptCount = totalCount;
+            if (totalCount > CompactFollowUpMaxSummaryMarks)
+            {
+                keep = new bool[totalCount];
+                keptCount = 0;
+
+                // Pass 1: Always preserve interactive input/form controls and bottom-zone controls (Y1000 >= 780)
+                for (int i = 0; i < totalCount && keptCount < CompactFollowUpMaxSummaryMarks; i++)
+                {
+                    UiMark m = marks[i];
+                    if (m == null) continue;
+                    if (m.Y1000 >= BottomZoneMinY1000 || IsCompactPriorityControlMark(m))
+                    {
+                        keep[i] = true;
+                        keptCount++;
+                    }
+                }
+
+                // Pass 2: Reserve up to CompactFollowUpMaxTopChromeMarks for top-bar navigation/tabs
+                int topChromeKept = 0;
+                for (int i = 0; i < totalCount; i++)
+                {
+                    if (keep[i] && marks[i] != null && marks[i].Y1000 < BodyContentMinY1000)
+                    {
+                        topChromeKept++;
+                    }
+                }
+                for (int i = 0; i < totalCount && keptCount < CompactFollowUpMaxSummaryMarks && topChromeKept < CompactFollowUpMaxTopChromeMarks; i++)
+                {
+                    if (keep[i]) continue;
+                    UiMark m = marks[i];
+                    if (m == null) continue;
+                    if (m.Y1000 < BodyContentMinY1000)
+                    {
+                        keep[i] = true;
+                        keptCount++;
+                        topChromeKept++;
+                    }
+                }
+
+                // Pass 3: Fill body-zone marks (BodyContentMinY1000 <= Y1000 < BottomZoneMinY1000)
+                for (int i = 0; i < totalCount && keptCount < CompactFollowUpMaxSummaryMarks; i++)
+                {
+                    if (keep[i]) continue;
+                    UiMark m = marks[i];
+                    if (m == null) continue;
+                    if (m.Y1000 >= BodyContentMinY1000)
+                    {
+                        keep[i] = true;
+                        keptCount++;
+                    }
+                }
+
+                // Pass 4: Fill any leftover slots if screen is mostly top-chrome
+                for (int i = 0; i < totalCount && keptCount < CompactFollowUpMaxSummaryMarks; i++)
+                {
+                    if (keep[i] || marks[i] == null) continue;
+                    keep[i] = true;
+                    keptCount++;
+                }
+            }
+
+            StringBuilder sb = new StringBuilder(Math.Max(96, keptCount * 36));
+            sb.Append("FG: ");
+            sb.Append(headerProc);
+            sb.Append(" (");
+            sb.Append(keptCount);
+            if (keptCount < totalCount)
+            {
+                sb.Append('/');
+                sb.Append(totalCount);
+            }
+            sb.Append(')');
+
+            for (int i = 0; i < totalCount; i++)
+            {
+                if (keep != null && !keep[i]) continue;
+                UiMark m = marks[i];
+                if (m == null) continue;
+                sb.Append('\n');
+                AppendCompactMarkLine(sb, m);
+            }
+
+            return sb.ToString();
+        }
+
+        private static bool IsCompactPriorityControlMark(UiMark m)
+        {
+            if (m == null || string.IsNullOrEmpty(m.Label)) return false;
+            if (string.Equals(m.Source, "OCR", StringComparison.Ordinal)) return false;
+            return m.Label.StartsWith("Edit", StringComparison.Ordinal) ||
+                   m.Label.StartsWith("ComboBox", StringComparison.Ordinal) ||
+                   m.Label.StartsWith("CheckBox", StringComparison.Ordinal) ||
+                   m.Label.StartsWith("Slider", StringComparison.Ordinal);
+        }
+
+        private static string TrimCompactText(string text, int maxLen)
+        {
+            if (string.IsNullOrEmpty(text) || maxLen <= 0) return "";
+            string t = text.Trim();
+            if (t.Length <= maxLen) return t;
+            if (maxLen <= 1) return t.Substring(0, maxLen);
+            return t.Substring(0, maxLen - 1).TrimEnd() + "~";
+        }
+
+        private static void AppendCompactMarkLine(StringBuilder sb, UiMark m)
+        {
+            sb.Append('#');
+            sb.Append(m.Id);
+            sb.Append(" [");
+            sb.Append(m.X1000);
+            sb.Append(',');
+            sb.Append(m.Y1000);
+            sb.Append("] ");
+
+            string raw = m.Label ?? "";
+            if (string.Equals(m.Source, "OCR", StringComparison.Ordinal))
+            {
+                sb.Append('"');
+                sb.Append(TrimCompactText(raw, CompactFollowUpMaxLabelChars));
+                sb.Append('"');
+                return;
+            }
+
+            string role = "";
+            string text = raw;
+            string val = "";
+
+            int firstQuote = raw.IndexOf('"');
+            int secondQuote = (firstQuote >= 0) ? raw.IndexOf('"', firstQuote + 1) : -1;
+            if (firstQuote >= 0 && secondQuote > firstQuote)
+            {
+                if (firstQuote > 0)
+                {
+                    role = raw.Substring(0, firstQuote).Trim();
+                }
+                text = raw.Substring(firstQuote + 1, secondQuote - firstQuote - 1);
+
+                int valIdx = raw.IndexOf(" (val=", secondQuote + 1, StringComparison.Ordinal);
+                if (valIdx >= 0)
+                {
+                    int valStart = valIdx + 6;
+                    int valEnd = raw.EndsWith(")", StringComparison.Ordinal) ? (raw.Length - 1) : raw.Length;
+                    if (valEnd > valStart)
+                    {
+                        val = raw.Substring(valStart, valEnd - valStart);
+                    }
+                }
+            }
+            else
+            {
+                int valIdx = raw.IndexOf(" (val=", StringComparison.Ordinal);
+                if (valIdx >= 0)
+                {
+                    role = raw.Substring(0, valIdx).Trim();
+                    text = role;
+                    int valStart = valIdx + 6;
+                    int valEnd = raw.EndsWith(")", StringComparison.Ordinal) ? (raw.Length - 1) : raw.Length;
+                    if (valEnd > valStart)
+                    {
+                        val = raw.Substring(valStart, valEnd - valStart);
+                    }
+                }
+            }
+
+            string cleanText = TrimCompactText(text, CompactFollowUpMaxLabelChars);
+            if (cleanText.Length == 0 && role.Length > 0)
+            {
+                cleanText = TrimCompactText(role, CompactFollowUpMaxLabelChars);
+            }
+
+            sb.Append('"');
+            sb.Append(cleanText);
+            sb.Append('"');
+
+            bool keepRole = string.Equals(role, "Edit", StringComparison.Ordinal) ||
+                            string.Equals(role, "ComboBox", StringComparison.Ordinal) ||
+                            string.Equals(role, "CheckBox", StringComparison.Ordinal) ||
+                            string.Equals(role, "Slider", StringComparison.Ordinal);
+            string cleanVal = TrimCompactText(val, CompactFollowUpMaxValueChars);
+
+            if (keepRole && cleanVal.Length > 0)
+            {
+                sb.Append(" [");
+                sb.Append(role);
+                sb.Append('=');
+                sb.Append(cleanVal);
+                sb.Append(']');
+            }
+            else if (keepRole)
+            {
+                sb.Append(" [");
+                sb.Append(role);
+                sb.Append(']');
+            }
+            else if (cleanVal.Length > 0)
+            {
+                sb.Append(" [=");
+                sb.Append(cleanVal);
+                sb.Append(']');
+            }
         }
 
         // =====================================================================
