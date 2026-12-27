@@ -31,7 +31,7 @@ namespace DeskDiveTray
 
     internal static class AutoUpdater
     {
-        public const string CurrentVersion = "11.0.0";
+        public const string CurrentVersion = "11.1.0";
 
         public const string DefaultManifestUrl =
             "https://skydive-releases.seryak-license-control.workers.dev/manifest.json";

@@ -1245,76 +1245,188 @@ namespace DeskDiveTray
 
             if (geminiContents != null)
             {
-                for (int i = 0; i < geminiContents.Count; i++)
-                {
-                    var msg = geminiContents[i] as Dictionary<string, object>;
-                    if (msg == null) continue;
-
-                    string role = ReadString(msg, "role").ToLowerInvariant();
-                    IList parts = GetList(msg, "parts");
-                    if (parts == null || parts.Count == 0) continue;
-
-                    sb.Append(role == "model" || role == "assistant" ? "[ASSISTANT]" : "[USER]").AppendLine();
-
-                    for (int j = 0; j < parts.Count; j++)
-                    {
-                        var part = parts[j] as Dictionary<string, object>;
-                        if (part == null || IsThoughtPart(part)) continue;
-
-                        object inlineObj;
-                        if (part.TryGetValue("inlineData", out inlineObj))
-                        {
-                            var inlineDict = inlineObj as Dictionary<string, object>;
-                            if (inlineDict != null)
-                            {
-                                string mime = ReadString(inlineDict, "mimeType");
-                                string data = ReadString(inlineDict, "data");
-                                if (data.Length > 0 && IsImageMimeType(mime))
-                                {
-                                    latestImageBase64 = data;
-                                    latestImageMimeType = string.IsNullOrEmpty(mime) ? "image/jpeg" : mime;
-                                    sb.AppendLine("[attached_screenshot_image]");
-                                }
-                            }
-                            continue;
-                        }
-
-                        object fcObj;
-                        if (part.TryGetValue("functionCall", out fcObj))
-                        {
-                            var fcDict = fcObj as Dictionary<string, object>;
-                            if (fcDict != null)
-                            {
-                                string fnName = ReadString(fcDict, "name");
-                                Dictionary<string, object> argsDict = CloneArgsWithoutThoughts(fcDict.ContainsKey("args") ? fcDict["args"] : null);
-                                sb.Append("tool_call ").Append(fnName).Append(' ').AppendLine(SerializeJson(argsDict));
-                            }
-                            continue;
-                        }
-
-                        object frObj;
-                        if (part.TryGetValue("functionResponse", out frObj))
-                        {
-                            var frDict = frObj as Dictionary<string, object>;
-                            if (frDict != null)
-                            {
-                                string frName = ReadString(frDict, "name");
-                                string res = ExtractFunctionResponseContent(frDict);
-                                sb.Append("tool_result ").Append(frName).Append(": ").AppendLine(res);
-                            }
-                            continue;
-                        }
-
-                        string txt = ReadString(part, "text");
-                        if (txt.Length > 0)
-                        {
-                            sb.AppendLine(txt);
-                        }
-                    }
-                }
+                AppendCanonicalHistorySlice(sb, geminiContents, 0, out latestImageBase64, out latestImageMimeType);
             }
 
             return sb.ToString();
+        }
+
+        internal static string BuildCompactCliSystemPrompt(
+            string systemPrompt,
+            List<object> geminiTools,
+            int maxChars)
+        {
+            if (maxChars < 4000) maxChars = 4000;
+            var toolsSb = new StringBuilder(2400);
+            toolsSb.AppendLine();
+            toolsSb.AppendLine("OUTPUT CONTRACT (STRICT RAW JSON ONLY — NO MARKDOWN FENCES, NO PROSE OUTSIDE JSON):");
+            toolsSb.AppendLine("Respond with ONLY a single JSON object: {\"reply\":\"<short Russian text or empty string when calling a tool>\",\"tool_calls\":[{\"name\":\"<tool>\",\"args\":{...}}]}");
+            toolsSb.AppendLine("NEVER execute shell commands or edit files via built-in CLI tools; express ALL Windows actions strictly inside tool_calls.");
+
+            List<Dictionary<string, object>> decls = ExtractFunctionDeclarations(geminiTools);
+            if (decls.Count > 0)
+            {
+                toolsSb.AppendLine("TOOLS (exact names & parameter keys):");
+                for (int i = 0; i < decls.Count; i++)
+                {
+                    string name = ReadString(decls[i], "name");
+                    if (string.IsNullOrEmpty(name)) continue;
+                    toolsSb.Append("- ").Append(name).Append('(');
+                    Dictionary<string, object> normParams = BuildNormalizedParameters(decls[i]);
+                    Dictionary<string, object> props = GetDict(normParams, "properties");
+                    if (props != null && props.Count > 0)
+                    {
+                        bool first = true;
+                        foreach (KeyValuePair<string, object> kv in props)
+                        {
+                            if (!first) toolsSb.Append(',');
+                            first = false;
+                            toolsSb.Append(kv.Key);
+                            var pDict = kv.Value as Dictionary<string, object>;
+                            if (pDict != null)
+                            {
+                                IList enumVals = GetList(pDict, "enum");
+                                if (enumVals != null && enumVals.Count > 0 && enumVals.Count <= 8)
+                                {
+                                    toolsSb.Append('[');
+                                    for (int e = 0; e < enumVals.Count; e++)
+                                    {
+                                        if (e > 0) toolsSb.Append('|');
+                                        toolsSb.Append(enumVals[e] != null ? enumVals[e].ToString() : string.Empty);
+                                    }
+                                    toolsSb.Append(']');
+                                }
+                            }
+                        }
+                    }
+                    toolsSb.Append(')');
+                    string desc = ReadString(decls[i], "description");
+                    if (desc.Length > 0)
+                    {
+                        int cut = Math.Min(desc.Length, 96);
+                        toolsSb.Append(": ").Append(desc.Substring(0, cut).Replace('\r', ' ').Replace('\n', ' '));
+                    }
+                    toolsSb.AppendLine();
+                }
+            }
+
+            string suffix = toolsSb.ToString();
+            string baseSys = (systemPrompt ?? string.Empty).Trim();
+            int allowedBase = maxChars - suffix.Length - 16;
+            if (allowedBase < 1000) allowedBase = 1000;
+            if (baseSys.Length > allowedBase)
+            {
+                baseSys = baseSys.Substring(0, allowedBase).TrimEnd();
+            }
+
+            return baseSys + "\n" + suffix;
+        }
+
+        internal static string BuildCliDeltaTurnPromptFromCanonical(
+            List<object> geminiContents,
+            int startIdx,
+            bool remindJsonFormat,
+            out string latestImageBase64,
+            out string latestImageMimeType)
+        {
+            latestImageBase64 = string.Empty;
+            latestImageMimeType = "image/jpeg";
+
+            var sb = new StringBuilder(2048);
+            if (geminiContents != null && geminiContents.Count > 0)
+            {
+                int safeStart = startIdx < 0 ? 0 : startIdx;
+                if (safeStart >= geminiContents.Count)
+                {
+                    safeStart = geminiContents.Count - 1;
+                }
+                AppendCanonicalHistorySlice(sb, geminiContents, safeStart, out latestImageBase64, out latestImageMimeType);
+            }
+
+            if (remindJsonFormat)
+            {
+                sb.AppendLine("Respond ONLY with raw JSON {\"reply\":\"...\",\"tool_calls\":[...]} (no markdown fences).");
+            }
+            return sb.ToString().Trim();
+        }
+
+        private static void AppendCanonicalHistorySlice(
+            StringBuilder sb,
+            List<object> geminiContents,
+            int startIdx,
+            out string latestImageBase64,
+            out string latestImageMimeType)
+        {
+            latestImageBase64 = string.Empty;
+            latestImageMimeType = "image/jpeg";
+
+            for (int i = startIdx; i < geminiContents.Count; i++)
+            {
+                var msg = geminiContents[i] as Dictionary<string, object>;
+                if (msg == null) continue;
+
+                string role = ReadString(msg, "role").ToLowerInvariant();
+                IList parts = GetList(msg, "parts");
+                if (parts == null || parts.Count == 0) continue;
+
+                sb.Append(role == "model" || role == "assistant" ? "[ASSISTANT]" : "[USER]").AppendLine();
+
+                for (int j = 0; j < parts.Count; j++)
+                {
+                    var part = parts[j] as Dictionary<string, object>;
+                    if (part == null || IsThoughtPart(part)) continue;
+
+                    object inlineObj;
+                    if (part.TryGetValue("inlineData", out inlineObj))
+                    {
+                        var inlineDict = inlineObj as Dictionary<string, object>;
+                        if (inlineDict != null)
+                        {
+                            string mime = ReadString(inlineDict, "mimeType");
+                            string data = ReadString(inlineDict, "data");
+                            if (data.Length > 0 && IsImageMimeType(mime))
+                            {
+                                latestImageBase64 = data;
+                                latestImageMimeType = string.IsNullOrEmpty(mime) ? "image/jpeg" : mime;
+                                sb.AppendLine("[attached_screenshot_image]");
+                            }
+                        }
+                        continue;
+                    }
+
+                    object fcObj;
+                    if (part.TryGetValue("functionCall", out fcObj))
+                    {
+                        var fcDict = fcObj as Dictionary<string, object>;
+                        if (fcDict != null)
+                        {
+                            string fnName = ReadString(fcDict, "name");
+                            Dictionary<string, object> argsDict = CloneArgsWithoutThoughts(fcDict.ContainsKey("args") ? fcDict["args"] : null);
+                            sb.Append("tool_call ").Append(fnName).Append(' ').AppendLine(SerializeJson(argsDict));
+                        }
+                        continue;
+                    }
+
+                    object frObj;
+                    if (part.TryGetValue("functionResponse", out frObj))
+                    {
+                        var frDict = frObj as Dictionary<string, object>;
+                        if (frDict != null)
+                        {
+                            string frName = ReadString(frDict, "name");
+                            string res = ExtractFunctionResponseContent(frDict);
+                            sb.Append("tool_result ").Append(frName).Append(": ").AppendLine(res);
+                        }
+                        continue;
+                    }
+
+                    string txt = ReadString(part, "text");
+                    if (txt.Length > 0)
+                    {
+                        sb.AppendLine(txt);
+                    }
+                }
+            }
         }
 
         internal static Dictionary<string, object> ParseJsonObject(string json)
@@ -1345,6 +1457,10 @@ namespace DeskDiveTray
             string cleaned = StripMarkdownJsonFences(trimmed);
 
             Dictionary<string, object> parsed = ParseJsonObject(cleaned);
+            if (parsed == null)
+            {
+                parsed = TryExtractActionEnvelopeFromEnd(cleaned);
+            }
             if (parsed == null)
             {
                 string sliced = ExtractOuterJsonObjectSlice(cleaned);
@@ -1429,6 +1545,68 @@ namespace DeskDiveTray
             int end = text.LastIndexOf('}');
             if (start < 0 || end <= start) return string.Empty;
             return text.Substring(start, end - start + 1);
+        }
+
+        // Backward balanced JSON scanner: resilient even if Claude outputs brief reasoning containing '{' before the final JSON envelope.
+        private static Dictionary<string, object> TryExtractActionEnvelopeFromEnd(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            int searchEnd = text.Length - 1;
+            int attempts = 0;
+            while (searchEnd > 0 && attempts < 6)
+            {
+                int closeIdx = text.LastIndexOf('}', searchEnd);
+                if (closeIdx <= 0) break;
+
+                int depth = 0;
+                bool inString = false;
+                int openIdx = -1;
+                for (int i = closeIdx; i >= 0; i--)
+                {
+                    char c = text[i];
+                    if (c == '"')
+                    {
+                        int backslashes = 0;
+                        for (int k = i - 1; k >= 0 && text[k] == '\\'; k--) backslashes++;
+                        if ((backslashes & 1) == 0)
+                        {
+                            inString = !inString;
+                        }
+                        continue;
+                    }
+                    if (inString) continue;
+                    if (c == '}')
+                    {
+                        depth++;
+                    }
+                    else if (c == '{')
+                    {
+                        depth--;
+                        if (depth == 0)
+                        {
+                            openIdx = i;
+                            break;
+                        }
+                    }
+                }
+
+                if (openIdx >= 0)
+                {
+                    attempts++;
+                    string candidate = text.Substring(openIdx, closeIdx - openIdx + 1);
+                    Dictionary<string, object> obj = ParseJsonObject(candidate);
+                    if (obj != null && (obj.ContainsKey("tool_calls") || obj.ContainsKey("reply") || obj.ContainsKey("structured_output")))
+                    {
+                        return obj;
+                    }
+                    searchEnd = openIdx - 1;
+                }
+                else
+                {
+                    searchEnd = closeIdx - 1;
+                }
+            }
+            return null;
         }
 
         private static List<Dictionary<string, object>> ExtractFunctionDeclarations(List<object> geminiTools)

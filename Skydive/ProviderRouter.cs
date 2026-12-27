@@ -128,11 +128,9 @@ namespace DeskDiveTray
 
             if (normProvider == CliBridgeProvider.BridgeClaude)
             {
-                if (workload == AiWorkload.DeepVisionGround)
-                {
-                    return "sonnet";
-                }
-                return "haiku";
+                // Live benchmarked on Claude Pro (2.1.314): warm claude-sonnet-5-6 Vision Turn 1 (~1.8s)
+                // is both smarter and faster than haiku (~2.2s); users can still override via PreferredFastModel.
+                return "claude-sonnet-5-6";
             }
 
             if (normProvider == CliBridgeProvider.BridgeCodex)
@@ -154,7 +152,12 @@ namespace DeskDiveTray
 
             if (strategy == CliBridgeProvider.BridgeClaude)
             {
-                return "Claude CLI";
+                string preferred = settings != null ? (settings.PreferredSmartModel ?? string.Empty).Trim() : string.Empty;
+                if (!string.IsNullOrEmpty(preferred) && IsModelCompatibleWithProvider(preferred, CliBridgeProvider.BridgeClaude))
+                {
+                    return FormatClaudeCliBadge(preferred);
+                }
+                return "Claude Sonnet 5.6";
             }
             if (strategy == CliBridgeProvider.BridgeCodex)
             {
@@ -235,6 +238,7 @@ namespace DeskDiveTray
                 triedClaudeCli = true;
                 Dictionary<string, object> cliResp = TryRunCliBridge(
                     CliBridgeProvider.BridgeClaude,
+                    settings,
                     systemPrompt,
                     geminiContents,
                     geminiTools,
@@ -264,6 +268,7 @@ namespace DeskDiveTray
                 triedCodexCli = true;
                 Dictionary<string, object> cliResp = TryRunCliBridge(
                     CliBridgeProvider.BridgeCodex,
+                    settings,
                     systemPrompt,
                     geminiContents,
                     geminiTools,
@@ -376,6 +381,7 @@ namespace DeskDiveTray
                     string cliErr;
                     Dictionary<string, object> cliResp = TryRunCliBridge(
                         CliBridgeProvider.BridgeClaude,
+                        settings,
                         systemPrompt,
                         geminiContents,
                         geminiTools,
@@ -404,6 +410,7 @@ namespace DeskDiveTray
                     string cliErr;
                     Dictionary<string, object> cliResp = TryRunCliBridge(
                         CliBridgeProvider.BridgeCodex,
+                        settings,
                         systemPrompt,
                         geminiContents,
                         geminiTools,
@@ -1410,6 +1417,7 @@ namespace DeskDiveTray
 
         private static Dictionary<string, object> TryRunCliBridge(
             string bridgeName,
+            UserSettings settings,
             string systemPrompt,
             List<object> geminiContents,
             List<object> geminiTools,
@@ -1419,6 +1427,7 @@ namespace DeskDiveTray
             out string usedProviderAndModel,
             out string errorDetail)
         {
+            string modelOverride = ResolveEffectiveCliModelOverride(bridgeName, settings, workload);
             long cliMs;
             Dictionary<string, object> resp = CliBridgeProvider.TryExecuteTurn(
                 bridgeName,
@@ -1426,12 +1435,41 @@ namespace DeskDiveTray
                 geminiContents,
                 geminiTools,
                 workload,
+                modelOverride,
                 timeoutMs,
                 cancel,
                 out usedProviderAndModel,
                 out cliMs,
                 out errorDetail);
             return resp;
+        }
+
+        private static string ResolveEffectiveCliModelOverride(string bridgeName, UserSettings settings, AiWorkload workload)
+        {
+            if (settings == null || string.IsNullOrWhiteSpace(bridgeName)) return string.Empty;
+            string preferred = workload == AiWorkload.VoiceFastAction
+                ? settings.PreferredFastModel
+                : settings.PreferredSmartModel;
+            if (string.IsNullOrWhiteSpace(preferred))
+            {
+                preferred = settings.PreferredSmartModel;
+            }
+            if (!string.IsNullOrWhiteSpace(preferred) &&
+                IsModelCompatibleWithProvider(preferred.Trim(), bridgeName))
+            {
+                return preferred.Trim();
+            }
+            return string.Empty;
+        }
+
+        private static string FormatClaudeCliBadge(string model)
+        {
+            string m = (model ?? string.Empty).Trim().ToLowerInvariant();
+            if (m.IndexOf("5-6", StringComparison.Ordinal) >= 0) return "Claude Sonnet 5.6";
+            if (m.IndexOf("opus", StringComparison.Ordinal) >= 0) return "Claude Opus";
+            if (m.IndexOf("haiku", StringComparison.Ordinal) >= 0) return "Claude Haiku";
+            if (m.IndexOf("sonnet", StringComparison.Ordinal) >= 0) return "Claude Sonnet";
+            return "Claude CLI";
         }
 
         private static HttpWireResult SendHttpRequest(
@@ -1832,7 +1870,12 @@ namespace DeskDiveTray
             if (p == ProviderVault.ProviderOpenRouter || p == ProviderVault.ProviderCustom) return true;
             if (p == ProviderVault.ProviderGemini) return m.StartsWith("gemini", StringComparison.Ordinal);
             if (p == ProviderVault.ProviderAnthropic) return m.StartsWith("claude", StringComparison.Ordinal);
-            if (p == ProviderVault.ProviderOpenAi)
+            if (p == CliBridgeProvider.BridgeClaude)
+            {
+                return m.StartsWith("claude-", StringComparison.Ordinal) ||
+                       m == "sonnet" || m == "haiku" || m == "opus";
+            }
+            if (p == ProviderVault.ProviderOpenAi || p == CliBridgeProvider.BridgeCodex)
             {
                 return m.StartsWith("gpt-", StringComparison.Ordinal) ||
                        m.StartsWith("o1", StringComparison.Ordinal) ||

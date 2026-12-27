@@ -467,6 +467,16 @@ namespace DeskDiveTray
         private static readonly List<object> CachedToolsSchema = BuildToolsSchema();
         private static readonly List<object> CachedDoneOnlyToolsSchema = BuildDoneOnlyToolsSchema();
 
+        internal static string GetCachedSystemPromptForPrewarm()
+        {
+            return CachedSystemPrompt;
+        }
+
+        internal static List<object> GetCachedToolsSchemaForPrewarm()
+        {
+            return CachedToolsSchema;
+        }
+
         private readonly GeminiClient _client;
         private volatile LocalAsrSidecar _localAsr;
         private readonly object _historyLock = new object();
@@ -1667,8 +1677,9 @@ namespace DeskDiveTray
                 bool lastStepHadLargeText = false;
                 bool pendingSteeringForNextTurn = false;
 
-                // Start each task with a clean Live Multimodal Brain WebSocket session
+                // Start each task with a clean Live Multimodal Brain WebSocket session & fresh warm Claude CLI slot
                 try { _client.ResetLiveBrainSession(); } catch { }
+                try { CliBridgeProvider.ResetWarmClaudeSession(false); } catch { }
 
                 // 4. Multi-step multimodal agent loop (up to 40 steps, orthogonal tools + done + live steering)
                 for (int step = 1; step <= MaxSteps; step++)
@@ -1829,6 +1840,7 @@ namespace DeskDiveTray
                     if (cancel.IsCancellationRequested)
                     {
                         try { _client.ResetLiveBrainSession(); } catch { }
+                        try { CliBridgeProvider.ResetWarmClaudeSession(true); } catch { }
                         return "Остановлено.";
                     }
 
@@ -1840,6 +1852,7 @@ namespace DeskDiveTray
                         preferDeepModel = true;
                         stickyModel = null;
                         try { _client.ResetLiveBrainSession(); } catch { }
+                        try { CliBridgeProvider.ResetWarmClaudeSession(false); } catch { }
                         TrayLogger.Log(string.Format(
                             CultureInfo.InvariantCulture,
                             "STEP {0} STEERING_PREEMPT_REPLAN count={1} api_ms={2}",
@@ -3045,6 +3058,7 @@ namespace DeskDiveTray
                     _workingMemoryMilestones.Clear();
                 }
                 try { _client.ResetLiveBrainSession(); } catch { }
+                try { CliBridgeProvider.ResetWarmClaudeSession(true); } catch { }
                 if (specCts != null)
                 {
                     releaseSpecCts();

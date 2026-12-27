@@ -3346,6 +3346,52 @@ namespace DeskDiveTray
                 return null;
             }
 
+            // v11.1: Respect explicit non-Gemini strategy (e.g. claude_cli / codex_cli / anthropic / openai)
+            // even on direct GenerateContent calls (temp recovery retry, read_screen_text summary, etc.).
+            UserSettings activeSettings = _activeSettings;
+            string activeStrategy = GetNormalizedProviderStrategy(activeSettings);
+            if (IsExplicitNonGeminiStrategy(activeStrategy))
+            {
+                AiWorkload directWorkload = SelectAiWorkload(preferDeepModel, contents, tools);
+                int directRouterTimeout = preferDeepModel ? 25000 : 18000;
+                string directRouterModel;
+                long directRouterMs;
+                int directRouterStatus;
+                string directRouterErr;
+                Dictionary<string, object> directResp = TryProviderRouterTurnSafe(
+                    activeSettings,
+                    systemPrompt,
+                    contents,
+                    tools,
+                    directWorkload,
+                    false,
+                    directRouterTimeout,
+                    cancel,
+                    out directRouterModel,
+                    out directRouterMs,
+                    out directRouterStatus,
+                    out directRouterErr);
+                if (directResp != null)
+                {
+                    totalSw.Stop();
+                    usedModel = directRouterModel;
+                    elapsedMs = totalSw.ElapsedMilliseconds;
+                    statusCode = 200;
+                    errorText = string.Empty;
+                    _lastExecutedThinkingLevel = "provider_router";
+                    Interlocked.Exchange(ref _lastSuccessfulApiTick, (long)NativeMethods.GetTickCount64());
+                    return directResp;
+                }
+                if (cancel.IsCancellationRequested)
+                {
+                    totalSw.Stop();
+                    elapsedMs = totalSw.ElapsedMilliseconds;
+                    statusCode = 0;
+                    errorText = "cancelled";
+                    return null;
+                }
+            }
+
             string key = EnsureApiKey();
             if (string.IsNullOrEmpty(key))
             {

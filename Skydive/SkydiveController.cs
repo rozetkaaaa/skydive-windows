@@ -516,7 +516,7 @@ namespace DeskDiveTray
 
             TrayLogger.Log("INIT_TIMING ui_ready_ms=" + initSw.ElapsedMilliseconds);
 
-            // Defer Tray Icon + GDI+ bitmaps + NotifyIcon IPC + Live ASR session warmup to ApplicationIdle (zero startup stall)
+            // Defer Tray Icon + GDI+ bitmaps + NotifyIcon IPC + Live ASR + Warm Claude CLI standby to ApplicationIdle (zero startup stall)
             SafeBeginInvoke(DispatcherPriority.ApplicationIdle, delegate
             {
                 InitializeTrayDeferred();
@@ -524,6 +524,33 @@ namespace DeskDiveTray
                 {
                     TryEnsureLiveAsrStartedThrottled();
                 }
+                TryPrewarmClaudeCliStandbyIfConfigured();
+            });
+        }
+
+        private void TryPrewarmClaudeCliStandbyIfConfigured()
+        {
+            if (_exiting || _disposed || _settings == null) return;
+            if (!_settings.EnableClaudeCliBridge) return;
+            string strategy = (_settings.ActiveProviderStrategy ?? "auto").Trim().ToLowerInvariant();
+            if (strategy != CliBridgeProvider.BridgeClaude && strategy != "auto") return;
+
+            string preferredModel = _settings.PreferredSmartModel ?? string.Empty;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    if (_exiting || _disposed) return;
+                    CliBridgeStatus st = CliBridgeProvider.GetCachedOrProbeStatus(CliBridgeProvider.BridgeClaude, true);
+                    if (st != null && st.Installed && st.LoggedIn)
+                    {
+                        CliBridgeProvider.PrewarmClaudeStandbyAsync(
+                            SkydiveEngine.GetCachedSystemPromptForPrewarm(),
+                            SkydiveEngine.GetCachedToolsSchemaForPrewarm(),
+                            preferredModel);
+                    }
+                }
+                catch { }
             });
         }
 
@@ -4938,6 +4965,7 @@ namespace DeskDiveTray
             _exiting = true;
 
             try { _disposeEvent.Set(); } catch { }
+            try { CliBridgeProvider.ShutdownAllWarmWorkers(); } catch { }
 
             // Unhook static & instance events cleanly
             DesktopOps.ConfirmHighRiskAction = null;
@@ -5262,6 +5290,8 @@ namespace DeskDiveTray
             _client.EnableLiveBrainWs = _settings.EnableLiveBrainWs;
             _client.ActiveSettings = CloneSettingsSnapshot();
             try { _client.ClearRuntimeQuotaCooldowns(); } catch { }
+            try { CliBridgeProvider.ResetWarmClaudeSession(false); } catch { }
+            TryPrewarmClaudeCliStandbyIfConfigured();
             SaveSettingsAsync();
 
             if (prevOverlay != _settings.EnableScreenOverlay)

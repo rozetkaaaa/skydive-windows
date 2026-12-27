@@ -1367,7 +1367,7 @@ namespace DeskDiveTray
             // Card 1: Claude Code CLI
             var claudeCard = BuildCliCard(
                 "Claude Code CLI",
-                "Официальный клиент Anthropic для подписки Claude Pro / Max",
+                "Официальный клиент Anthropic для подписки Claude Pro / Max (тёплый постоянный поток)",
                 _workingSettings.EnableClaudeCliBridge,
                 delegate(bool val)
                 {
@@ -1375,11 +1375,40 @@ namespace DeskDiveTray
                     RefreshActiveBrainBadge();
                 },
                 delegate { ProbeClaudeAsync(); },
-                delegate { LaunchCliLoginTerminal("claude", "auth login"); },
+                delegate { LaunchCliLoginTerminal("claude", "auth login --claudeai"); },
                 out _claudeBadge,
                 out _claudeBadgeText,
                 out _claudeMetaText,
                 out _probeClaudeBtn);
+
+            // Model selector for Claude Code CLI subscription (Sonnet 5.6 / Haiku 5.5 / Opus 5.5)
+            var claudeBody = claudeCard.Child as StackPanel;
+            if (claudeBody != null)
+            {
+                var claudeModelCombo = CreateDarkComboBox();
+                claudeModelCombo.Items.Add(new OptionItem("claude-sonnet-5-6", "Claude Sonnet 5.6 (умный и быстрый, рекомендуется)"));
+                claudeModelCombo.Items.Add(new OptionItem("claude-haiku-5-5", "Claude Haiku 5.5 (экономия лимита Pro)"));
+                claudeModelCombo.Items.Add(new OptionItem("claude-opus-5-5", "Claude Opus 5.5 (максимальная глубина)"));
+                string curClaudeModel = (_workingSettings.PreferredSmartModel ?? string.Empty).Trim().ToLowerInvariant();
+                if (curClaudeModel != "claude-sonnet-5-6" && curClaudeModel != "claude-haiku-5-5" && curClaudeModel != "claude-opus-5-5")
+                {
+                    curClaudeModel = "claude-sonnet-5-6";
+                }
+                SelectComboByValue(claudeModelCombo, curClaudeModel);
+                claudeModelCombo.SelectionChanged += delegate
+                {
+                    var opt = claudeModelCombo.SelectedItem as OptionItem;
+                    if (opt != null && !string.IsNullOrEmpty(opt.Value))
+                    {
+                        _workingSettings.PreferredSmartModel = opt.Value;
+                        _workingSettings.PreferredFastModel = opt.Value;
+                        RefreshActiveBrainBadge();
+                    }
+                };
+                UIElement modelWrap = WrapField("Модель Claude для подписки", claudeModelCombo);
+                var modelHolder = new Border { Margin = new Thickness(0, 12, 0, 0), Child = modelWrap };
+                claudeBody.Children.Add(modelHolder);
+            }
             stack.Children.Add(claudeCard);
 
             // Card 2: OpenAI Codex CLI

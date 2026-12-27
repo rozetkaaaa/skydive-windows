@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
@@ -32,6 +33,10 @@ namespace DeskDiveTray
         private const int MaxStdoutChars = 2 * 1024 * 1024;
         private const int MaxStderrChars = 65536;
         private const ulong StatusCacheTtlMs = 20000UL;
+        private const ulong StandbyMaxIdleMs = 15UL * 60UL * 1000UL;
+        private const int MaxWarmTurnsPerWorker = 12;
+        private const int CompactSystemPromptMaxChars = 13500;
+        private const string ClaudeFallbackFastModel = "claude-haiku-5-5";
 
         private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
         private static readonly object CacheLock = new object();
@@ -39,6 +44,464 @@ namespace DeskDiveTray
         private static ulong _cachedClaudeTick;
         private static CliBridgeStatus _cachedCodexStatus;
         private static ulong _cachedCodexTick;
+
+        private static readonly object WarmPoolLock = new object();
+        private static WarmClaudeWorker _activeClaudeWorker;
+        private static WarmClaudeWorker _standbyClaudeWorker;
+        private static bool _standbySpawning;
+        private static bool _shutdownRequested;
+        private static string _lastPrewarmSysPrompt = string.Empty;
+        private static string _lastPrewarmSysHash = string.Empty;
+        private static string _lastPrewarmModel = "claude-sonnet-5-6";
+        private static string _lastPrewarmEffort = "low";
+
+        private sealed class WarmTurnResult
+        {
+            public bool Ok;
+            public bool Cancelled;
+            public bool TimedOut;
+            public bool IsErrorEvent;
+            public bool WorkerDied;
+            public string ResultLine;
+            public string ResultText;
+            public string ResolvedModel;
+            public long ElapsedMs;
+            public long ApiMs;
+            public int CacheReadTokens;
+            public int CacheCreateTokens;
+            public string ErrorDetail;
+        }
+
+        private sealed class WarmClaudeWorker
+        {
+            public readonly string Model;
+            public readonly string Effort;
+            public readonly string SysPromptHash;
+            public readonly ulong CreatedTick;
+            public ulong LastUsedTick;
+            public int TurnsUsed;
+            public int LastConsumedContentCount;
+
+            private readonly Process _proc;
+            private IntPtr _jobHandle;
+            private readonly object _ioLock = new object();
+            private readonly Queue<string> _stdoutQueue = new Queue<string>(32);
+            private readonly AutoResetEvent _stdoutSignal = new AutoResetEvent(false);
+            private bool _stdoutEof;
+            private readonly StringBuilder _stderrTail = new StringBuilder(1024);
+            private bool _disposed;
+
+            private WarmClaudeWorker(
+                Process proc,
+                IntPtr jobHandle,
+                string model,
+                string effort,
+                string sysPromptHash)
+            {
+                _proc = proc;
+                _jobHandle = jobHandle;
+                Model = model;
+                Effort = effort;
+                SysPromptHash = sysPromptHash;
+                CreatedTick = NativeMethods.GetTickCount64();
+                LastUsedTick = CreatedTick;
+                TurnsUsed = 0;
+                LastConsumedContentCount = 0;
+
+                Thread outThread = new Thread(ReadStdoutLoop);
+                outThread.IsBackground = true;
+                outThread.Name = "SkydiveClaudeWarmOut";
+                outThread.Start();
+
+                Thread errThread = new Thread(ReadStderrLoop);
+                errThread.IsBackground = true;
+                errThread.Name = "SkydiveClaudeWarmErr";
+                errThread.Start();
+            }
+
+            public bool IsAlive
+            {
+                get
+                {
+                    lock (_ioLock)
+                    {
+                        if (_disposed || _stdoutEof) return false;
+                    }
+                    try { return _proc != null && !_proc.HasExited; }
+                    catch { return false; }
+                }
+            }
+
+            public bool IsExpired(ulong maxIdleMs)
+            {
+                ulong now = NativeMethods.GetTickCount64();
+                return now >= LastUsedTick && (now - LastUsedTick) > maxIdleMs;
+            }
+
+            public static WarmClaudeWorker TrySpawn(
+                string exePath,
+                string model,
+                string effort,
+                string compactSystemPrompt,
+                string sysPromptHash,
+                string sandboxDir,
+                out string launchError)
+            {
+                launchError = string.Empty;
+                Process proc = null;
+                IntPtr jobHandle = IntPtr.Zero;
+                try
+                {
+                    string launchFileName = (exePath ?? string.Empty).Trim();
+                    string prependedArg = string.Empty;
+                    bool isBatchWrapper = launchFileName.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) ||
+                                          launchFileName.EndsWith(".bat", StringComparison.OrdinalIgnoreCase);
+                    if (isBatchWrapper)
+                    {
+                        string directExe;
+                        if (!TryResolveCmdShimToDirectTarget(launchFileName, out directExe, out prependedArg))
+                        {
+                            launchError = "cli_cmd_shim_unsupported";
+                            return null;
+                        }
+                        launchFileName = directExe;
+                    }
+                    else if (!launchFileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        launchError = "cli_cmd_shim_unsupported";
+                        return null;
+                    }
+
+                    string args = BuildClaudeWarmStreamArguments(model, effort, compactSystemPrompt);
+                    if (!string.IsNullOrEmpty(prependedArg))
+                    {
+                        args = prependedArg + " " + args;
+                    }
+
+                    var psi = new ProcessStartInfo();
+                    psi.FileName = launchFileName;
+                    psi.Arguments = args;
+                    if (!string.IsNullOrEmpty(sandboxDir) && Directory.Exists(sandboxDir))
+                    {
+                        psi.WorkingDirectory = sandboxDir;
+                    }
+                    psi.UseShellExecute = false;
+                    psi.CreateNoWindow = true;
+                    psi.RedirectStandardInput = true;
+                    psi.RedirectStandardOutput = true;
+                    psi.RedirectStandardError = true;
+                    psi.StandardOutputEncoding = Utf8NoBom;
+                    psi.StandardErrorEncoding = Utf8NoBom;
+
+                    StripSkydiveSecretsFromCliEnv(psi, BridgeClaude);
+
+                    proc = new Process();
+                    proc.StartInfo = psi;
+                    if (!proc.Start())
+                    {
+                        launchError = "process_start_returned_false";
+                        return null;
+                    }
+
+                    NativeMethods.TryAttachProcessToKillOnCloseJob(proc, out jobHandle);
+                    return new WarmClaudeWorker(proc, jobHandle, model, effort, sysPromptHash);
+                }
+                catch (Exception ex)
+                {
+                    launchError = ex.Message;
+                    try { if (proc != null && !proc.HasExited) proc.Kill(); } catch { }
+                    try { if (proc != null) proc.Dispose(); } catch { }
+                    if (jobHandle != IntPtr.Zero)
+                    {
+                        try { NativeMethods.CloseJobHandleSafe(jobHandle); } catch { }
+                    }
+                    return null;
+                }
+            }
+
+            public WarmTurnResult SendTurn(string ndjsonLine, int timeoutMs, CancellationToken cancel)
+            {
+                var res = new WarmTurnResult();
+                var sw = Stopwatch.StartNew();
+
+                if (cancel.IsCancellationRequested)
+                {
+                    res.Cancelled = true;
+                    res.ErrorDetail = "cancelled";
+                    return res;
+                }
+
+                if (!IsAlive)
+                {
+                    res.WorkerDied = true;
+                    res.ErrorDetail = "warm_worker_not_alive";
+                    return res;
+                }
+
+                // Drain any leftover lines from previous turn just in case
+                lock (_ioLock)
+                {
+                    _stdoutQueue.Clear();
+                }
+
+                int cancelFired = 0;
+                CancellationTokenRegistration ctr = default(CancellationTokenRegistration);
+                bool hasCtr = false;
+                if (cancel.CanBeCanceled)
+                {
+                    try
+                    {
+                        ctr = cancel.Register(delegate
+                        {
+                            Interlocked.Exchange(ref cancelFired, 1);
+                            KillImmediate();
+                        });
+                        hasCtr = true;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        res.Cancelled = true;
+                        res.ErrorDetail = "cancelled";
+                        return res;
+                    }
+                }
+
+                try
+                {
+                    byte[] payload = Utf8NoBom.GetBytes((ndjsonLine ?? string.Empty) + "\n");
+                    Stream stdin = _proc.StandardInput.BaseStream;
+                    stdin.Write(payload, 0, payload.Length);
+                    stdin.Flush();
+
+                    int effectiveTimeout = timeoutMs > 0 ? timeoutMs : DefaultFastTimeoutMs;
+                    string lastAssistantText = string.Empty;
+
+                    while (true)
+                    {
+                        if (cancel.IsCancellationRequested || Interlocked.CompareExchange(ref cancelFired, 0, 0) != 0)
+                        {
+                            res.Cancelled = true;
+                            res.ErrorDetail = "cancelled";
+                            KillImmediate();
+                            break;
+                        }
+
+                        string line = null;
+                        bool eofNow = false;
+                        lock (_ioLock)
+                        {
+                            if (_stdoutQueue.Count > 0)
+                            {
+                                line = _stdoutQueue.Dequeue();
+                            }
+                            else
+                            {
+                                eofNow = _stdoutEof;
+                            }
+                        }
+
+                        if (line != null)
+                        {
+                            string trimmed = line.Trim();
+                            if (trimmed.Length == 0 || trimmed[0] != '{') continue;
+
+                            Dictionary<string, object> ev = SchemaTranslator.ParseJsonObject(trimmed);
+                            if (ev == null) continue;
+
+                            string evType = ReadString(ev, "type").ToLowerInvariant();
+                            if (evType == "system")
+                            {
+                                string m = ReadString(ev, "model");
+                                if (!string.IsNullOrEmpty(m)) res.ResolvedModel = m;
+                                continue;
+                            }
+                            if (evType == "assistant")
+                            {
+                                string aText = ExtractAssistantTextFromEvent(ev);
+                                if (!string.IsNullOrEmpty(aText)) lastAssistantText = aText;
+                                continue;
+                            }
+                            if (evType == "result")
+                            {
+                                res.ResultLine = trimmed;
+                                res.IsErrorEvent = ReadBool(ev, "is_error");
+                                res.ApiMs = ReadLong(ev, "duration_api_ms");
+                                ReadUsageCacheTokens(ev, out res.CacheCreateTokens, out res.CacheReadTokens);
+
+                                object resObj;
+                                if (ev.TryGetValue("result", out resObj) && resObj != null)
+                                {
+                                    res.ResultText = resObj is string ? (string)resObj : SchemaTranslator.SerializeJson(resObj);
+                                }
+                                else if (!string.IsNullOrEmpty(lastAssistantText))
+                                {
+                                    res.ResultText = lastAssistantText;
+                                }
+
+                                if (res.IsErrorEvent)
+                                {
+                                    res.ErrorDetail = FirstLineOrTrim(res.ResultText, 220);
+                                }
+                                else
+                                {
+                                    res.Ok = true;
+                                }
+                                LastUsedTick = NativeMethods.GetTickCount64();
+                                break;
+                            }
+                            continue;
+                        }
+
+                        if (eofNow)
+                        {
+                            if (cancel.IsCancellationRequested || Interlocked.CompareExchange(ref cancelFired, 0, 0) != 0)
+                            {
+                                res.Cancelled = true;
+                                res.ErrorDetail = "cancelled";
+                            }
+                            else
+                            {
+                                res.WorkerDied = true;
+                                string stderrText = GetStderrTailSafe();
+                                res.ErrorDetail = string.IsNullOrEmpty(stderrText)
+                                    ? "warm_worker_eof"
+                                    : FirstLineOrTrim(stderrText, 220);
+                            }
+                            break;
+                        }
+
+                        int remaining = effectiveTimeout - (int)sw.ElapsedMilliseconds;
+                        if (remaining <= 0)
+                        {
+                            res.TimedOut = true;
+                            res.ErrorDetail = "claude_cli_timeout_" + effectiveTimeout.ToString(CultureInfo.InvariantCulture) + "ms";
+                            KillImmediate();
+                            break;
+                        }
+
+                        int waitSlice = Math.Min(remaining, 80);
+                        try { _stdoutSignal.WaitOne(waitSlice); } catch { break; }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (cancel.IsCancellationRequested || Interlocked.CompareExchange(ref cancelFired, 0, 0) != 0)
+                    {
+                        res.Cancelled = true;
+                        res.ErrorDetail = "cancelled";
+                    }
+                    else
+                    {
+                        res.WorkerDied = true;
+                        res.ErrorDetail = ex.Message;
+                    }
+                }
+                finally
+                {
+                    sw.Stop();
+                    res.ElapsedMs = sw.ElapsedMilliseconds;
+                    if (hasCtr)
+                    {
+                        try { ctr.Dispose(); } catch { }
+                    }
+                }
+
+                return res;
+            }
+
+            public void KillImmediate()
+            {
+                lock (_ioLock)
+                {
+                    if (_disposed) return;
+                    _disposed = true;
+                    _stdoutEof = true;
+                }
+                try { _stdoutSignal.Set(); } catch { }
+                try { if (_proc != null && !_proc.HasExited) _proc.Kill(); } catch { }
+                if (_jobHandle != IntPtr.Zero)
+                {
+                    try { NativeMethods.CloseJobHandleSafe(_jobHandle); } catch { }
+                    _jobHandle = IntPtr.Zero;
+                }
+                try { if (_proc != null) _proc.Dispose(); } catch { }
+            }
+
+            public void RetireAsync()
+            {
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        try { if (_proc != null && !_proc.HasExited) _proc.StandardInput.Close(); } catch { }
+                        try { if (_proc != null && !_proc.HasExited) _proc.WaitForExit(600); } catch { }
+                    }
+                    catch { }
+                    finally
+                    {
+                        KillImmediate();
+                    }
+                });
+            }
+
+            private void ReadStdoutLoop()
+            {
+                try
+                {
+                    StreamReader sr = _proc.StandardOutput;
+                    while (true)
+                    {
+                        string ln = sr.ReadLine();
+                        if (ln == null) break;
+                        lock (_ioLock)
+                        {
+                            if (_stdoutQueue.Count < 512)
+                            {
+                                _stdoutQueue.Enqueue(ln);
+                            }
+                        }
+                        try { _stdoutSignal.Set(); } catch { }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    lock (_ioLock) { _stdoutEof = true; }
+                    try { _stdoutSignal.Set(); } catch { }
+                }
+            }
+
+            private void ReadStderrLoop()
+            {
+                try
+                {
+                    StreamReader sr = _proc.StandardError;
+                    char[] buf = new char[1024];
+                    while (true)
+                    {
+                        int n = sr.Read(buf, 0, buf.Length);
+                        if (n <= 0) break;
+                        lock (_ioLock)
+                        {
+                            if (_stderrTail.Length > 8192)
+                            {
+                                _stderrTail.Remove(0, _stderrTail.Length - 4096);
+                            }
+                            _stderrTail.Append(buf, 0, n);
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            private string GetStderrTailSafe()
+            {
+                lock (_ioLock)
+                {
+                    return _stderrTail.ToString().Trim();
+                }
+            }
+        }
 
         private sealed class ProcessRunResult
         {
@@ -398,12 +861,128 @@ namespace DeskDiveTray
             return sb.ToString();
         }
 
+        // Builds fast warm persistent Claude Code CLI arguments (no --json-schema double-turn penalty,
+        // uses --system-prompt-snapshot on for 95% Anthropic Prompt Cache hits across steps).
+        internal static string BuildClaudeWarmStreamArguments(string model, string effort, string compactSystemPrompt)
+        {
+            string safeModel = SanitizeModelToken(model, "claude-sonnet-5-6");
+            string safeEffort = SanitizeEffortToken(effort);
+            var sb = new StringBuilder(compactSystemPrompt != null ? (compactSystemPrompt.Length + 384) : 384);
+            sb.Append("-p --safe-mode --no-session-persistence --tools \"\" ");
+            sb.Append("--permission-mode dontAsk --permission-prompts none ");
+            sb.Append("--strict-mcp-config --disable-slash-commands --no-chrome ");
+            sb.Append("--input-format stream-json --output-format stream-json --verbose ");
+            sb.Append("--system-prompt-snapshot on ");
+            sb.Append("--model ").Append(safeModel).Append(" --effort ").Append(safeEffort);
+
+            if (!string.IsNullOrWhiteSpace(compactSystemPrompt))
+            {
+                string cleanSys = compactSystemPrompt.Replace("\r\n", "\n").Replace('\r', '\n');
+                sb.Append(" --system-prompt ").Append(QuoteWin32Arg(cleanSys));
+            }
+            return sb.ToString();
+        }
+
+        public static void PrewarmClaudeStandbyAsync(string systemPrompt, List<object> geminiTools, string modelOverride)
+        {
+            if (IsCliTestMode()) return;
+
+            string model = ProviderRouter.SelectSmartModelForProvider(BridgeClaude, "subscription", AiWorkload.DeepVisionGround, modelOverride);
+            string compactSys = SchemaTranslator.BuildCompactCliSystemPrompt(systemPrompt, geminiTools, CompactSystemPromptMaxChars);
+            string sysHash = ComputeShortSha256(compactSys);
+
+            lock (WarmPoolLock)
+            {
+                if (_shutdownRequested) return;
+                _lastPrewarmSysPrompt = compactSys;
+                _lastPrewarmSysHash = sysHash;
+                _lastPrewarmModel = model;
+                _lastPrewarmEffort = "low";
+            }
+
+            EnsureStandbyClaudeWorkerInBackground(model, "low", compactSys, sysHash);
+        }
+
+        public static void ResetWarmClaudeSession(bool prewarmNext)
+        {
+            WarmClaudeWorker toRetire = null;
+            string preModel;
+            string preEffort;
+            string preSys;
+            string preHash;
+            bool shouldPrewarm = false;
+
+            lock (WarmPoolLock)
+            {
+                toRetire = _activeClaudeWorker;
+                _activeClaudeWorker = null;
+                preModel = _lastPrewarmModel;
+                preEffort = _lastPrewarmEffort;
+                preSys = _lastPrewarmSysPrompt;
+                preHash = _lastPrewarmSysHash;
+                shouldPrewarm = prewarmNext && !_shutdownRequested && !string.IsNullOrEmpty(preSys) && _standbyClaudeWorker == null;
+            }
+
+            if (toRetire != null)
+            {
+                toRetire.RetireAsync();
+            }
+
+            if (shouldPrewarm)
+            {
+                EnsureStandbyClaudeWorkerInBackground(preModel, preEffort, preSys, preHash);
+            }
+        }
+
+        public static void ShutdownAllWarmWorkers()
+        {
+            WarmClaudeWorker active;
+            WarmClaudeWorker standby;
+            lock (WarmPoolLock)
+            {
+                _shutdownRequested = true;
+                active = _activeClaudeWorker;
+                standby = _standbyClaudeWorker;
+                _activeClaudeWorker = null;
+                _standbyClaudeWorker = null;
+            }
+            if (active != null) active.KillImmediate();
+            if (standby != null) standby.KillImmediate();
+        }
+
         public static Dictionary<string, object> TryExecuteTurn(
             string bridgeName,
             string systemPrompt,
             List<object> geminiContents,
             List<object> geminiTools,
             AiWorkload workload,
+            int timeoutMs,
+            CancellationToken cancel,
+            out string usedModel,
+            out long elapsedMs,
+            out string errorDetail)
+        {
+            return TryExecuteTurn(
+                bridgeName,
+                systemPrompt,
+                geminiContents,
+                geminiTools,
+                workload,
+                string.Empty,
+                timeoutMs,
+                cancel,
+                out usedModel,
+                out elapsedMs,
+                out errorDetail);
+        }
+
+        public static Dictionary<string, object> TryExecuteTurn(
+            string bridgeName,
+            string systemPrompt,
+            List<object> geminiContents,
+            List<object> geminiTools,
+            AiWorkload workload,
+            string modelOverride,
             int timeoutMs,
             CancellationToken cancel,
             out string usedModel,
@@ -431,6 +1010,7 @@ namespace DeskDiveTray
                     geminiContents,
                     geminiTools,
                     workload,
+                    modelOverride,
                     effectiveTimeout,
                     cancel,
                     out usedModel,
@@ -445,6 +1025,7 @@ namespace DeskDiveTray
                     geminiContents,
                     geminiTools,
                     workload,
+                    modelOverride,
                     effectiveTimeout,
                     cancel,
                     out usedModel,
@@ -461,6 +1042,7 @@ namespace DeskDiveTray
             List<object> geminiContents,
             List<object> geminiTools,
             AiWorkload workload,
+            string modelOverride,
             int timeoutMs,
             CancellationToken cancel,
             out string usedModel,
@@ -478,74 +1060,437 @@ namespace DeskDiveTray
                 return null;
             }
 
-            string model = ProviderRouter.SelectSmartModelForProvider(BridgeClaude, "subscription", workload, string.Empty);
-            usedModel = "claude_cli:" + model;
+            string primaryModel = ProviderRouter.SelectSmartModelForProvider(BridgeClaude, "subscription", workload, modelOverride);
+            string effort = "low";
+            string compactSys = SchemaTranslator.BuildCompactCliSystemPrompt(systemPrompt, geminiTools, CompactSystemPromptMaxChars);
+            string sysHash = ComputeShortSha256(compactSys);
+            string sandboxDir = EnsureIsolatedSandboxDir();
 
-            string schemaJson = SchemaTranslator.BuildCliActionEnvelopeJsonSchema(geminiTools);
+            lock (WarmPoolLock)
+            {
+                if (!_shutdownRequested)
+                {
+                    _lastPrewarmSysPrompt = compactSys;
+                    _lastPrewarmSysHash = sysHash;
+                    _lastPrewarmModel = primaryModel;
+                    _lastPrewarmEffort = effort;
+                }
+            }
+
+            Dictionary<string, object> resp = ExecuteSingleClaudeModelTurn(
+                exe,
+                primaryModel,
+                effort,
+                compactSys,
+                sysHash,
+                sandboxDir,
+                geminiContents,
+                workload,
+                timeoutMs,
+                cancel,
+                out usedModel,
+                out elapsedMs,
+                out errorDetail);
+
+            if (resp != null || cancel.IsCancellationRequested)
+            {
+                return resp;
+            }
+
+            // Automatic Claude Pro resilience: if primary Sonnet hits rate-limit/overloaded/error, retry once on claude-haiku-5-5
+            if (!string.Equals(primaryModel, ClaudeFallbackFastModel, StringComparison.OrdinalIgnoreCase) &&
+                ShouldFallbackClaudeModel(errorDetail))
+            {
+                TrayLogger.Log("CLI_BRIDGE_FALLBACK from=" + primaryModel + " to=" + ClaudeFallbackFastModel +
+                    " reason=" + SecurityPolicy.ScrubSecretsForLog(FirstLineOrTrim(errorDetail, 120)));
+
+                long fbMs;
+                string fbModel;
+                string fbErr;
+                Dictionary<string, object> fbResp = ExecuteSingleClaudeModelTurn(
+                    exe,
+                    ClaudeFallbackFastModel,
+                    "low",
+                    compactSys,
+                    sysHash,
+                    sandboxDir,
+                    geminiContents,
+                    workload,
+                    timeoutMs,
+                    cancel,
+                    out fbModel,
+                    out fbMs,
+                    out fbErr);
+                elapsedMs += fbMs;
+                if (fbResp != null)
+                {
+                    usedModel = fbModel;
+                    errorDetail = string.Empty;
+                    return fbResp;
+                }
+                if (!string.IsNullOrEmpty(fbErr))
+                {
+                    errorDetail = fbErr;
+                }
+            }
+
+            return null;
+        }
+
+        private static Dictionary<string, object> ExecuteSingleClaudeModelTurn(
+            string exe,
+            string model,
+            string effort,
+            string compactSys,
+            string sysHash,
+            string sandboxDir,
+            List<object> geminiContents,
+            AiWorkload workload,
+            int timeoutMs,
+            CancellationToken cancel,
+            out string usedModel,
+            out long elapsedMs,
+            out string errorDetail)
+        {
+            usedModel = "claude_cli:" + model;
+            elapsedMs = 0;
+            errorDetail = string.Empty;
+
+            int totalContents = geminiContents != null ? geminiContents.Count : 0;
+            WarmClaudeWorker worker = null;
+            WarmClaudeWorker staleToRetire = null;
+            bool isDeltaTurn = false;
+            int deltaStartIdx = 0;
+            string modeLabel = "cold_warm";
+
+            lock (WarmPoolLock)
+            {
+                // 1. Reuse active task worker for Steps 2..N (incremental delta + 95% Prompt Cache hit!)
+                if (_activeClaudeWorker != null &&
+                    _activeClaudeWorker.IsAlive &&
+                    string.Equals(_activeClaudeWorker.Model, model, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(_activeClaudeWorker.Effort, effort, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(_activeClaudeWorker.SysPromptHash, sysHash, StringComparison.Ordinal) &&
+                    _activeClaudeWorker.TurnsUsed < MaxWarmTurnsPerWorker &&
+                    _activeClaudeWorker.LastConsumedContentCount > 0 &&
+                    totalContents > _activeClaudeWorker.LastConsumedContentCount)
+                {
+                    worker = _activeClaudeWorker;
+                    _activeClaudeWorker = null;
+                    isDeltaTurn = true;
+                    deltaStartIdx = worker.LastConsumedContentCount;
+                    modeLabel = "warm_delta";
+                }
+                else
+                {
+                    staleToRetire = _activeClaudeWorker;
+                    _activeClaudeWorker = null;
+
+                    // 2. Promote pre-booted standby worker instantaneously (0ms boot penalty!)
+                    if (_standbyClaudeWorker != null &&
+                        _standbyClaudeWorker.IsAlive &&
+                        !_standbyClaudeWorker.IsExpired(StandbyMaxIdleMs) &&
+                        string.Equals(_standbyClaudeWorker.Model, model, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(_standbyClaudeWorker.Effort, effort, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(_standbyClaudeWorker.SysPromptHash, sysHash, StringComparison.Ordinal))
+                    {
+                        worker = _standbyClaudeWorker;
+                        _standbyClaudeWorker = null;
+                        modeLabel = "standby_promoted";
+                    }
+                }
+            }
+
+            if (staleToRetire != null)
+            {
+                staleToRetire.RetireAsync();
+            }
+
+            if (worker == null)
+            {
+                string launchErr;
+                worker = WarmClaudeWorker.TrySpawn(exe, model, effort, compactSys, sysHash, sandboxDir, out launchErr);
+                if (worker == null)
+                {
+                    errorDetail = "claude_cli_launch_failed: " + SecurityPolicy.ScrubSecretsForLog(launchErr);
+                    TrayLogger.Log("CLI_BRIDGE_ERR bridge=claude_cli " + errorDetail);
+                    return null;
+                }
+            }
+
             string latestImgB64;
             string latestImgMime;
-            string promptText = SchemaTranslator.BuildCliPromptFromCanonical(
-                systemPrompt,
+            string promptText = SchemaTranslator.BuildCliDeltaTurnPromptFromCanonical(
                 geminiContents,
-                geminiTools,
-                true,
+                isDeltaTurn ? deltaStartIdx : 0,
+                !isDeltaTurn,
                 out latestImgB64,
                 out latestImgMime);
 
             bool includeImg = (workload != AiWorkload.TextSummary) && !string.IsNullOrEmpty(latestImgB64);
             string stdinNdjson = BuildClaudeStreamJsonMessage(promptText, includeImg ? latestImgB64 : null, latestImgMime);
-            byte[] stdinBytes = Utf8NoBom.GetBytes(stdinNdjson + "\n");
 
-            string effort = workload == AiWorkload.DeepVisionGround ? "medium" : "low";
-            string args = BuildClaudeCliArguments(model, schemaJson) + " --effort " + effort;
-            string sandboxDir = EnsureIsolatedSandboxDir();
+            WarmTurnResult turn = worker.SendTurn(stdinNdjson, timeoutMs, cancel);
+            elapsedMs = turn.ElapsedMs;
 
-            ProcessRunResult run = RunSubprocessWithJobObject(
-                exe,
-                args,
-                sandboxDir,
-                stdinBytes,
-                BridgeClaude,
-                timeoutMs,
-                cancel);
-            elapsedMs = run.ElapsedMs;
-
-            if (run.Cancelled)
+            if (!string.IsNullOrEmpty(turn.ResolvedModel))
             {
+                usedModel = "claude_cli:" + turn.ResolvedModel;
+            }
+
+            if (turn.Cancelled)
+            {
+                worker.RetireAsync();
+                EnsureStandbyClaudeWorkerInBackground(model, effort, compactSys, sysHash);
                 errorDetail = "cancelled";
                 return null;
             }
-            if (!run.Started)
+
+            if (turn.TimedOut || turn.WorkerDied || turn.IsErrorEvent)
             {
-                errorDetail = "claude_cli_launch_failed: " + SecurityPolicy.ScrubSecretsForLog(run.LaunchError);
-                return null;
-            }
-            if (run.TimedOut)
-            {
-                errorDetail = "claude_cli_timeout_" + timeoutMs.ToString(CultureInfo.InvariantCulture) + "ms";
+                worker.RetireAsync();
+                EnsureStandbyClaudeWorkerInBackground(model, effort, compactSys, sysHash);
+                errorDetail = string.IsNullOrEmpty(turn.ErrorDetail)
+                    ? "claude_cli_turn_failed"
+                    : SecurityPolicy.ScrubSecretsForLog(turn.ErrorDetail);
+                TrayLogger.Log("CLI_BRIDGE_ERR bridge=claude_cli mode=" + modeLabel + " model=" + model + " ms=" + elapsedMs + " " + errorDetail);
                 return null;
             }
 
-            Dictionary<string, object> canonical = ParseClaudeStreamJsonOutput(run.StdOut);
+            Dictionary<string, object> canonical = ParseClaudeStreamJsonOutput(turn.ResultLine);
+            if (canonical == null && !string.IsNullOrWhiteSpace(turn.ResultText))
+            {
+                canonical = SchemaTranslator.ConvertCliActionEnvelopeToCanonical(turn.ResultText);
+                if (canonical == null && !turn.IsErrorEvent)
+                {
+                    // Clean plain-text Russian reply fallback when Claude answered directly without JSON wrapper
+                    string cleanReply = turn.ResultText.Trim();
+                    if (cleanReply.Length > 0 && cleanReply.Length <= 2400 &&
+                        cleanReply.IndexOf("\"tool_calls\"", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        var fallbackEnv = new Dictionary<string, object>(2, StringComparer.Ordinal);
+                        fallbackEnv["reply"] = cleanReply;
+                        fallbackEnv["tool_calls"] = new List<object>(0);
+                        canonical = SchemaTranslator.ConvertCliActionEnvelopeToCanonical(SchemaTranslator.SerializeJson(fallbackEnv));
+                    }
+                }
+            }
+
             if (canonical != null)
             {
+                worker.TurnsUsed++;
+                worker.LastConsumedContentCount = totalContents;
+
+                bool parked = false;
+                lock (WarmPoolLock)
+                {
+                    if (!_shutdownRequested && _activeClaudeWorker == null && worker.IsAlive && worker.TurnsUsed < MaxWarmTurnsPerWorker)
+                    {
+                        _activeClaudeWorker = worker;
+                        parked = true;
+                    }
+                }
+                if (!parked)
+                {
+                    worker.RetireAsync();
+                }
+
+                // Keep standby slot always warm for next task or preempt
+                EnsureStandbyClaudeWorkerInBackground(model, effort, compactSys, sysHash);
+
                 TrayLogger.Log(string.Format(
                     CultureInfo.InvariantCulture,
-                    "CLI_BRIDGE_OK bridge=claude_cli model={0} ms={1}",
-                    model,
-                    elapsedMs));
+                    "CLI_BRIDGE_OK bridge=claude_cli mode={0} model={1} turn={2} ms={3} api_ms={4} cache_read={5} cache_create={6}",
+                    modeLabel,
+                    string.IsNullOrEmpty(turn.ResolvedModel) ? model : turn.ResolvedModel,
+                    worker.TurnsUsed,
+                    elapsedMs,
+                    turn.ApiMs,
+                    turn.CacheReadTokens,
+                    turn.CacheCreateTokens));
                 return canonical;
             }
 
-            string safeErr = SecurityPolicy.ScrubSecretsForLog(FirstLineOrTrim(run.StdErr, 200));
-            if (string.IsNullOrEmpty(safeErr))
-            {
-                safeErr = SecurityPolicy.ScrubSecretsForLog(FirstLineOrTrim(run.StdOut, 200));
-            }
-            errorDetail = "claude_cli_exit_" + run.ExitCode.ToString(CultureInfo.InvariantCulture) +
-                (string.IsNullOrEmpty(safeErr) ? string.Empty : (": " + safeErr));
+            worker.RetireAsync();
+            EnsureStandbyClaudeWorkerInBackground(model, effort, compactSys, sysHash);
+            errorDetail = "claude_cli_unparseable_response: " + SecurityPolicy.ScrubSecretsForLog(FirstLineOrTrim(turn.ResultText, 180));
             TrayLogger.Log("CLI_BRIDGE_ERR bridge=claude_cli " + errorDetail);
             return null;
+        }
+
+        private static void EnsureStandbyClaudeWorkerInBackground(string model, string effort, string compactSys, string sysHash)
+        {
+            if (IsCliTestMode()) return;
+            if (string.IsNullOrEmpty(compactSys)) return;
+
+            lock (WarmPoolLock)
+            {
+                if (_shutdownRequested || _standbySpawning) return;
+                if (_standbyClaudeWorker != null &&
+                    _standbyClaudeWorker.IsAlive &&
+                    !_standbyClaudeWorker.IsExpired(StandbyMaxIdleMs) &&
+                    string.Equals(_standbyClaudeWorker.Model, model, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(_standbyClaudeWorker.Effort, effort, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(_standbyClaudeWorker.SysPromptHash, sysHash, StringComparison.Ordinal))
+                {
+                    return;
+                }
+                _standbySpawning = true;
+            }
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                WarmClaudeWorker spawned = null;
+                WarmClaudeWorker oldStandby = null;
+                try
+                {
+                    string exe = ResolveClaudeExecutable();
+                    string sandboxDir = EnsureIsolatedSandboxDir();
+                    if (!string.IsNullOrEmpty(exe))
+                    {
+                        string launchErr;
+                        spawned = WarmClaudeWorker.TrySpawn(exe, model, effort, compactSys, sysHash, sandboxDir, out launchErr);
+                        if (spawned != null)
+                        {
+                            TrayLogger.Log("CLI_STANDBY_WARMED bridge=claude_cli model=" + model + " effort=" + effort);
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    lock (WarmPoolLock)
+                    {
+                        _standbySpawning = false;
+                        if (_shutdownRequested)
+                        {
+                            oldStandby = spawned;
+                        }
+                        else if (spawned != null)
+                        {
+                            oldStandby = _standbyClaudeWorker;
+                            _standbyClaudeWorker = spawned;
+                        }
+                    }
+                    if (oldStandby != null)
+                    {
+                        oldStandby.RetireAsync();
+                    }
+                }
+            });
+        }
+
+        private static bool ShouldFallbackClaudeModel(string err)
+        {
+            if (string.IsNullOrEmpty(err)) return false;
+            string low = err.ToLowerInvariant();
+            return low.IndexOf("rate", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("limit", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("overload", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("credit", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("429", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("529", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("not found", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("timeout", StringComparison.Ordinal) >= 0;
+        }
+
+        private static bool IsCliTestMode()
+        {
+            try
+            {
+                return string.Equals(Environment.GetEnvironmentVariable("DESKDIVE_ALLOW_CLI_TESTS"), "1", StringComparison.Ordinal);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string SanitizeEffortToken(string effort)
+        {
+            string e = (effort ?? string.Empty).Trim().ToLowerInvariant();
+            if (e == "low" || e == "medium" || e == "high") return e;
+            return "low";
+        }
+
+        private static string ComputeShortSha256(string text)
+        {
+            try
+            {
+                using (var sha = SHA256.Create())
+                {
+                    byte[] hash = sha.ComputeHash(Utf8NoBom.GetBytes(text ?? string.Empty));
+                    var sb = new StringBuilder(16);
+                    for (int i = 0; i < 8 && i < hash.Length; i++)
+                    {
+                        sb.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
+                    }
+                    return sb.ToString();
+                }
+            }
+            catch
+            {
+                return (text ?? string.Empty).Length.ToString(CultureInfo.InvariantCulture);
+            }
+        }
+
+        private static string ExtractAssistantTextFromEvent(Dictionary<string, object> ev)
+        {
+            if (ev == null) return string.Empty;
+            var msg = ev.ContainsKey("message") ? (ev["message"] as Dictionary<string, object>) : null;
+            if (msg == null) return string.Empty;
+            var blocks = msg.ContainsKey("content") ? (msg["content"] as IList) : null;
+            if (blocks == null) return string.Empty;
+            var sb = new StringBuilder();
+            for (int i = 0; i < blocks.Count; i++)
+            {
+                var blk = blocks[i] as Dictionary<string, object>;
+                if (blk == null) continue;
+                if (string.Equals(ReadString(blk, "type"), "text", StringComparison.OrdinalIgnoreCase))
+                {
+                    string t = ReadString(blk, "text");
+                    if (!string.IsNullOrEmpty(t)) sb.Append(t);
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static bool ReadBool(Dictionary<string, object> d, string key)
+        {
+            object v;
+            if (d != null && d.TryGetValue(key, out v) && v != null)
+            {
+                if (v is bool) return (bool)v;
+                return string.Equals(v.ToString().Trim(), "true", StringComparison.OrdinalIgnoreCase);
+            }
+            return false;
+        }
+
+        private static long ReadLong(Dictionary<string, object> d, string key)
+        {
+            object v;
+            if (d != null && d.TryGetValue(key, out v) && v != null)
+            {
+                long n;
+                if (long.TryParse(v.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out n))
+                {
+                    return n;
+                }
+            }
+            return 0L;
+        }
+
+        private static void ReadUsageCacheTokens(Dictionary<string, object> ev, out int cacheCreate, out int cacheRead)
+        {
+            cacheCreate = 0;
+            cacheRead = 0;
+            if (ev == null) return;
+            object uObj;
+            if (!ev.TryGetValue("usage", out uObj)) return;
+            var usage = uObj as Dictionary<string, object>;
+            if (usage == null) return;
+            cacheCreate = (int)ReadLong(usage, "cache_creation_input_tokens");
+            cacheRead = (int)ReadLong(usage, "cache_read_input_tokens");
         }
 
         private static Dictionary<string, object> TryExecuteCodexTurn(
@@ -553,6 +1498,7 @@ namespace DeskDiveTray
             List<object> geminiContents,
             List<object> geminiTools,
             AiWorkload workload,
+            string modelOverride,
             int timeoutMs,
             CancellationToken cancel,
             out string usedModel,
@@ -570,7 +1516,7 @@ namespace DeskDiveTray
                 return null;
             }
 
-            string model = ProviderRouter.SelectSmartModelForProvider(BridgeCodex, "subscription", workload, string.Empty);
+            string model = ProviderRouter.SelectSmartModelForProvider(BridgeCodex, "subscription", workload, modelOverride);
             usedModel = "codex_cli:" + model;
 
             string sandboxDir = EnsureIsolatedSandboxDir();

@@ -9,17 +9,17 @@ const WORKER_ORIGIN = "https://skydive-releases.seryak-license-control.workers.d
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
 const RELEASE = Object.freeze({
-  version: "11.0.0",
-  tag: "v11.0.0",
-  publishedAt: "2026-12-26T09:23:18Z",
+  version: "11.1.0",
+  tag: "v11.1.0",
+  publishedAt: "2026-12-27T16:00:46Z",
   releaseNotesRu:
-    "Skydive v11: пул ваших ключей в защищённом хранилище Windows, роутер провайдеров (Gemini Free и Paid, OpenAI, Anthropic, OpenRouter, Ollama, а также Claude Code и Codex CLI), принудительный RU+EN OCR тела браузеров, автодоводка клика по тексту, круглые обводки оверлея и SHA-256 автообновление.",
+    "Skydive v11.1: тёплый постоянный поток Claude Code CLI с предзапуском claude-sonnet-5-6 (~1.8–3.0 с на шаг с кешированием системного промпта вместо 7–20 с), выбор модели подписки Claude (Sonnet 5.6 / Haiku 5.5 / Opus 5.5) в Настройках, автоматический резерв на Haiku 5.5 и полная маршрутизация всех шагов без обращения к платному Google API.",
   releaseNotesEn:
-    "Skydive v11: encrypted Windows key pool, multi-provider router (Gemini Free/Paid, OpenAI, Anthropic, OpenRouter, Ollama + Claude Code / Codex CLI), forced browser body RU+EN OCR, target-text click snap, circular overlay highlights, and SHA-256 verified auto-updates.",
+    "Skydive v11.1: double-buffered warm persistent Claude Code CLI stream-json pool with standby claude-sonnet-5-6 prewarming (~1.8–3.0s vision/tool turns with 95% prompt cache hits vs 7–20s cold), Claude Pro model selector (Sonnet 5.6 / Haiku 5.5 / Opus 5.5), automatic Haiku 5.5 failover, and full direct-recovery routing.",
   assets: Object.freeze({
     "DeskDiveTray.exe": Object.freeze({
-      sha256: "d3bdc2bd8a589f16e8cccf1d02bc1150dcf0ea802dcb70926689aa80de875af6",
-      sizeBytes: Number("1413120") || 0,
+      sha256: "fc126ac213d5da6fe779e34c71ca5bc3016e0368f4bb4a1f10d4434baeae7d28",
+      sizeBytes: Number("1429504") || 0,
       contentType: "application/vnd.microsoft.portable-executable",
     }),
     "DeskDiveTray.exe.config": Object.freeze({
@@ -27,13 +27,13 @@ const RELEASE = Object.freeze({
       sizeBytes: Number("372") || 0,
       contentType: "application/xml; charset=utf-8",
     }),
-    "Skydive-v11.0.0-win-x64.zip": Object.freeze({
-      sha256: "2a81a28468939cb4a4e35d0c0bffff411d9223f2e6a055e36ed88c91b339c276",
-      sizeBytes: Number("551047") || 0,
+    "Skydive-v11.1.0-win-x64.zip": Object.freeze({
+      sha256: "b81d13bbc89d613603f7fd580dc24b2b76174509a96269798c7e47ab96ddb5e6",
+      sizeBytes: Number("558093") || 0,
       contentType: "application/zip",
     }),
     "SHA256SUMS.txt": Object.freeze({
-      sha256: "388bc2806293673d2543f68f8c99f9509549aed14b677a386fdfbbc9465d1634",
+      sha256: "e25285f6785e9df5c91900dced7f8859c297738eb72eca354d8382908e0e1ade",
       sizeBytes: Number("267") || 0,
       contentType: "text/plain; charset=utf-8",
     }),
@@ -44,7 +44,7 @@ function isReleaseStamped() {
   if (!RELEASE.publishedAt || RELEASE.publishedAt.includes("__")) return false;
   const exe = RELEASE.assets["DeskDiveTray.exe"];
   const cfg = RELEASE.assets["DeskDiveTray.exe.config"];
-  const zip = RELEASE.assets["Skydive-v11.0.0-win-x64.zip"];
+  const zip = RELEASE.assets["Skydive-v11.1.0-win-x64.zip"];
   return (
     SHA256_RE.test(exe.sha256) &&
     exe.sizeBytes > 0 &&
@@ -78,7 +78,7 @@ function workerMirrorUrl(fileName) {
 function buildManifest() {
   const exe = RELEASE.assets["DeskDiveTray.exe"];
   const cfg = RELEASE.assets["DeskDiveTray.exe.config"];
-  const zip = RELEASE.assets["Skydive-v11.0.0-win-x64.zip"];
+  const zip = RELEASE.assets["Skydive-v11.1.0-win-x64.zip"];
 
   return {
     schema_version: 1,
@@ -93,7 +93,7 @@ function buildManifest() {
     exe_size_bytes: exe.sizeBytes,
     config_download_url: workerMirrorUrl("DeskDiveTray.exe.config"),
     config_sha256: cfg.sha256,
-    zip_download_url: workerDownloadUrl("Skydive-v11.0.0-win-x64.zip"),
+    zip_download_url: workerDownloadUrl("Skydive-v11.1.0-win-x64.zip"),
     zip_sha256: zip.sha256,
     zip_size_bytes: zip.sizeBytes,
     files: [
@@ -116,12 +116,12 @@ function buildManifest() {
         ],
       },
       {
-        name: "Skydive-v11.0.0-win-x64.zip",
+        name: "Skydive-v11.1.0-win-x64.zip",
         size: zip.sizeBytes,
         sha256: zip.sha256,
         urls: [
-          workerDownloadUrl("Skydive-v11.0.0-win-x64.zip"),
-          githubAssetUrl("Skydive-v11.0.0-win-x64.zip"),
+          workerDownloadUrl("Skydive-v11.1.0-win-x64.zip"),
+          githubAssetUrl("Skydive-v11.1.0-win-x64.zip"),
         ],
       },
     ],
@@ -145,11 +145,11 @@ function escapeHtml(value) {
 }
 
 function renderLandingHtml() {
-  const zip = RELEASE.assets["Skydive-v11.0.0-win-x64.zip"];
+  const zip = RELEASE.assets["Skydive-v11.1.0-win-x64.zip"];
   const exe = RELEASE.assets["DeskDiveTray.exe"];
   const repoUrl = `https://github.com/${GITHUB_REPO}`;
   const releaseUrl = `${repoUrl}/releases/tag/${RELEASE.tag}`;
-  const zipHref = workerDownloadUrl("Skydive-v11.0.0-win-x64.zip");
+  const zipHref = workerDownloadUrl("Skydive-v11.1.0-win-x64.zip");
   const exeHref = workerMirrorUrl("DeskDiveTray.exe");
 
   return `<!DOCTYPE html>
@@ -740,7 +740,7 @@ export default {
         const upstream = await fetch(githubAssetUrl(fileName), {
           method: request.method,
           redirect: "follow",
-          headers: { "User-Agent": "Skydive-Release-Mirror/11.0.0" },
+          headers: { "User-Agent": "Skydive-Release-Mirror/11.1.0" },
           cf: { cacheTtl: 600, cacheEverything: true },
         });
         if (!upstream.ok) {

@@ -4794,8 +4794,9 @@ namespace DeskDiveTray
                     string.Equals(mAntFast, "claude-haiku-4-5", StringComparison.OrdinalIgnoreCase) &&
                     mOrDeep.IndexOf("claude-sonnet", StringComparison.OrdinalIgnoreCase) >= 0 &&
                     mOrFast.IndexOf("gpt-4.1-mini", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                    string.Equals(mClDeep, "sonnet", StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(mClFast, "haiku", StringComparison.OrdinalIgnoreCase) &&
+                    (mClDeep.IndexOf("sonnet", StringComparison.OrdinalIgnoreCase) >= 0) &&
+                    (mClFast.IndexOf("sonnet", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     mClFast.IndexOf("haiku", StringComparison.OrdinalIgnoreCase) >= 0) &&
                     string.Equals(mCxDeep, "gpt-5.1", StringComparison.OrdinalIgnoreCase) &&
                     string.Equals(mCxFast, "gpt-5-mini", StringComparison.OrdinalIgnoreCase) &&
                     string.Equals(mOverride, "custom-v11-vision", StringComparison.Ordinal);
@@ -5349,7 +5350,7 @@ namespace DeskDiveTray
             string tmpHealthDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "skydive_v11_health_" + Guid.NewGuid().ToString("N"));
             try
             {
-                bool curVerOk = string.Equals(AutoUpdater.CurrentVersion, "11.0.0", StringComparison.Ordinal);
+                bool curVerOk = AutoUpdater.CompareSemVer(AutoUpdater.CurrentVersion, "11.0.0") >= 0;
                 bool semVerOk =
                     AutoUpdater.CompareSemVer("11.0.0", "11.0.0") == 0 &&
                     AutoUpdater.CompareSemVer("11.0.0", "11.0.1") < 0 &&
@@ -5421,7 +5422,7 @@ namespace DeskDiveTray
                 string stampFile = WritePostUpdateHealthStamp(tmpHealthDir);
                 bool stampOk = !string.IsNullOrEmpty(stampFile) &&
                                File.Exists(stampFile) &&
-                               File.ReadAllText(stampFile, Encoding.UTF8).IndexOf("11.0.0", StringComparison.Ordinal) >= 0;
+                               File.ReadAllText(stampFile, Encoding.UTF8).IndexOf(AutoUpdater.CurrentVersion, StringComparison.Ordinal) >= 0;
 
                 bool ok = curVerOk && semVerOk && parseGoodOk && parseBadRejected &&
                           shaVerifyOk && peVerifyOk && swapScriptOk && sec3SmartQuoteSafe && stampOk;
@@ -5545,7 +5546,7 @@ namespace DeskDiveTray
                     bool mNoBom = !(mb.Length >= 3 && mb[0] == 0xEF && mb[1] == 0xBB && mb[2] == 0xBF);
                     string mText = Encoding.UTF8.GetString(mb);
                     manifestAndBatOk = manifestAndBatOk && mNoBom &&
-                                       mText.IndexOf("11.0.0.0", StringComparison.Ordinal) >= 0 &&
+                                       mText.IndexOf(AutoUpdater.CurrentVersion + ".0", StringComparison.Ordinal) >= 0 &&
                                        mText.IndexOf("Skydive v11", StringComparison.Ordinal) >= 0;
                 }
                 string batPath = System.IO.Path.Combine(baseDir, "Build_Skydive.bat");
