@@ -27,12 +27,13 @@ namespace DeskDiveTray
         public const string BridgeClaude = "claude_cli";
         public const string BridgeCodex = "codex_cli";
 
-        private const int ProbeTimeoutMs = 4000;
+        private const int ProbeTimeoutMs = 15000;
         private const int DefaultFastTimeoutMs = 18000;
         private const int DefaultDeepTimeoutMs = 35000;
         private const int MaxStdoutChars = 2 * 1024 * 1024;
         private const int MaxStderrChars = 65536;
         private const ulong StatusCacheTtlMs = 20000UL;
+        private const ulong StatusCachePositiveTtlMs = 300000UL;
         private const ulong StandbyMaxIdleMs = 15UL * 60UL * 1000UL;
         private const int MaxWarmTurnsPerWorker = 12;
         private const int CompactSystemPromptMaxChars = 13500;
@@ -129,6 +130,15 @@ namespace DeskDiveTray
                     }
                     try { return _proc != null && !_proc.HasExited; }
                     catch { return false; }
+                }
+            }
+
+            public int ProcessId
+            {
+                get
+                {
+                    try { return _proc != null ? _proc.Id : 0; }
+                    catch { return 0; }
                 }
             }
 
@@ -654,44 +664,86 @@ namespace DeskDiveTray
 
             string sandboxDir = EnsureIsolatedSandboxDir();
 
-            ProcessRunResult verRes = RunSubprocessWithJobObject(
-                exe,
-                "--version",
-                sandboxDir,
-                null,
-                BridgeClaude,
-                ProbeTimeoutMs,
-                CancellationToken.None);
-            if (verRes.Started && !verRes.TimedOut && verRes.ExitCode == 0)
+            // Run --version and auth status in parallel so Windows cold startup latency (~5-8s) is paid once, not twice.
+            ProcessRunResult verRes = null;
+            using (var verDone = new ManualResetEvent(false))
             {
-                status.Version = ExtractVersionToken(verRes.StdOut);
-            }
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        verRes = RunSubprocessWithJobObject(
+                            exe,
+                            "--version",
+                            sandboxDir,
+                            null,
+                            BridgeClaude,
+                            ProbeTimeoutMs,
+                            CancellationToken.None);
+                    }
+                    catch { }
+                    finally
+                    {
+                        try { verDone.Set(); } catch { }
+                    }
+                });
 
-            // Official auth status probe (ZERO scraping of local auth/credential files!)
-            ProcessRunResult authRes = RunSubprocessWithJobObject(
-                exe,
-                "auth status",
-                sandboxDir,
-                null,
-                BridgeClaude,
-                ProbeTimeoutMs,
-                CancellationToken.None);
+                // Official auth status probe (ZERO scraping of local auth/credential files!)
+                ProcessRunResult authRes = RunSubprocessWithJobObject(
+                    exe,
+                    "auth status",
+                    sandboxDir,
+                    null,
+                    BridgeClaude,
+                    ProbeTimeoutMs,
+                    CancellationToken.None);
 
-            bool loggedIn = false;
-            if (authRes.Started && !authRes.TimedOut)
-            {
-                loggedIn = ParseClaudeAuthStatus(authRes.StdOut, authRes.StdErr, authRes.ExitCode);
-            }
+                verDone.WaitOne(ProbeTimeoutMs);
 
-            status.LoggedIn = loggedIn;
-            string verSuffix = string.IsNullOrEmpty(status.Version) ? string.Empty : (" (v" + status.Version + ")");
-            if (loggedIn)
-            {
-                status.SummaryRu = "Claude Code CLI подключён" + verSuffix;
-            }
-            else
-            {
-                status.SummaryRu = "Claude Code найден" + verSuffix + ", но вход не выполнен (запустите claude auth login)";
+                if (verRes != null && verRes.Started && !verRes.TimedOut && verRes.ExitCode == 0)
+                {
+                    status.Version = ExtractVersionToken(verRes.StdOut);
+                }
+
+                bool loggedIn = false;
+                string subPlan = string.Empty;
+                if (authRes.Started && !authRes.TimedOut)
+                {
+                    loggedIn = ParseClaudeAuthStatus(authRes.StdOut, authRes.StdErr, authRes.ExitCode);
+                    subPlan = ExtractClaudeSubscriptionBadge(authRes.StdOut);
+                }
+                else if (authRes.TimedOut)
+                {
+                    TrayLogger.Log("CLI_PROBE_TIMEOUT bridge=claude_cli timeout_ms=" + ProbeTimeoutMs);
+                }
+
+                status.LoggedIn = loggedIn;
+                string meta = string.Empty;
+                if (!string.IsNullOrEmpty(subPlan) && !string.IsNullOrEmpty(status.Version))
+                {
+                    meta = " (" + subPlan + ", v" + status.Version + ")";
+                }
+                else if (!string.IsNullOrEmpty(subPlan))
+                {
+                    meta = " (" + subPlan + ")";
+                }
+                else if (!string.IsNullOrEmpty(status.Version))
+                {
+                    meta = " (v" + status.Version + ")";
+                }
+
+                if (loggedIn)
+                {
+                    status.SummaryRu = "Claude Code CLI подключён" + meta;
+                }
+                else if (authRes.TimedOut)
+                {
+                    status.SummaryRu = "Claude Code найден" + meta + ", проверка входа не успела завершиться (нажмите «Проверить»)";
+                }
+                else
+                {
+                    status.SummaryRu = "Claude Code найден" + meta + ", но вход не выполнен (запустите claude auth login --claudeai)";
+                }
             }
 
             UpdateCachedStatus(BridgeClaude, status);
@@ -773,7 +825,8 @@ namespace DeskDiveTray
             {
                 CliBridgeStatus cached = isClaude ? _cachedClaudeStatus : _cachedCodexStatus;
                 ulong tick = isClaude ? _cachedClaudeTick : _cachedCodexTick;
-                if (cached != null && now >= tick && (now - tick) < StatusCacheTtlMs)
+                ulong ttl = (cached != null && cached.LoggedIn) ? StatusCachePositiveTtlMs : StatusCacheTtlMs;
+                if (cached != null && now >= tick && (now - tick) < ttl)
                 {
                     return CloneStatus(cached);
                 }
@@ -1352,11 +1405,18 @@ namespace DeskDiveTray
                         spawned = WarmClaudeWorker.TrySpawn(exe, model, effort, compactSys, sysHash, sandboxDir, out launchErr);
                         if (spawned != null)
                         {
-                            TrayLogger.Log("CLI_STANDBY_WARMED bridge=claude_cli model=" + model + " effort=" + effort);
+                            TrayLogger.Log("CLI_STANDBY_WARMED bridge=claude_cli model=" + model + " effort=" + effort + " pid=" + spawned.ProcessId);
+                        }
+                        else
+                        {
+                            TrayLogger.Log("CLI_STANDBY_WARM_ERR bridge=claude_cli err=" + SecurityPolicy.ScrubSecretsForLog(launchErr));
                         }
                     }
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    TrayLogger.Log("CLI_STANDBY_WARM_ERR bridge=claude_cli ex=" + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+                }
                 finally
                 {
                     lock (WarmPoolLock)
@@ -1845,6 +1905,30 @@ namespace DeskDiveTray
             }
 
             return false;
+        }
+
+        private static string ExtractClaudeSubscriptionBadge(string stdout)
+        {
+            if (string.IsNullOrWhiteSpace(stdout)) return string.Empty;
+            Dictionary<string, object> obj = SchemaTranslator.ParseJsonObject(stdout);
+            if (obj == null)
+            {
+                int brace = stdout.IndexOf('{');
+                int endBrace = stdout.LastIndexOf('}');
+                if (brace >= 0 && endBrace > brace)
+                {
+                    obj = SchemaTranslator.ParseJsonObject(stdout.Substring(brace, endBrace - brace + 1));
+                }
+            }
+            if (obj == null) return string.Empty;
+            string raw = ReadString(obj, "subscriptionType").Trim();
+            if (string.IsNullOrEmpty(raw)) return string.Empty;
+            string low = raw.ToLowerInvariant();
+            if (low == "pro") return "Pro";
+            if (low == "max") return "Max";
+            if (low == "team") return "Team";
+            if (low == "enterprise") return "Enterprise";
+            return raw.Length <= 20 ? raw : raw.Substring(0, 20);
         }
 
         private static bool ParseCodexLoginStatus(string stdout, string stderr, int exitCode)

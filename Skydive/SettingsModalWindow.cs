@@ -645,8 +645,8 @@ namespace DeskDiveTray
             if (!_isQaSnapshotMode && !_cliProbedOnce)
             {
                 _cliProbedOnce = true;
-                ProbeClaudeAsync();
-                ProbeCodexAsync();
+                ProbeClaudeAsync(true);
+                ProbeCodexAsync(true);
             }
         }
 
@@ -1927,8 +1927,8 @@ namespace DeskDiveTray
             if (index == 1 && !_cliProbedOnce && !_isQaSnapshotMode)
             {
                 _cliProbedOnce = true;
-                ProbeClaudeAsync();
-                ProbeCodexAsync();
+                ProbeClaudeAsync(true);
+                ProbeCodexAsync(true);
             }
         }
 
@@ -2443,7 +2443,7 @@ namespace DeskDiveTray
             }
         }
 
-        private void ProbeClaudeAsync()
+        private void ProbeClaudeAsync(bool useCacheIfFresh = false)
         {
             if (_probeClaudeBtn != null) _probeClaudeBtn.SetDisabled(true);
             SetCliCardStatus(_claudeBadge, _claudeBadgeText, _claudeMetaText, false, false, "Проверка…", "Проверяю Claude Code CLI…");
@@ -2453,7 +2453,9 @@ namespace DeskDiveTray
                 CliBridgeStatus status = null;
                 try
                 {
-                    status = CliBridgeProvider.ProbeClaudeCodeCli();
+                    status = useCacheIfFresh
+                        ? CliBridgeProvider.GetCachedOrProbeStatus(CliBridgeProvider.BridgeClaude, true)
+                        : CliBridgeProvider.ProbeClaudeCodeCli();
                 }
                 catch { }
 
@@ -2470,7 +2472,7 @@ namespace DeskDiveTray
             });
         }
 
-        private void ProbeCodexAsync()
+        private void ProbeCodexAsync(bool useCacheIfFresh = false)
         {
             if (_probeCodexBtn != null) _probeCodexBtn.SetDisabled(true);
             SetCliCardStatus(_codexBadge, _codexBadgeText, _codexMetaText, false, false, "Проверка…", "Проверяю OpenAI Codex CLI…");
@@ -2480,7 +2482,9 @@ namespace DeskDiveTray
                 CliBridgeStatus status = null;
                 try
                 {
-                    status = CliBridgeProvider.ProbeCodexCli();
+                    status = useCacheIfFresh
+                        ? CliBridgeProvider.GetCachedOrProbeStatus(CliBridgeProvider.BridgeCodex, true)
+                        : CliBridgeProvider.ProbeCodexCli();
                 }
                 catch { }
 

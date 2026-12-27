@@ -536,11 +536,27 @@ namespace DeskDiveTray
             if (strategy != CliBridgeProvider.BridgeClaude && strategy != "auto") return;
 
             string preferredModel = _settings.PreferredSmartModel ?? string.Empty;
+            bool explicitClaude = (strategy == CliBridgeProvider.BridgeClaude);
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
                     if (_exiting || _disposed) return;
+                    if (explicitClaude)
+                    {
+                        // Explicit claude_cli mode: spawn standby worker IMMEDIATELY (0ms exe check, 0 API tokens idle),
+                        // then warm auth status cache in background so Settings Hub Tab 2 opens instantly green.
+                        if (!string.IsNullOrEmpty(CliBridgeProvider.ResolveClaudeExecutable()))
+                        {
+                            CliBridgeProvider.PrewarmClaudeStandbyAsync(
+                                SkydiveEngine.GetCachedSystemPromptForPrewarm(),
+                                SkydiveEngine.GetCachedToolsSchemaForPrewarm(),
+                                preferredModel);
+                            CliBridgeProvider.GetCachedOrProbeStatus(CliBridgeProvider.BridgeClaude, true);
+                        }
+                        return;
+                    }
+
                     CliBridgeStatus st = CliBridgeProvider.GetCachedOrProbeStatus(CliBridgeProvider.BridgeClaude, true);
                     if (st != null && st.Installed && st.LoggedIn)
                     {
