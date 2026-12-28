@@ -57,7 +57,7 @@ namespace DeskDiveTray
             RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
         private static readonly Regex KeyHeaderOrEnvRegex = new Regex(
-            @"(?i)(?<![а-яёa-z0-9_])((?:x-goog-api-key|gemini_api_key|api[_-]?key|api[_-]?secret|client[_-]?secret|secret[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|password|passcode|парол[ьяею])\s*[:=]\s*)[^\s,;""']+",
+            @"(?i)(?<![\p{L}\p{N}_])((?:x-goog-api-key|gemini_api_key|api[_-]?key|api[_-]?secret|client[_-]?secret|secret[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|password|passcode|парол[ьяею])\s*[:=]\s*)(?!(?:true|false|null)(?=$|[\s,;""'\)\]}]))[^\s,;""']+",
             RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
         private static readonly Regex QuerySecretParamRegex = new Regex(
@@ -96,11 +96,11 @@ namespace DeskDiveTray
             RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
         private static readonly Regex LeadingPasswordOrPinRegex = new Regex(
-            @"(?i)(?<![а-яёa-z0-9])((?:парол[ьяею]|пин[\s\-]?код|pin[\s\-]?code|password|passcode)(?:\s+(?:это|is))?\s*[:=\-\u2013\u2014]\s*(?:(?:это|is)\s+)?|(?:парол[ьяею]|пин[\s\-]?код|pin[\s\-]?code|password|passcode)\s+(?:(?:это|is)\s+)?(?=[A-Za-z0-9_\-!@#$%^&*]*\d))[^\s,;""']+",
+            @"(?i)(?<![\p{L}\p{N}_])((?:парол[ьяею]|пин[\s\-]?код|pin[\s\-]?code|password|passcode)(?:\s+(?:это|is))?\s*[:=\-\u2013\u2014]\s*(?:(?:это|is)\s+)?|(?:парол[ьяею]|пин[\s\-]?код|pin[\s\-]?code|password|passcode)\s+(?:(?:это|is)\s+)?(?=[A-Za-z0-9_\-!@#$%^&*]*\d))(?!(?:true|false|null)(?=$|[\s,;""'\)\]}]))[^\s,;""']+",
             RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
         private static readonly Regex TrailingPasswordOrPinRegex = new Regex(
-            @"(?i)(?<![а-яёa-z0-9])(?:[0-9]{3,16}|[A-Za-z_\-!@#$%^&*]+[0-9][A-Za-z0-9_\-!@#$%^&*]{0,63}|[0-9]+[A-Za-z_\-!@#$%^&*][A-Za-z0-9_\-!@#$%^&*]{1,63})(\s*[,:\-\u2013\u2014]?\s+(?:это\s+)?(?:(?:мой|мои|наш|новый|старый|текущий|my|the)\s+)?(?:парол[ьяею]|password|passcode|пин[\s\-]?код|pin[\s\-]?code))(?![а-яёa-z0-9])",
+            @"(?i)(?<![\p{L}\p{N}_])(?:[0-9]{3,16}|[A-Za-z_\-!@#$%^&*]+[0-9][A-Za-z0-9_\-!@#$%^&*]{0,63}|[0-9]+[A-Za-z_\-!@#$%^&*][A-Za-z0-9_\-!@#$%^&*]{1,63})(\s*[,:\-\u2013\u2014]?\s+(?:это\s+)?(?:(?:мой|мои|наш|новый|старый|текущий|my|the)\s+)?(?:парол[ьяею]|password|passcode|пин[\s\-]?код|pin[\s\-]?code))(?![\p{L}\p{N}_])",
             RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
         // Prompt injection marker scrubbing
@@ -169,6 +169,9 @@ namespace DeskDiveTray
                 "key3.db",
                 "logins.json",
                 "api_key.dpapi",
+                "account_credentials.dpapi",
+                "provider_vault.dpapi",
+                "personal_kb.json",
                 ".netrc",
                 "_netrc",
                 ".npmrc",
@@ -184,7 +187,11 @@ namespace DeskDiveTray
             "id_rsa",
             "id_ed25519",
             "id_ecdsa",
-            "id_dsa"
+            "id_dsa",
+            "account_credentials",
+            "provider_vault",
+            "personal_kb",
+            "api_key.dpapi"
         };
 
         // Secret file extensions
@@ -197,7 +204,8 @@ namespace DeskDiveTray
                 ".p12",
                 ".kdbx",
                 ".ppk",
-                ".jks"
+                ".jks",
+                ".dpapi"
             },
             StringComparer.OrdinalIgnoreCase);
 
@@ -375,12 +383,12 @@ namespace DeskDiveTray
 
         // Shell hard-block patterns (secret exfiltration)
         private static readonly Regex ShellSecretHardBlockRegex = new Regex(
-            @"(?i)(deskdive[\\/]+env\b|\.config[\\/]+deskdive|\.gemini[\\/]+config(?:[\\/]|$|\b)|\bauth\.toml\b|\bconfig\.json\b|(?:^|[\\/\s""'])\.env(?:\.[a-z0-9_\-]+)?\b|\bcredentials\.(?:json|toml)\b|\.(?:pem|key|pfx|p12|kdbx|ppk|jks)\b|\.(?:git-credentials|netrc|npmrc|pypirc)\b|gemini_api_key|api_key\.dpapi|agent-desktop-apps\.json|\.ssh[\\/]+id_|[\\/]\.ssh(?:[\\/]|$)|\blogin\s+data\b|\bweb\s+data(?:-journal)?\b|\bsecure\s+preferences\b|\blocal\s+state\b|\bcookies(?:-journal)?\b|\btdata\b|microsoft[\\/]+protect|[\\/]+protect\b|cryptunprotectdata|protecteddata|key4\.db|logins\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.gnupg[\\/]|(?:get-childitem|gci|get-item|gi|dir|ls|get-content|gc|cat|type|set-location|sl|cd|chdir|push-location|pushd)\b[^\r\n|;]*?\benv\s*:|(?:^|[\s""'=:;(\[,|{])env\s*:|\benvironment\s*::|\bgetenvironmentvariables?\b|\bcmd(?:\.exe)?\b[^\r\n]*?[-/][ckr](?:\s*[""'(]*\s*|(?:\s|[""'(])[^\r\n]*?[&|(\s""'])set\b)",
+            @"(?i)(deskdive[\\/]+env\b|\.config[\\/]+deskdive|\.gemini[\\/]+config(?:[\\/]|$|\b)|\bauth\.toml\b|\bconfig\.json\b|(?:^|[\\/\s""'])\.env(?:\.[a-z0-9_\-]+)?\b|\bcredentials\.(?:json|toml)\b|\.(?:pem|key|pfx|p12|kdbx|ppk|jks|dpapi)\b|\.(?:git-credentials|netrc|npmrc|pypirc)\b|gemini_api_key|api_key\.dpapi|\baccount_credentials|\bprovider_vault|\bpersonal_kb|(?:appdata[\\/]+roaming|\$\{?env:appdata\}?|%appdata%)[\\/]+deskdive\b|\bcrypt32(?:\.dll)?\b|\bwin32crypt\b|agent-desktop-apps\.json|\.ssh[\\/]+id_|[\\/]\.ssh(?:[\\/]|$)|\blogin\s+data\b|\bweb\s+data(?:-journal)?\b|\bsecure\s+preferences\b|\blocal\s+state\b|\bcookies(?:-journal)?\b|\btdata\b|microsoft[\\/]+protect|[\\/]+protect\b|cryptunprotectdata|protecteddata|key4\.db|logins\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.gnupg[\\/]|(?:get-childitem|gci|get-item|gi|dir|ls|get-content|gc|cat|type|set-location|sl|cd|chdir|push-location|pushd)\b[^\r\n|;]*?\benv\s*:|(?:^|[\s""'=:;(\[,|{])env\s*:|\benvironment\s*::|\bgetenvironmentvariables?\b|\bcmd(?:\.exe)?\b[^\r\n]*?[-/][ckr](?:\s*[""'(]*\s*|(?:\s|[""'(])[^\r\n]*?[&|(\s""'])set\b)",
             RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
         // Non-env subset of ShellSecretHardBlockRegex (defense-in-depth inside IsSafeClipboardImageCheckShell)
         private static readonly Regex ShellSecretHardBlockNonEnvRegex = new Regex(
-            @"(?i)(deskdive[\\/]+env\b|\.config[\\/]+deskdive|\.gemini[\\/]+config(?:[\\/]|$|\b)|\bauth\.toml\b|\bconfig\.json\b|(?:^|[\\/\s""'])\.env(?:\.[a-z0-9_\-]+)?\b|\bcredentials\.(?:json|toml)\b|\.(?:pem|key|pfx|p12|kdbx|ppk|jks)\b|\.(?:git-credentials|netrc|npmrc|pypirc)\b|gemini_api_key|api_key\.dpapi|agent-desktop-apps\.json|\.ssh[\\/]+id_|[\\/]\.ssh(?:[\\/]|$)|\blogin\s+data\b|\bweb\s+data(?:-journal)?\b|\bsecure\s+preferences\b|\blocal\s+state\b|\bcookies(?:-journal)?\b|\btdata\b|microsoft[\\/]+protect|[\\/]+protect\b|cryptunprotectdata|protecteddata|key4\.db|logins\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.gnupg[\\/]|(?:^|[\s""'=:;(\[,|{])env\s*:|\benvironment\s*::|\bgetenvironmentvariables?\b|\bcmd(?:\.exe)?\b[^\r\n]*?[-/][ckr](?:\s*[""'(]*\s*|(?:\s|[""'(])[^\r\n]*?[&|(\s""'])set\b)",
+            @"(?i)(deskdive[\\/]+env\b|\.config[\\/]+deskdive|\.gemini[\\/]+config(?:[\\/]|$|\b)|\bauth\.toml\b|\bconfig\.json\b|(?:^|[\\/\s""'])\.env(?:\.[a-z0-9_\-]+)?\b|\bcredentials\.(?:json|toml)\b|\.(?:pem|key|pfx|p12|kdbx|ppk|jks|dpapi)\b|\.(?:git-credentials|netrc|npmrc|pypirc)\b|gemini_api_key|api_key\.dpapi|\baccount_credentials|\bprovider_vault|\bpersonal_kb|(?:appdata[\\/]+roaming|\$\{?env:appdata\}?|%appdata%)[\\/]+deskdive\b|\bcrypt32(?:\.dll)?\b|\bwin32crypt\b|agent-desktop-apps\.json|\.ssh[\\/]+id_|[\\/]\.ssh(?:[\\/]|$)|\blogin\s+data\b|\bweb\s+data(?:-journal)?\b|\bsecure\s+preferences\b|\blocal\s+state\b|\bcookies(?:-journal)?\b|\btdata\b|microsoft[\\/]+protect|[\\/]+protect\b|cryptunprotectdata|protecteddata|key4\.db|logins\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.gnupg[\\/]|(?:^|[\s""'=:;(\[,|{])env\s*:|\benvironment\s*::|\bgetenvironmentvariables?\b|\bcmd(?:\.exe)?\b[^\r\n]*?[-/][ckr](?:\s*[""'(]*\s*|(?:\s|[""'(])[^\r\n]*?[&|(\s""'])set\b)",
             RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
         // Shell hard-block patterns for clipboard text/data/image exfiltration
@@ -489,7 +497,7 @@ namespace DeskDiveTray
         {
             if (string.IsNullOrEmpty(secret)) return;
             string trimmed = secret.Trim();
-            if (trimmed.Length < 8) return;
+            if (trimmed.Length < 4) return;
 
             lock (SecretLock)
             {
@@ -539,7 +547,15 @@ namespace DeskDiveTray
             for (int i = 0; i < secrets.Length; i++)
             {
                 string sec = secrets[i];
-                if (!string.IsNullOrEmpty(sec) && s.IndexOf(sec, StringComparison.Ordinal) >= 0)
+                if (string.IsNullOrEmpty(sec) || s.IndexOf(sec, StringComparison.Ordinal) < 0)
+                {
+                    continue;
+                }
+                if (sec.Length < 8)
+                {
+                    s = ReplaceShortSecretBoundaryAware(s, sec, "[REDACTED_SECRET]");
+                }
+                else
                 {
                     s = s.Replace(sec, "[REDACTED_SECRET]");
                 }
@@ -661,6 +677,43 @@ namespace DeskDiveTray
             return false;
         }
 
+        internal static string ReplaceShortSecretBoundaryAware(string source, string secret, string replacement)
+        {
+            if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(secret)) return source;
+            int idx = source.IndexOf(secret, StringComparison.Ordinal);
+            if (idx < 0) return source;
+
+            StringBuilder sb = null;
+            int pos = 0;
+            while (idx >= 0)
+            {
+                int end = idx + secret.Length;
+                bool leftOk = (idx == 0) || !IsShortSecretWordChar(source[idx - 1]);
+                bool rightOk = (end >= source.Length) || !IsShortSecretWordChar(source[end]);
+                if (leftOk && rightOk)
+                {
+                    if (sb == null) sb = new StringBuilder(source.Length + 16);
+                    sb.Append(source, pos, idx - pos);
+                    sb.Append(replacement);
+                    pos = end;
+                    idx = source.IndexOf(secret, pos, StringComparison.Ordinal);
+                }
+                else
+                {
+                    idx = source.IndexOf(secret, idx + 1, StringComparison.Ordinal);
+                }
+            }
+
+            if (sb == null) return source;
+            sb.Append(source, pos, source.Length - pos);
+            return sb.ToString();
+        }
+
+        private static bool IsShortSecretWordChar(char c)
+        {
+            return char.IsLetterOrDigit(c) || c == '_';
+        }
+
         public static string GeneratePromptNonce()
         {
             byte[] bytes = new byte[6];
@@ -705,7 +758,16 @@ namespace DeskDiveTray
                     }
                     sb.Append('\n');
                 }
-                else if (c == '\0')
+                else if (c == '\u0085' || c == '\u2028' || c == '\u2029')
+                {
+                    sb.Append('\n');
+                }
+                else if (c == '\0' || c == 0x7F)
+                {
+                    continue;
+                }
+                else if (IsBidiOrInvisibleFormatChar(c) ||
+                         CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.Format)
                 {
                     continue;
                 }
@@ -2219,6 +2281,20 @@ namespace DeskDiveTray
                 if (ext.Length > 0 && SecretFileExtensions.Contains(ext))
                 {
                     denyReason = "protected_secret_extension";
+                    return false;
+                }
+            }
+
+            // 2b. Protect DeskDive roaming data directory (DPAPI vaults, personal KB, temp/quarantine files) for BOTH read and write,
+            // while keeping non-secret .log files under \Logs\ readable if needed.
+            if (normDirProbe.IndexOf(@"\appdata\roaming\deskdive\", StringComparison.Ordinal) >= 0)
+            {
+                bool isReadableNonSecretLog = !isWrite &&
+                                              normDirProbe.IndexOf(@"\appdata\roaming\deskdive\logs\", StringComparison.Ordinal) >= 0 &&
+                                              fileName.EndsWith(".log", StringComparison.Ordinal);
+                if (!isReadableNonSecretLog)
+                {
+                    denyReason = "protected_secret_dir";
                     return false;
                 }
             }
@@ -4439,7 +4515,16 @@ namespace DeskDiveTray
             if (low.IndexOf(@"\user data\", StringComparison.Ordinal) >= 0 ||
                 low.IndexOf(@"\opera software\", StringComparison.Ordinal) >= 0 ||
                 low.IndexOf(@"\firefox\profiles\", StringComparison.Ordinal) >= 0 ||
-                low.IndexOf(@"\tdata\", StringComparison.Ordinal) >= 0)
+                low.IndexOf(@"\tdata\", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf(".dpapi", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("account_credentials", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("provider_vault", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("personal_kb", StringComparison.Ordinal) >= 0)
+            {
+                return true;
+            }
+            if (lowProbe.IndexOf(@"\appdata\roaming\deskdive\", StringComparison.Ordinal) >= 0 &&
+                lowProbe.IndexOf(@"\appdata\roaming\deskdive\logs\", StringComparison.Ordinal) < 0)
             {
                 return true;
             }

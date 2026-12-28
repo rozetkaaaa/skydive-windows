@@ -185,6 +185,53 @@ namespace DeskDiveTray
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool IsClipboardFormatAvailable(uint format);
 
+        private const uint EmGetPasswordChar = 0x00D2u;
+        private const uint SmtoAbortIfHung = 0x0002u;
+        private const long EsPasswordStyle = 0x0020L;
+
+        private delegate bool ChildEnumProc(IntPtr hwnd, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct GUITHREADINFO
+        {
+            public int cbSize;
+            public int flags;
+            public IntPtr hwndActive;
+            public IntPtr hwndFocus;
+            public IntPtr hwndCapture;
+            public IntPtr hwndMenuOwner;
+            public IntPtr hwndMoveSize;
+            public IntPtr hwndCaret;
+            public NativeMethods.RECT rcCaret;
+        }
+
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
+
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport("user32.dll", EntryPoint = "GetClassNameW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr SendMessageTimeoutW(
+            IntPtr hWnd,
+            uint msg,
+            IntPtr wParam,
+            IntPtr lParam,
+            uint fuFlags,
+            uint uTimeout,
+            out IntPtr lpdwResult);
+
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool EnumChildWindows(IntPtr hWndParent, ChildEnumProc lpEnumFunc, IntPtr lParam);
+
+        private static int _uiaPasswordProbeWarmed = 0;
+
         private sealed class DiscoveredApp
         {
             public string DisplayNameLower;
@@ -285,6 +332,24 @@ namespace DeskDiveTray
             public byte[] Bytes;
         }
 
+        private sealed class LnkStartBox
+        {
+            public volatile Exception Error;
+        }
+
+        private sealed class UiaFocusPasswordProbeBox
+        {
+            public volatile bool ProbeSucceeded;
+            public volatile bool IsPassword;
+            public volatile bool IsPlainTextControl;
+            public volatile int ProcessId;
+        }
+
+        private sealed class UiaWindowPasswordSearchBox
+        {
+            public volatile bool Found;
+        }
+
         // Single lazy persistent STA worker thread for all clipboard operations
         private static readonly object StaWorkerLock = new object();
         private static readonly Queue<StaWorkItem> StaQueue = new Queue<StaWorkItem>();
@@ -312,7 +377,99 @@ namespace DeskDiveTray
             "chatgpt",
             "codex",
             "claude",
-            "whatsapp"
+            "whatsapp",
+            "t3 code",
+            "obsidian",
+            "cursor",
+            "windsurf",
+            "notion",
+            "slack",
+            "firefox",
+            "brave",
+            "vivaldi",
+            "obs",
+            "steam",
+            "figma"
+        };
+
+        private static readonly HashSet<string> ShellOrTerminalProcessNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "explorer",
+            "windowsterminal",
+            "powershell",
+            "pwsh",
+            "cmd",
+            "conhost"
+        };
+
+        private static readonly HashSet<string> MultiInstanceShellTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "cmd",
+            "powershell",
+            "pwsh",
+            "командная строка",
+            "консоль",
+            "пауэршелл",
+            "explorer",
+            "проводник",
+            "файлы"
+        };
+
+        private static readonly HashSet<string> GenericLauncherTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "launcher",
+            "update",
+            "setup",
+            "install",
+            "installer",
+            "uninstall",
+            "start",
+            "run",
+            "app",
+            "main",
+            "client",
+            "bootstrapper",
+            "stub",
+            "helper",
+            "runner",
+            "bin",
+            "exe"
+        };
+
+        // R2: Plaintext editors, messengers, terminals & Office apps where password typing MUST be blocked unless focused UIA control has IsPassword==true
+        private static readonly HashSet<string> UnsafePasswordTargetProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "notepad",
+            "notepad++",
+            "wordpad",
+            "telegram",
+            "whatsapp",
+            "whatsapp.root",
+            "discord",
+            "slack",
+            "skype",
+            "viber",
+            "teams",
+            "ms-teams",
+            "cmd",
+            "powershell",
+            "pwsh",
+            "windowsterminal",
+            "conhost",
+            "code",
+            "cursor",
+            "antigravity",
+            "windsurf",
+            "zed",
+            "codex",
+            "claude",
+            "obsidian",
+            "notion",
+            "devenv",
+            "winword",
+            "excel",
+            "powerpnt",
+            "mspaint"
         };
 
         private static readonly HashSet<string> GenericQueryStopTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -495,37 +652,41 @@ namespace DeskDiveTray
             IntPtr failedExistingHwnd = IntPtr.Zero;
             string failedExistingDesc = "";
 
-            bool isExplicitPathOrShortcut = LooksLikeUrlOrExplicitPath(raw) ||
-                                            raw.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase);
+            string preFocusQuery = "";
+            bool isExplicitAppFile = false;
+            bool isExplicitNonAppPath = LooksLikeExplicitNonAppPath(raw);
 
-            // Ultra-fast focus-before-launch (<35ms) for already-running single-instance desktop apps
-            if (argsEmpty && !isExplicitPathOrShortcut && IsSingleInstanceAppQuery(raw, ""))
+            // v14: Ultra-fast focus-before-launch (<50ms) for already-running GUI apps and .lnk/.exe shortcuts
+            if (argsEmpty && TryExtractFastFocusQuery(raw, out preFocusQuery, out isExplicitAppFile))
             {
-                int existingTotal;
-                WindowCandidate existing = FindBestWindowCandidate(raw, 1, true, out existingTotal);
-                if (existing != null && ShouldSkipCloneCandidateForPlainCodex(raw, existing))
+                bool allowPreFocus = true;
+                if (isExplicitAppFile)
                 {
-                    existing = null;
-                }
-                if (existing != null && existing.Hwnd != IntPtr.Zero && NativeMethods.IsWindow(existing.Hwnd))
-                {
-                    if (FocusHwnd(existing.Hwnd))
+                    if (!File.Exists(raw))
                     {
-                        ScreenAndUia.InvalidateCaches();
-                        return "focused_existing: " + existing.Desc;
+                        allowPreFocus = false;
                     }
-                    if (NativeMethods.IsWindow(existing.Hwnd))
+                    else
                     {
-                        if (NativeMethods.IsWindowElevated(existing.Hwnd) && !NativeMethods.IsCurrentProcessElevated())
+                        string preDeny;
+                        if (!SecurityPolicy.ValidateOpenAppTarget(raw, raw, cleanArgs, out preDeny))
                         {
-                            return UipiBlockedMessage;
+                            return "error: open_app_blocked: " + (string.IsNullOrEmpty(preDeny) ? "policy_denied" : preDeny);
                         }
-                        // Fall through to single-instance exe launch (Qt/Chromium/Electron IPC self-activates window)
-                        failedExistingHwnd = existing.Hwnd;
-                        failedExistingDesc = existing.Desc;
-                        TrayLogger.Log(
-                            "FOCUS_EXISTING_FALLBACK target=" + SecurityPolicy.SanitizeWindowDescForLog(existing.Desc) +
-                            " fg_elev=" + IsForegroundUipiBlocked());
+                    }
+                }
+
+                if (allowPreFocus)
+                {
+                    string fastFocusRet;
+                    if (TryFastFocusRunningWindowForOpenApp(
+                        preFocusQuery,
+                        raw,
+                        out fastFocusRet,
+                        out failedExistingHwnd,
+                        out failedExistingDesc))
+                    {
+                        return fastFocusRet;
                     }
                 }
             }
@@ -539,48 +700,6 @@ namespace DeskDiveTray
             string effectiveCwd = launch.WorkingDirectory ?? "";
             string windowAppToken = NormalizeWindowAppToken(launch.WindowAppName);
             string resolvedBase = GetMatchTokenFromPath(resolved);
-
-            // Second-chance focus-before-launch if resolved target maps to a single-instance app
-            // NEVER hijack an explicit path or .lnk shortcut (e.g. Codex.lnk) into another running app!
-            if (failedExistingHwnd == IntPtr.Zero && argsEmpty && !isUrl && !isExplicitPathOrShortcut &&
-                (IsSingleInstanceAppQuery(raw, resolvedBase) || IsSingleInstanceAppQuery(raw, windowAppToken)))
-            {
-                int existingTotal2;
-                WindowCandidate existing2 = FindBestWindowCandidate(raw, 1, true, out existingTotal2);
-                if (existing2 == null && !string.IsNullOrEmpty(windowAppToken))
-                {
-                    existing2 = FindBestWindowCandidate(windowAppToken, 1, true, out existingTotal2);
-                }
-                if (existing2 == null && !string.IsNullOrEmpty(resolvedBase) &&
-                    !string.Equals(resolvedBase, raw, StringComparison.OrdinalIgnoreCase))
-                {
-                    existing2 = FindBestWindowCandidate(resolvedBase, 1, true, out existingTotal2);
-                }
-                if (existing2 != null && ShouldSkipCloneCandidateForPlainCodex(raw, existing2))
-                {
-                    existing2 = null;
-                }
-                if (existing2 != null && existing2.Hwnd != IntPtr.Zero && NativeMethods.IsWindow(existing2.Hwnd))
-                {
-                    if (FocusHwnd(existing2.Hwnd))
-                    {
-                        ScreenAndUia.InvalidateCaches();
-                        return "focused_existing: " + existing2.Desc;
-                    }
-                    if (NativeMethods.IsWindow(existing2.Hwnd))
-                    {
-                        if (NativeMethods.IsWindowElevated(existing2.Hwnd) && !NativeMethods.IsCurrentProcessElevated())
-                        {
-                            return UipiBlockedMessage;
-                        }
-                        failedExistingHwnd = existing2.Hwnd;
-                        failedExistingDesc = existing2.Desc;
-                        TrayLogger.Log(
-                            "FOCUS_EXISTING_FALLBACK target=" + SecurityPolicy.SanitizeWindowDescForLog(existing2.Desc) +
-                            " fg_elev=" + IsForegroundUipiBlocked());
-                    }
-                }
-            }
 
             // If falling back from a running single-instance app whose executable wasn't resolved by catalog,
             // query the running process image path directly so IPC launch still works for portable installs.
@@ -616,15 +735,62 @@ namespace DeskDiveTray
                 return "error: open_app_blocked: " + (string.IsNullOrEmpty(denyReason) ? "policy_denied" : denyReason);
             }
 
+            // Second-chance focus-before-launch (<50ms) AFTER ResolveAppTarget (e.g. alias -> .lnk/exe or windowAppToken)
+            // Runs AFTER SecurityPolicy validation so blocked targets never bypass policy.
+            if (failedExistingHwnd == IntPtr.Zero &&
+                argsEmpty &&
+                !isUrl &&
+                !isExplicitNonAppPath &&
+                !IsMultiInstanceShellToolQuery(raw, resolvedBase))
+            {
+                string[] secondaryQueries = new string[] { windowAppToken, resolvedBase };
+                for (int sq = 0; sq < secondaryQueries.Length; sq++)
+                {
+                    string candQ = secondaryQueries[sq];
+                    if (string.IsNullOrEmpty(candQ) || candQ.Length < 2) continue;
+                    if (string.Equals(candQ, preFocusQuery, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (IsGenericLauncherToken(candQ) || IsMultiInstanceShellToken(candQ)) continue;
+                    if (string.Equals(candQ, "browser", StringComparison.OrdinalIgnoreCase) && !IsBrowserBrandQuery(raw)) continue;
+
+                    string fastFocusRet2;
+                    if (TryFastFocusRunningWindowForOpenApp(
+                        candQ,
+                        raw,
+                        out fastFocusRet2,
+                        out failedExistingHwnd,
+                        out failedExistingDesc))
+                    {
+                        return fastFocusRet2;
+                    }
+                    if (failedExistingHwnd != IntPtr.Zero) break;
+                }
+            }
+
+            if (cancel.IsCancellationRequested) return "open_app_cancelled";
+
             Dictionary<IntPtr, string> beforeWindows = SnapshotVisibleWindows();
             IntPtr fgBefore = NativeMethods.GetForegroundWindow();
 
             // Permit launched helper/single-instance process to transfer foreground right
             NativeMethods.TryAllowSetForegroundWindow(NativeMethods.ASFW_ANY);
 
+            bool isLnkLaunch = launchFile.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase);
+
             try
             {
-                StartProcessSafe(launchFile, launchArgs, effectiveCwd);
+                if (isLnkLaunch)
+                {
+                    Exception lnkErr;
+                    if (!StartLnkProcessAsyncSafe(launchFile, launchArgs, effectiveCwd, cancel, out lnkErr))
+                    {
+                        if (cancel.IsCancellationRequested) return "open_app_cancelled";
+                        if (lnkErr != null) throw lnkErr;
+                    }
+                }
+                else
+                {
+                    StartProcessSafe(launchFile, launchArgs, effectiveCwd);
+                }
             }
             catch (Exception ex)
             {
@@ -654,7 +820,22 @@ namespace DeskDiveTray
                     try
                     {
                         NativeMethods.TryAllowSetForegroundWindow(NativeMethods.ASFW_ANY);
-                        StartProcessSafe(retryFile, retryFinalArgs, retryCwd);
+                        bool retryIsLnk = retryFile.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase);
+                        if (retryIsLnk)
+                        {
+                            Exception retryLnkErr;
+                            if (!StartLnkProcessAsyncSafe(retryFile, retryFinalArgs, retryCwd, cancel, out retryLnkErr))
+                            {
+                                if (cancel.IsCancellationRequested) return "open_app_cancelled";
+                                if (retryLnkErr != null) throw retryLnkErr;
+                            }
+                            isLnkLaunch = true;
+                        }
+                        else
+                        {
+                            StartProcessSafe(retryFile, retryFinalArgs, retryCwd);
+                            isLnkLaunch = false;
+                        }
                         resolved = discovered.LaunchPath;
                         resolvedBase = GetMatchTokenFromPath(resolved);
                         if (string.IsNullOrEmpty(windowAppToken))
@@ -685,13 +866,16 @@ namespace DeskDiveTray
                 }
             }
 
-            // Active cancelable window-arrival polling loop: poll every 35ms up to 2400ms
+            // Active cancelable window-arrival polling loop: poll every 35ms (capped tighter for .lnk; NEVER WaitForInputIdle 5s)
             // NEVER grab unrelated newAny on 35ms — wait >= 900ms for matching windows first
+            string matchQuery = !string.IsNullOrEmpty(preFocusQuery) ? preFocusQuery : raw;
+            int pollBudgetMs = isLnkLaunch ? 1200 : 2400;
+            int alreadyFgThresholdMs = isLnkLaunch ? 350 : 490;
             IntPtr arrivedHwnd = IntPtr.Zero;
             bool arrivedIsNew = false;
             var sw = Stopwatch.StartNew();
 
-            while (sw.ElapsedMilliseconds < 2400)
+            while (sw.ElapsedMilliseconds < pollBudgetMs)
             {
                 if (SleepCancellable(35, cancel))
                 {
@@ -728,7 +912,7 @@ namespace DeskDiveTray
                     }
 
                     string proc = GetProcessNameSafe(hWnd);
-                    bool matches = WindowMatchesTarget(proc, title, raw, resolvedBase, windowAppToken, isUrl);
+                    bool matches = WindowMatchesTarget(proc, title, matchQuery, resolvedBase, windowAppToken, isUrl);
                     bool isPopup = IsPopupOrOwnedWindow(hWnd);
 
                     string prevTitle;
@@ -790,12 +974,12 @@ namespace DeskDiveTray
                     break;
                 }
 
-                // If a single-instance app was already foreground before launch, avoid burning full 2400ms
-                if (sw.ElapsedMilliseconds >= 490 && fgNow != IntPtr.Zero && IsEligibleExternalWindow(fgNow))
+                // If a single-instance app was already foreground before launch, avoid burning full poll budget
+                if (sw.ElapsedMilliseconds >= alreadyFgThresholdMs && fgNow != IntPtr.Zero && IsEligibleExternalWindow(fgNow))
                 {
                     string fgTitle = GetWindowTitleSafe(fgNow);
                     string fgProc = GetProcessNameSafe(fgNow);
-                    if (!IsIgnoredWindowTitle(fgTitle) && WindowMatchesTarget(fgProc, fgTitle, raw, resolvedBase, windowAppToken, isUrl))
+                    if (!IsIgnoredWindowTitle(fgTitle) && WindowMatchesTarget(fgProc, fgTitle, matchQuery, resolvedBase, windowAppToken, isUrl))
                     {
                         arrivedHwnd = fgNow;
                         arrivedIsNew = false;
@@ -854,7 +1038,7 @@ namespace DeskDiveTray
                     {
                         return fgUipiArrived;
                     }
-                    string retryFocusRes = FocusWindow(raw);
+                    string retryFocusRes = FocusWindow(matchQuery);
                     if (failedExistingHwnd != IntPtr.Zero && !retryFocusRes.StartsWith("focused:", StringComparison.Ordinal))
                     {
                         if (retryFocusRes.StartsWith("uipi_blocked_", StringComparison.Ordinal))
@@ -872,14 +1056,14 @@ namespace DeskDiveTray
             }
 
             // Fallback focus attempt if window appeared silently or already existed
-            string focusRes = FocusWindow(raw);
+            string focusRes = FocusWindow(matchQuery);
             if (focusRes.StartsWith("window_not_found", StringComparison.Ordinal) && !string.IsNullOrEmpty(windowAppToken))
             {
                 focusRes = FocusWindow(windowAppToken);
             }
             if (focusRes.StartsWith("window_not_found", StringComparison.Ordinal) &&
                 !string.IsNullOrEmpty(resolvedBase) &&
-                !string.Equals(resolvedBase, raw, StringComparison.OrdinalIgnoreCase))
+                !string.Equals(resolvedBase, matchQuery, StringComparison.OrdinalIgnoreCase))
             {
                 focusRes = FocusWindow(resolvedBase);
             }
@@ -962,29 +1146,280 @@ namespace DeskDiveTray
             }
             using (Process proc = Process.Start(psi))
             {
-                // Disposed immediately to avoid kernel handle leaks
+                // Disposed immediately to avoid kernel handle leaks; NEVER call WaitForInputIdle
             }
         }
 
-        private static bool LooksLikeUrlOrExplicitPath(string raw)
+        // Launch .lnk shortcut on a background STA thread so ShellExecuteExW / Explorer activation NEVER blocks 5s
+        private static bool StartLnkProcessAsyncSafe(
+            string fileName,
+            string arguments,
+            string workingDir,
+            CancellationToken cancel,
+            out Exception startError)
+        {
+            startError = null;
+            if (cancel.IsCancellationRequested) return false;
+
+            var box = new LnkStartBox();
+            var gate = new TwoPartySignalGate();
+            var worker = new Thread(delegate()
+            {
+                try
+                {
+                    StartProcessSafe(fileName, arguments, workingDir);
+                }
+                catch (Exception ex)
+                {
+                    box.Error = ex;
+                }
+                finally
+                {
+                    gate.SignalAndReleaseWorker();
+                }
+            });
+            worker.Name = "SkydiveLnkLaunch";
+            worker.SetApartmentState(ApartmentState.STA);
+            worker.IsBackground = true;
+            worker.Start();
+
+            try
+            {
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 200)
+                {
+                    if (cancel.IsCancellationRequested)
+                    {
+                        return false;
+                    }
+                    if (gate.Wait(25))
+                    {
+                        startError = box.Error;
+                        return startError == null;
+                    }
+                }
+                startError = box.Error;
+                return startError == null;
+            }
+            finally
+            {
+                gate.ReleaseCaller();
+            }
+        }
+
+        private static bool LooksLikeUrlOrUriScheme(string raw)
         {
             if (string.IsNullOrEmpty(raw)) return false;
-            string low = raw.ToLowerInvariant();
-            if (low.StartsWith("http://", StringComparison.Ordinal) ||
-                low.StartsWith("https://", StringComparison.Ordinal) ||
-                low.StartsWith("www.", StringComparison.Ordinal) ||
-                low.StartsWith("ms-", StringComparison.Ordinal) ||
-                low.StartsWith("shell:", StringComparison.Ordinal) ||
-                low.IndexOf("://", StringComparison.Ordinal) > 0 ||
-                low == "youtube" ||
-                low == "ютуб")
+            string low = raw.Trim().ToLowerInvariant();
+            return low.StartsWith("http://", StringComparison.Ordinal) ||
+                   low.StartsWith("https://", StringComparison.Ordinal) ||
+                   low.StartsWith("www.", StringComparison.Ordinal) ||
+                   low.StartsWith("ms-", StringComparison.Ordinal) ||
+                   low.StartsWith("shell:", StringComparison.Ordinal) ||
+                   low.IndexOf("://", StringComparison.Ordinal) > 0 ||
+                   low == "youtube" ||
+                   low == "ютуб";
+        }
+
+        private static bool LooksLikeExplicitNonAppPath(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return false;
+            if (LooksLikeUrlOrUriScheme(raw)) return false;
+            if (raw.IndexOf('\\') < 0 && raw.IndexOf('/') < 0) return false;
+            if (raw.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) ||
+                raw.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
             {
+                return false;
+            }
+            return true;
+        }
+
+        private static bool IsShellOrTerminalProcessName(string proc)
+        {
+            if (string.IsNullOrEmpty(proc)) return false;
+            string p = proc.Trim().ToLowerInvariant();
+            if (p.EndsWith(".exe", StringComparison.Ordinal)) p = p.Substring(0, p.Length - 4);
+            return ShellOrTerminalProcessNames.Contains(p);
+        }
+
+        private static bool IsMultiInstanceShellToken(string token)
+        {
+            if (string.IsNullOrEmpty(token)) return false;
+            string t = token.Trim().ToLowerInvariant();
+            if (t.EndsWith(".exe", StringComparison.Ordinal) || t.EndsWith(".lnk", StringComparison.Ordinal))
+            {
+                t = t.Substring(0, t.Length - 4).Trim();
+            }
+            return MultiInstanceShellTokens.Contains(t);
+        }
+
+        private static bool IsMultiInstanceShellToolQuery(string raw, string resolvedBase)
+        {
+            if (IsMultiInstanceShellToken(raw)) return true;
+            if (!string.IsNullOrEmpty(resolvedBase) && IsMultiInstanceShellToken(resolvedBase)) return true;
+            return false;
+        }
+
+        private static bool IsGenericLauncherToken(string token)
+        {
+            if (string.IsNullOrEmpty(token)) return true;
+            string t = token.Trim().ToLowerInvariant();
+            return GenericLauncherTokens.Contains(t);
+        }
+
+        private static bool IsBrowserBrandQuery(string query)
+        {
+            if (string.IsNullOrEmpty(query)) return false;
+            string low = query.Trim().ToLowerInvariant();
+            string norm = NormalizeBrandQuery(low);
+            if (BrowserProcessNames.Contains(norm) || BrowserProcessNames.Contains(low)) return true;
+            return norm == "opera" ||
+                   norm == "chrome" ||
+                   norm == "msedge" ||
+                   norm == "yandex" ||
+                   low.IndexOf("opera", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("опер", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("chrome", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("хром", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("edge", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("эдж", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("эйдж", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("firefox", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("файрфокс", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("мозилл", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("yandex", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("яндекс", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("brave", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("vivaldi", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("браузер", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("browser", StringComparison.Ordinal) >= 0;
+        }
+
+        private static bool IsShellOrTerminalQuery(string query)
+        {
+            if (string.IsNullOrEmpty(query)) return false;
+            string low = query.Trim().ToLowerInvariant();
+            if (IsMultiInstanceShellToken(low)) return true;
+            return low == "terminal" ||
+                   low == "windows terminal" ||
+                   low == "терминал" ||
+                   low == "wt" ||
+                   low == "windowsterminal" ||
+                   low.IndexOf("command prompt", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("powershell", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("terminal", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("терминал", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("проводник", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("explorer", StringComparison.Ordinal) >= 0;
+        }
+
+        private static bool TryExtractFastFocusQuery(string raw, out string focusQuery, out bool isExplicitAppFile)
+        {
+            focusQuery = "";
+            isExplicitAppFile = false;
+            if (string.IsNullOrEmpty(raw)) return false;
+            if (LooksLikeUrlOrUriScheme(raw)) return false;
+
+            bool hasPathSep = (raw.IndexOf('\\') >= 0 || raw.IndexOf('/') >= 0);
+            if (hasPathSep)
+            {
+                bool isLnkOrExe = raw.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) ||
+                                  raw.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+                if (!isLnkOrExe) return false;
+                isExplicitAppFile = true;
+                string stem = "";
+                try { stem = (Path.GetFileNameWithoutExtension(raw) ?? "").Trim(); } catch { stem = ""; }
+                if (stem.Length < 2) return false;
+                if (IsGenericLauncherToken(stem) || IsMultiInstanceShellToken(stem)) return false;
+                focusQuery = stem;
                 return true;
             }
-            if (raw.IndexOf('\\') >= 0 || raw.IndexOf('/') >= 0)
+
+            string clean = raw.Trim();
+            if (clean.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) ||
+                clean.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
             {
+                clean = clean.Substring(0, clean.Length - 4).Trim();
+            }
+            if (clean.Length < 2) return false;
+            if (IsMultiInstanceShellToken(clean)) return false;
+            if (IsSingleInstanceAppQuery(clean, ""))
+            {
+                focusQuery = clean;
                 return true;
             }
+            if (IsGenericLauncherToken(clean)) return false;
+            focusQuery = clean;
+            return true;
+        }
+
+        private static bool TryFastFocusRunningWindowForOpenApp(
+            string query,
+            string policyRaw,
+            out string immediateReturn,
+            out IntPtr failedHwnd,
+            out string failedDesc)
+        {
+            immediateReturn = null;
+            failedHwnd = IntPtr.Zero;
+            failedDesc = "";
+
+            if (string.IsNullOrEmpty(query)) return false;
+
+            bool skipBrowsers = !IsBrowserBrandQuery(query);
+            bool skipShellWindows = !IsShellOrTerminalQuery(query);
+            int existingTotal;
+            WindowCandidate existing = FindBestWindowCandidateInternal(
+                query,
+                1,
+                true,
+                skipBrowsers,
+                skipShellWindows,
+                out existingTotal);
+
+            if (existing != null &&
+                (ShouldSkipCloneCandidateForPlainCodex(policyRaw, existing) ||
+                 ShouldSkipCloneCandidateForPlainCodex(query, existing)))
+            {
+                existing = null;
+            }
+
+            if (existing == null || existing.Hwnd == IntPtr.Zero || !NativeMethods.IsWindow(existing.Hwnd))
+            {
+                return false;
+            }
+
+            string focusRes = FocusWindow(string.Empty, 1, existing.Hwnd.ToInt64());
+            if (focusRes.StartsWith("focused:", StringComparison.Ordinal))
+            {
+                ScreenAndUia.InvalidateCaches();
+                TrayLogger.Log(
+                    "OPEN_APP_FAST_FOCUS query=" + query +
+                    " target=" + SecurityPolicy.SanitizeWindowDescForLog(existing.Desc));
+                immediateReturn = "focused_existing: " + existing.Desc;
+                return true;
+            }
+
+            if (focusRes.StartsWith("uipi_blocked_", StringComparison.Ordinal))
+            {
+                immediateReturn = focusRes;
+                return true;
+            }
+
+            if (NativeMethods.IsWindow(existing.Hwnd))
+            {
+                if (NativeMethods.IsWindowElevated(existing.Hwnd) && !NativeMethods.IsCurrentProcessElevated())
+                {
+                    immediateReturn = UipiBlockedMessage;
+                    return true;
+                }
+                failedHwnd = existing.Hwnd;
+                failedDesc = existing.Desc;
+                TrayLogger.Log(
+                    "FOCUS_EXISTING_FALLBACK target=" + SecurityPolicy.SanitizeWindowDescForLog(existing.Desc) +
+                    " fg_elev=" + IsForegroundUipiBlocked());
+            }
+
             return false;
         }
 
@@ -4590,6 +5025,684 @@ namespace DeskDiveTray
                 }
             }
             return "typed_chars=" + text.Length + ((pressEnter && !endedWithEquals) ? " + enter" : "");
+        }
+
+        // Local-only DPAPI credential typing via SendUnicodeChars (ZERO Clipboard touch, ZERO plaintext secret in logs/return)
+        public static string FillVaultCredential(string accountIdOrAlias, string field, bool pressEnter, CancellationToken cancel)
+        {
+            if (cancel.IsCancellationRequested)
+            {
+                return "fill_vault_credential_cancelled";
+            }
+            if (string.IsNullOrWhiteSpace(accountIdOrAlias))
+            {
+                return "error: fill_vault_credential: empty_account_id";
+            }
+
+            string rawField = (field ?? string.Empty).Trim().ToLowerInvariant();
+            string normField;
+            if (rawField.Length == 0 || rawField == "password" || rawField == "pass" || rawField == "pwd" || rawField == "пароль")
+            {
+                normField = "password";
+            }
+            else if (rawField == "login" || rawField == "username" || rawField == "user" || rawField == "email" || rawField == "логин")
+            {
+                normField = "login";
+            }
+            else if (rawField == "login_and_password" || rawField == "both" || rawField == "all" || rawField == "login+password" || rawField == "логин_и_пароль")
+            {
+                normField = "login_and_password";
+            }
+            else
+            {
+                return "error: fill_vault_credential: invalid_field";
+            }
+
+            string resolvedAccountId = null;
+            string resolvedAlias = null;
+            string login = null;
+            string plainPassword = null;
+            string credError = null;
+
+            try
+            {
+                bool found = PersonalKnowledgeBase.TryGetCredentialForLocalFill(
+                    accountIdOrAlias.Trim(),
+                    out resolvedAccountId,
+                    out resolvedAlias,
+                    out login,
+                    out plainPassword,
+                    out credError);
+
+                if (!found)
+                {
+                    string safeErr = string.IsNullOrWhiteSpace(credError) ? "account_not_found" : credError.Trim();
+                    TrayLogger.Log("FILL_VAULT_MISS field=" + normField + " err=" + safeErr);
+                    return "error: fill_vault_credential: " + safeErr;
+                }
+
+                string safeAccountId = !string.IsNullOrWhiteSpace(resolvedAccountId)
+                    ? resolvedAccountId.Trim()
+                    : (!string.IsNullOrWhiteSpace(resolvedAlias) ? resolvedAlias.Trim() : accountIdOrAlias.Trim());
+
+                bool needLogin = (normField == "login" || normField == "login_and_password");
+                bool needPassword = (normField == "password" || normField == "login_and_password");
+
+                if (needLogin && string.IsNullOrEmpty(login))
+                {
+                    TrayLogger.Log("FILL_VAULT_EMPTY field=login account_id=" + safeAccountId);
+                    return "error: fill_vault_credential: empty_login account_id=" + safeAccountId;
+                }
+                if (needPassword && string.IsNullOrEmpty(plainPassword))
+                {
+                    TrayLogger.Log("FILL_VAULT_EMPTY field=password account_id=" + safeAccountId);
+                    return "error: fill_vault_credential: empty_password account_id=" + safeAccountId;
+                }
+
+                // Safety guard: NEVER type vault credentials into our own DeskDiveTray process!
+                IntPtr fg = NativeMethods.GetForegroundWindow();
+                if (fg == IntPtr.Zero || IsOwnProcessWindow(fg))
+                {
+                    IntPtr lastExt = ScreenAndUia.LastExternalHwnd;
+                    if (lastExt != IntPtr.Zero &&
+                        NativeMethods.IsWindow(lastExt) &&
+                        NativeMethods.IsWindowVisible(lastExt) &&
+                        !NativeMethods.IsIconic(lastExt) &&
+                        !IsOwnProcessWindow(lastExt))
+                    {
+                        // R2: Never silently refocus an unsafe non-password editor/messenger/terminal for password typing
+                        if (needPassword)
+                        {
+                            string extProc = NormalizeProcessNameForPasswordGuard(GetProcessNameSafe(lastExt));
+                            if (IsUnsafePasswordTargetProcess(extProc) && !TryWindowHasPasswordFieldFast(lastExt, 180))
+                            {
+                                TrayLogger.Log(
+                                    "FILL_VAULT_BLOCKED reason=unsafe_last_external_target proc=" + extProc +
+                                    " account_id=" + safeAccountId);
+                                return "error: fill_vault_credential_blocked: unsafe_password_target_window proc=" + extProc;
+                            }
+                        }
+
+                        TrayLogger.Log("FILL_VAULT_OWN_FG_REFOCUS account_id=" + safeAccountId + " ext_hwnd=" + lastExt.ToInt64());
+                        if (FocusHwnd(lastExt))
+                        {
+                            if (SleepCancellable(35, cancel))
+                            {
+                                return "fill_vault_credential_cancelled";
+                            }
+                            fg = NativeMethods.GetForegroundWindow();
+                        }
+                    }
+                }
+
+                if (fg == IntPtr.Zero || IsOwnProcessWindow(fg))
+                {
+                    TrayLogger.Log("FILL_VAULT_BLOCKED reason=own_process_foreground account_id=" + safeAccountId);
+                    return "error: fill_vault_credential_blocked: own_process_foreground";
+                }
+
+                if (IsForegroundUipiBlocked())
+                {
+                    TrayLogger.Log("FILL_VAULT_BLOCKED reason=uipi_elevated account_id=" + safeAccountId);
+                    return UipiBlockedMessage;
+                }
+
+                if (cancel.IsCancellationRequested)
+                {
+                    return "fill_vault_credential_cancelled";
+                }
+
+                bool uipiBlocked = false;
+
+                if (normField == "login")
+                {
+                    SendUnicodeChars(login, false, out uipiBlocked);
+                    if (uipiBlocked)
+                    {
+                        return UipiBlockedMessage;
+                    }
+                }
+                else if (normField == "password")
+                {
+                    string pwGuardErr = VerifyPasswordFieldSafetyBeforeTyping(fg, safeAccountId, normField, false, cancel);
+                    if (pwGuardErr != null)
+                    {
+                        return pwGuardErr;
+                    }
+
+                    SendUnicodeChars(plainPassword, false, out uipiBlocked);
+                    if (uipiBlocked)
+                    {
+                        return UipiBlockedMessage;
+                    }
+                }
+                else
+                {
+                    // R2: For login_and_password on unsafe target processes (notepad/telegram/cmd/powershell/etc.),
+                    // verify the window actually contains a masked UIA password control BEFORE typing even login!
+                    string preProc = NormalizeProcessNameForPasswordGuard(GetProcessNameSafe(fg));
+                    if (IsUnsafePasswordTargetProcess(preProc))
+                    {
+                        bool preProbeOk;
+                        bool preIsPw;
+                        bool prePlainText;
+                        TryProbeFocusedElementForPasswordFast(fg, 180, out preProbeOk, out preIsPw, out prePlainText);
+                        bool hasPwControl = preIsPw || TryWindowHasPasswordFieldFast(fg, 220);
+                        if (!hasPwControl)
+                        {
+                            TrayLogger.Log(
+                                "FILL_VAULT_BLOCKED reason=unsafe_password_target_pre proc=" + preProc +
+                                " uia_ok=" + preProbeOk +
+                                " uia_plain=" + prePlainText +
+                                " account_id=" + safeAccountId);
+                            return "error: fill_vault_credential_blocked: unsafe_password_target_window proc=" + preProc;
+                        }
+                    }
+
+                    SendUnicodeChars(login, false, out uipiBlocked);
+                    if (uipiBlocked)
+                    {
+                        return UipiBlockedMessage;
+                    }
+
+                    if (cancel.IsCancellationRequested)
+                    {
+                        return "fill_vault_credential_cancelled";
+                    }
+
+                    string tabRes = SendHotkey("tab");
+                    if (tabRes.StartsWith("uipi_blocked_", StringComparison.Ordinal))
+                    {
+                        return tabRes;
+                    }
+
+                    if (SleepCancellable(45, cancel))
+                    {
+                        return "fill_vault_credential_cancelled";
+                    }
+
+                    IntPtr fgMid = NativeMethods.GetForegroundWindow();
+                    if (fgMid == IntPtr.Zero || IsOwnProcessWindow(fgMid))
+                    {
+                        TrayLogger.Log("FILL_VAULT_BLOCKED reason=own_process_foreground_mid account_id=" + safeAccountId);
+                        return "error: fill_vault_credential_blocked: own_process_foreground";
+                    }
+
+                    // R2: Re-verify focused control AFTER Tab right before typing plainPassword (e.g. PowerShell WinForms PasswordChar='*')
+                    string midPwGuardErr = VerifyPasswordFieldSafetyBeforeTyping(fgMid, safeAccountId, normField, true, cancel);
+                    if (midPwGuardErr != null)
+                    {
+                        return midPwGuardErr;
+                    }
+
+                    SendUnicodeChars(plainPassword, false, out uipiBlocked);
+                    if (uipiBlocked)
+                    {
+                        return UipiBlockedMessage;
+                    }
+                }
+
+                if (pressEnter)
+                {
+                    if (SleepCancellable(25, cancel))
+                    {
+                        return "fill_vault_credential_cancelled";
+                    }
+                    string enterRes = SendHotkey("enter");
+                    if (enterRes.StartsWith("uipi_blocked_", StringComparison.Ordinal))
+                    {
+                        return enterRes;
+                    }
+                }
+
+                TrayLogger.Log(
+                    "FILL_VAULT_OK account_id=" + safeAccountId +
+                    " field=" + normField +
+                    " enter=" + (pressEnter ? "true" : "false") +
+                    " (secret_redacted)");
+                return "fill_vault_credential: ok account_id=" + safeAccountId + " field=" + normField + " (secret_redacted)";
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("FILL_VAULT_ERROR type=" + ex.GetType().Name);
+                return "error: fill_vault_credential: " + ex.GetType().Name;
+            }
+            finally
+            {
+                login = null;
+                plainPassword = null;
+            }
+        }
+
+        internal static string NormalizeProcessNameForPasswordGuard(string procName)
+        {
+            if (string.IsNullOrWhiteSpace(procName)) return "unknown";
+            string p = procName.Trim().ToLowerInvariant();
+            int slash = p.LastIndexOf('\\');
+            int fslash = p.LastIndexOf('/');
+            int sep = slash > fslash ? slash : fslash;
+            if (sep >= 0 && sep + 1 < p.Length)
+            {
+                p = p.Substring(sep + 1).Trim();
+            }
+            if (p.EndsWith(".exe", StringComparison.Ordinal))
+            {
+                p = p.Substring(0, p.Length - 4).Trim();
+            }
+            return p.Length > 0 ? p : "unknown";
+        }
+
+        internal static bool IsUnsafePasswordTargetProcess(string procName)
+        {
+            string norm = NormalizeProcessNameForPasswordGuard(procName);
+            return UnsafePasswordTargetProcesses.Contains(norm);
+        }
+
+        internal static bool IsSafeBrowserPasswordTargetProcess(string procName)
+        {
+            string norm = NormalizeProcessNameForPasswordGuard(procName);
+            return BrowserProcessNames.Contains(norm) || string.Equals(norm, "yandex", StringComparison.Ordinal);
+        }
+
+        // Pure deterministic R2 safety evaluator (shared by FillVaultCredential and --test-v14)
+        internal static string EvaluatePasswordTargetSafetyForTest(
+            string procName,
+            bool uiaProbeSucceeded,
+            bool uiaIsPassword,
+            bool uiaIsPlainTextControl,
+            string field)
+        {
+            string f = (field ?? string.Empty).Trim().ToLowerInvariant();
+            if (f == "login" || f == "username" || f == "user" || f == "email" || f == "логин")
+            {
+                return null;
+            }
+
+            string normProc = NormalizeProcessNameForPasswordGuard(procName);
+
+            // Allow any WinForms/WPF/browser/desktop dialog whose focused control has IsPassword==true
+            if (uiaIsPassword)
+            {
+                return null;
+            }
+
+            // Hard-block unsafe plaintext editors / messengers / terminals when focused control is NOT IsPassword==true
+            if (IsUnsafePasswordTargetProcess(normProc))
+            {
+                return "error: fill_vault_credential_blocked: unsafe_password_target_window proc=" + normProc;
+            }
+
+            // If UIA explicitly confirmed an unmasked Edit/plain-text control (including browser omnibox/search/input[type=text]),
+            // require explicit user confirmation (or fail closed when headless) rather than blindly typing a secret.
+            if (uiaProbeSucceeded && uiaIsPlainTextControl)
+            {
+                return "__CONFIRM_UNMASKED__";
+            }
+
+            // Allow browser login pages when UIA returned Document/unavailable (web renderer without active accessibility)
+            if (IsSafeBrowserPasswordTargetProcess(normProc))
+            {
+                return null;
+            }
+
+            // SEC-R3-02: Non-browser processes whose focused control could NOT be verified as IsPassword==true
+            // must require explicit user confirmation (fail-closed when headless) rather than blindly typing secrets.
+            return "__CONFIRM_UNMASKED__";
+        }
+
+        private static string VerifyPasswordFieldSafetyBeforeTyping(
+            IntPtr fgHwnd,
+            string safeAccountId,
+            string normField,
+            bool allowOneRetryAfterTab,
+            CancellationToken cancel)
+        {
+            string procName = NormalizeProcessNameForPasswordGuard(GetProcessNameSafe(fgHwnd));
+            bool probeOk;
+            bool isPw;
+            bool isPlainText;
+            TryProbeFocusedElementForPasswordFast(fgHwnd, 250, out probeOk, out isPw, out isPlainText);
+
+            // After Tab, give slow WinForms/WPF/browser focus transfer one brief retry before blocking
+            if (allowOneRetryAfterTab &&
+                !isPw &&
+                (IsUnsafePasswordTargetProcess(procName) || (probeOk && isPlainText)))
+            {
+                if (SleepCancellable(50, cancel))
+                {
+                    return "fill_vault_credential_cancelled";
+                }
+                IntPtr fgRetry = NativeMethods.GetForegroundWindow();
+                if (fgRetry == IntPtr.Zero || IsOwnProcessWindow(fgRetry))
+                {
+                    TrayLogger.Log("FILL_VAULT_BLOCKED reason=own_process_foreground_retry account_id=" + safeAccountId);
+                    return "error: fill_vault_credential_blocked: own_process_foreground";
+                }
+                fgHwnd = fgRetry;
+                procName = NormalizeProcessNameForPasswordGuard(GetProcessNameSafe(fgHwnd));
+                TryProbeFocusedElementForPasswordFast(fgHwnd, 250, out probeOk, out isPw, out isPlainText);
+            }
+
+            string decision = EvaluatePasswordTargetSafetyForTest(procName, probeOk, isPw, isPlainText, normField);
+            if (decision == null)
+            {
+                return null;
+            }
+
+            if (string.Equals(decision, "__CONFIRM_UNMASKED__", StringComparison.Ordinal))
+            {
+                Func<string, string, bool> confirmCb = ConfirmHighRiskAction;
+                if (confirmCb != null)
+                {
+                    bool approved = false;
+                    try
+                    {
+                        approved = confirmCb(
+                            "Подтверждение ввода пароля",
+                            "Незамаскированное поле в окне " + procName + " (аккаунт: " + safeAccountId + ")");
+                    }
+                    catch
+                    {
+                        approved = false;
+                    }
+                    if (approved)
+                    {
+                        return null;
+                    }
+                    TrayLogger.Log(
+                        "FILL_VAULT_BLOCKED reason=user_denied_unmasked_password_field proc=" + procName +
+                        " account_id=" + safeAccountId);
+                    return "error: fill_vault_credential_blocked: user_denied_unmasked_password_field proc=" + procName;
+                }
+
+                TrayLogger.Log(
+                    "FILL_VAULT_BLOCKED reason=unmasked_non_password_field proc=" + procName +
+                    " account_id=" + safeAccountId);
+                return "error: fill_vault_credential_blocked: unmasked_non_password_field proc=" + procName;
+            }
+
+            TrayLogger.Log(
+                "FILL_VAULT_BLOCKED reason=unsafe_password_target_window proc=" + procName +
+                " uia_ok=" + probeOk +
+                " uia_pw=" + isPw +
+                " uia_plain=" + isPlainText +
+                " account_id=" + safeAccountId);
+            return decision;
+        }
+
+        private static bool IsWin32EditClassName(string cls)
+        {
+            if (string.IsNullOrEmpty(cls)) return false;
+            string low = cls.Trim().ToLowerInvariant();
+            return low == "edit" ||
+                   low.IndexOf(".edit.", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("richedit", StringComparison.Ordinal) >= 0 ||
+                   low.IndexOf("scintilla", StringComparison.Ordinal) >= 0;
+        }
+
+        private static bool IsWin32EditHwndMaskedPassword(IntPtr editHwnd)
+        {
+            if (editHwnd == IntPtr.Zero) return false;
+            try
+            {
+                long style = NativeMethods.GetWindowStyle(editHwnd).ToInt64();
+                if ((style & EsPasswordStyle) != 0L)
+                {
+                    return true;
+                }
+                IntPtr pwCharRes;
+                if (SendMessageTimeoutW(
+                    editHwnd,
+                    EmGetPasswordChar,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    SmtoAbortIfHung,
+                    80u,
+                    out pwCharRes) != IntPtr.Zero &&
+                    pwCharRes != IntPtr.Zero)
+                {
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        // Sub-millisecond Win32 focus inspection for native Edit / WinForms TextBox controls (zero cold COM latency)
+        private static bool TryProbeWin32FocusedEditFast(IntPtr fgHwnd, out bool isWin32Edit, out bool isPassword)
+        {
+            isWin32Edit = false;
+            isPassword = false;
+            if (fgHwnd == IntPtr.Zero) return false;
+
+            try
+            {
+                uint pid;
+                uint tid = NativeMethods.GetWindowThreadProcessId(fgHwnd, out pid);
+                if (tid == 0u) return false;
+
+                var gti = new GUITHREADINFO();
+                gti.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
+                if (!GetGUIThreadInfo(tid, ref gti) || gti.hwndFocus == IntPtr.Zero)
+                {
+                    return false;
+                }
+
+                var clsSb = new StringBuilder(128);
+                if (GetClassNameW(gti.hwndFocus, clsSb, clsSb.Capacity) <= 0)
+                {
+                    return false;
+                }
+
+                if (!IsWin32EditClassName(clsSb.ToString()))
+                {
+                    return false;
+                }
+
+                isWin32Edit = true;
+                isPassword = IsWin32EditHwndMaskedPassword(gti.hwndFocus);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TryWin32WindowHasPasswordEditFast(IntPtr fgHwnd)
+        {
+            if (fgHwnd == IntPtr.Zero) return false;
+            bool found = false;
+            try
+            {
+                EnumChildWindows(fgHwnd, delegate(IntPtr childHwnd, IntPtr lParam)
+                {
+                    if (!NativeMethods.IsWindowVisible(childHwnd)) return true;
+                    var clsSb = new StringBuilder(128);
+                    if (GetClassNameW(childHwnd, clsSb, clsSb.Capacity) > 0 &&
+                        IsWin32EditClassName(clsSb.ToString()) &&
+                        IsWin32EditHwndMaskedPassword(childHwnd))
+                    {
+                        found = true;
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return found;
+        }
+
+        private static void TryProbeFocusedElementForPasswordFast(
+            IntPtr expectedFgHwnd,
+            int timeoutMs,
+            out bool probeSucceeded,
+            out bool isPassword,
+            out bool isPlainTextControl)
+        {
+            probeSucceeded = false;
+            isPassword = false;
+            isPlainTextControl = false;
+
+            if (expectedFgHwnd == IntPtr.Zero) return;
+
+            // Fast <1ms Win32 Edit/WinForms TextBox path (zero cold COM init delay)
+            bool isWin32Edit;
+            bool win32Pw;
+            if (TryProbeWin32FocusedEditFast(expectedFgHwnd, out isWin32Edit, out win32Pw) && isWin32Edit)
+            {
+                probeSucceeded = true;
+                isPassword = win32Pw;
+                isPlainTextControl = true;
+                return;
+            }
+
+            uint expectedPid = 0u;
+            try { NativeMethods.GetWindowThreadProcessId(expectedFgHwnd, out expectedPid); }
+            catch { expectedPid = 0u; }
+            bool targetIsBrowser = IsSafeBrowserPasswordTargetProcess(GetProcessNameSafe(expectedFgHwnd));
+
+            var gate = new TwoPartySignalGate();
+            var box = new UiaFocusPasswordProbeBox();
+            bool queued = false;
+
+            try
+            {
+                queued = ThreadPool.QueueUserWorkItem(delegate(object state)
+                {
+                    try
+                    {
+                        System.Windows.Automation.AutomationElement focused =
+                            System.Windows.Automation.AutomationElement.FocusedElement;
+                        if (focused != null)
+                        {
+                            Interlocked.Exchange(ref _uiaPasswordProbeWarmed, 1);
+                            bool pw = focused.Current.IsPassword;
+                            int elPid = focused.Current.ProcessId;
+                            System.Windows.Automation.ControlType ct = focused.Current.ControlType;
+                            // In browsers, ControlType.Document often represents a web canvas without active accessibility;
+                            // ControlType.Edit with IsPassword==false reliably identifies omnibox/search/unmasked text inputs.
+                            bool isText = targetIsBrowser
+                                ? (ct == System.Windows.Automation.ControlType.Edit)
+                                : (ct == System.Windows.Automation.ControlType.Edit ||
+                                   ct == System.Windows.Automation.ControlType.Document);
+                            box.IsPassword = pw;
+                            box.IsPlainTextControl = isText;
+                            box.ProcessId = elPid;
+                            box.ProbeSucceeded = true;
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        gate.SignalAndReleaseWorker();
+                    }
+                });
+
+                if (!queued)
+                {
+                    gate.SignalAndReleaseWorker();
+                    return;
+                }
+
+                int baseTimeout = timeoutMs > 0 ? timeoutMs : 250;
+                int effectiveTimeout = (Interlocked.CompareExchange(ref _uiaPasswordProbeWarmed, 0, 0) == 0)
+                    ? Math.Max(baseTimeout, 900)
+                    : baseTimeout;
+
+                if (gate.Wait(effectiveTimeout) && box.ProbeSucceeded)
+                {
+                    if (expectedPid != 0u && box.ProcessId > 0 && (uint)box.ProcessId != expectedPid)
+                    {
+                        // Focused UIA element belongs to a different process than foreground HWND -> fail closed
+                        probeSucceeded = false;
+                        isPassword = false;
+                        isPlainTextControl = false;
+                        return;
+                    }
+                    probeSucceeded = true;
+                    isPassword = box.IsPassword;
+                    isPlainTextControl = box.IsPlainTextControl;
+                }
+            }
+            catch
+            {
+                if (!queued)
+                {
+                    gate.SignalAndReleaseWorker();
+                }
+            }
+            finally
+            {
+                gate.ReleaseCaller();
+            }
+        }
+
+        private static bool TryWindowHasPasswordFieldFast(IntPtr fgHwnd, int timeoutMs)
+        {
+            if (fgHwnd == IntPtr.Zero) return false;
+
+            // Fast <1ms Win32 child Edit scan (immediately detects WinForms PasswordChar='*' dialogs)
+            if (TryWin32WindowHasPasswordEditFast(fgHwnd))
+            {
+                return true;
+            }
+
+            var gate = new TwoPartySignalGate();
+            var box = new UiaWindowPasswordSearchBox();
+            bool queued = false;
+
+            try
+            {
+                queued = ThreadPool.QueueUserWorkItem(delegate(object state)
+                {
+                    try
+                    {
+                        System.Windows.Automation.AutomationElement root =
+                            System.Windows.Automation.AutomationElement.FromHandle(fgHwnd);
+                        if (root != null)
+                        {
+                            Interlocked.Exchange(ref _uiaPasswordProbeWarmed, 1);
+                            var cond = new System.Windows.Automation.PropertyCondition(
+                                System.Windows.Automation.AutomationElement.IsPasswordProperty,
+                                true);
+                            System.Windows.Automation.AutomationElement pwEl =
+                                root.FindFirst(System.Windows.Automation.TreeScope.Descendants, cond);
+                            box.Found = (pwEl != null);
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        gate.SignalAndReleaseWorker();
+                    }
+                });
+
+                if (!queued)
+                {
+                    gate.SignalAndReleaseWorker();
+                    return false;
+                }
+
+                int baseTimeout = timeoutMs > 0 ? timeoutMs : 220;
+                int effectiveTimeout = (Interlocked.CompareExchange(ref _uiaPasswordProbeWarmed, 0, 0) == 0)
+                    ? Math.Max(baseTimeout, 750)
+                    : baseTimeout;
+
+                return gate.Wait(effectiveTimeout) && box.Found;
+            }
+            catch
+            {
+                if (!queued)
+                {
+                    gate.SignalAndReleaseWorker();
+                }
+                return false;
+            }
+            finally
+            {
+                gate.ReleaseCaller();
+            }
         }
 
         public static string SendHotkey(string combo)
@@ -9255,6 +10368,7 @@ namespace DeskDiveTray
             if (low == "винрар") return "winrar";
             if (low == "торрент") return "torrent";
             if (low == "vscode" || low == "vs code" || low == "вс код") return "visual studio code";
+            if (low == "т3 код" || low == "т3" || low == "t3") return "t3 code";
             return low;
         }
 
@@ -9963,6 +11077,17 @@ namespace DeskDiveTray
 
         private static WindowCandidate FindBestWindowCandidate(string query, int index, bool nonPopupOnly, out int totalMatches)
         {
+            return FindBestWindowCandidateInternal(query, index, nonPopupOnly, false, false, out totalMatches);
+        }
+
+        private static WindowCandidate FindBestWindowCandidateInternal(
+            string query,
+            int index,
+            bool nonPopupOnly,
+            bool skipBrowsers,
+            bool skipShellWindows,
+            out int totalMatches)
+        {
             totalMatches = 0;
             if (string.IsNullOrEmpty(query)) return null;
 
@@ -9986,6 +11111,8 @@ namespace DeskDiveTray
                 if (IsIgnoredWindowTitle(title)) return true;
 
                 string proc = GetProcessNameSafe(hWnd);
+                if (skipBrowsers && IsBrowserProcessName(proc)) return true;
+                if (skipShellWindows && IsShellOrTerminalProcessName(proc)) return true;
                 if (!WindowMatchesSingleQuery(proc, title, q)) return true;
 
                 bool hasOwner = false;
@@ -10135,6 +11262,8 @@ namespace DeskDiveTray
                 return "claude";
             if (q == "ватсап" || q == "вотсап" || q == "whatsapp desktop" || q == "whatsapp.root" || q == "whatsapp")
                 return "whatsapp";
+            if (q == "т3 код" || q == "т3" || q == "t3" || q == "t3 code")
+                return "t3 code";
 
             return q;
         }
@@ -10285,6 +11414,9 @@ namespace DeskDiveTray
 
             if ((q.IndexOf("ватсап", StringComparison.Ordinal) >= 0 || q.IndexOf("вотсап", StringComparison.Ordinal) >= 0 || normQ == "whatsapp") &&
                 combined.IndexOf("whatsapp", StringComparison.Ordinal) >= 0) return true;
+
+            if ((q.IndexOf("т3 код", StringComparison.Ordinal) >= 0 || q == "т3" || q == "t3" || normQ == "t3 code") &&
+                (combined.IndexOf("t3 code", StringComparison.Ordinal) >= 0 || procLow == "t3" || procLow.StartsWith("t3 ", StringComparison.Ordinal) || procLow.StartsWith("t3-", StringComparison.Ordinal))) return true;
 
             if (procLow.Length >= 4)
             {

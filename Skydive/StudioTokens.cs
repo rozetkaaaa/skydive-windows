@@ -32,8 +32,8 @@ namespace DeskDiveTray
         public static readonly System.Windows.Media.Color ElevatedBg = ColorFromHex(0xFF, 0x22, 0x26, 0x2F);
         public static readonly System.Windows.Media.Color ElevatedHover = ColorFromHex(0xFF, 0x2C, 0x31, 0x3C);
         public static readonly System.Windows.Media.Color PressedBg = ColorFromHex(0xFF, 0x35, 0x3B, 0x48);
-        public static readonly System.Windows.Media.Color BorderTranslucent = ColorFromHex(0x2E, 0xFF, 0xFF, 0xFF);
-        public static readonly System.Windows.Media.Color BorderTranslucentHover = ColorFromHex(0x4A, 0xFF, 0xFF, 0xFF);
+        public static readonly System.Windows.Media.Color BorderTranslucent = ColorFromHex(0x58, 0xFF, 0xFF, 0xFF);
+        public static readonly System.Windows.Media.Color BorderTranslucentHover = ColorFromHex(0x74, 0xFF, 0xFF, 0xFF);
         public static readonly System.Windows.Media.Color BorderSpecularInner = ColorFromHex(0x38, 0xFF, 0xFF, 0xFF);
         public static readonly System.Windows.Media.Color AmbientRimOuter = ColorFromHex(0x52, 0x00, 0x00, 0x00);
         public static readonly System.Windows.Media.Color DividerHairline = ColorFromHex(0x1C, 0xFF, 0xFF, 0xFF);

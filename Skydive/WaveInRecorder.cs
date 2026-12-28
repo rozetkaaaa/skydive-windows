@@ -129,16 +129,20 @@ namespace DeskDiveTray
         private const double FloorAlphaUp = 0.06;                       // Responsive climb against room noise
         private const double FloorAlphaUpSoftDialog = 0.015;            // Gentle floor rise in active noisy dialog so speech never starves Silero VAD
         private const double FloorAlphaWeakNonSpeech = 0.015;           // Gentle climb on weak non-speech bursts
-        private const int FastBargeInSilenceChunks = 13;                // 650ms barge-in silence tail — keeps mid-task corrections in one sentence
-        private const int FastBargeInShortMaxMs = 900;                  // Only short <= 900ms barge-in uses 650ms tail
-        private const int ShortSpeechSilenceChunks = 14;                // 700ms release when speech <= 1800ms
-        private const int StreamingShortSpeechSilenceChunks = 16;       // 800ms release when StreamingAsrActive & speech <= 1800ms (bridges 0.5s pauses)
-        private const int LongSpeechSilenceChunks = 18;                 // 900ms release when speech > 1800ms
-        private const int DialogShortSpeechSilenceChunks = 22;          // 1100ms active-dialog natural-pause tail
-        private const int StreamingDialogShortSpeechSilenceChunks = 20; // 1000ms active-dialog tail when StreamingAsrActive (bridges natural pauses)
-        private const int DialogLongSpeechSilenceChunks = 25;           // 1250ms active-dialog tail for longer phrases
-        internal const int DialogVeryLongSpeechSilenceChunks = 32;      // 1600ms active-dialog tail for long dictation (voicedMs >= 5000)
-        private const int LongSpeechDurationMs = 1800;
+        internal const int FastBargeInSilenceChunks = 13;               // Legacy v11 ABI constant (650ms) preserved for v11_g07
+        private const int FastBargeInShortSilenceChunksV14 = 9;         // 450ms crisp short barge-in silence tail (v14)
+        private const int FastBargeInShortMaxMs = 900;                  // Only short <= 900ms barge-in uses 450ms tail
+        internal const int ShortSpeechSilenceChunks = 11;               // 550ms wakeword short-command release (v14)
+        internal const int StreamingShortSpeechSilenceChunks = 16;      // Legacy v11 ABI constant (800ms) preserved for v11_g07
+        internal const int MediumSpeechSilenceChunks = 17;              // 850ms medium-command release (v14)
+        internal const int DialogShortSpeechSilenceChunks = 12;         // 600ms active-dialog short-command release (v14)
+        internal const int StreamingDialogShortSpeechSilenceChunks = 20; // Legacy v11 ABI constant (1000ms) preserved for v11_g07
+        internal const int DialogLongSpeechSilenceChunks = 25;          // 1250ms long-dictation tail (voicedMs >= 4200 || speechDurationMs >= 5000)
+        internal const int DialogVeryLongSpeechSilenceChunks = 30;      // 1500ms very-long-dictation tail (voicedMs >= 5000)
+        private const int ShortCommandMaxVoicedMs = 2000;
+        private const int ShortCommandMaxDurationMs = 2600;
+        private const int MediumCommandMaxVoicedMs = 4200;
+        private const int LongDictationMinDurationMs = 5000;
         private const int VeryLongSpeechVoicedMs = 5000;
         private const int NoSpeechTimeoutChunks = 190;                  // 9.5s no-speech auto-cancel (single-shot mode only)
         internal const int MaxUtteranceChunksV12 = 1200;                // 60s continuous uncut dictation (v12)
@@ -536,33 +540,41 @@ namespace DeskDiveTray
             minVoicedMs = ContinuousMinVoicedMsHard;
         }
 
-        private int GetAdaptiveSilenceTailChunks(int speechDurationMs, int voicedMs)
+        internal int GetAdaptiveSilenceTailChunks(int speechDurationMs, int voicedMs)
         {
             if (FastBargeInMode)
             {
-                return (speechDurationMs <= FastBargeInShortMaxMs)
-                    ? FastBargeInSilenceChunks
-                    : LongSpeechSilenceChunks;
-            }
-            if (_dialogActiveMode)
-            {
-                if (voicedMs >= VeryLongSpeechVoicedMs)
+                if (speechDurationMs <= FastBargeInShortMaxMs)
                 {
-                    return DialogVeryLongSpeechSilenceChunks;
+                    return FastBargeInShortSilenceChunksV14;
                 }
-                int dialogShortTail = _streamingAsrActive
-                    ? StreamingDialogShortSpeechSilenceChunks
-                    : DialogShortSpeechSilenceChunks;
-                return (speechDurationMs <= LongSpeechDurationMs)
-                    ? dialogShortTail
-                    : DialogLongSpeechSilenceChunks;
+                if (voicedMs >= MediumCommandMaxVoicedMs || speechDurationMs >= LongDictationMinDurationMs)
+                {
+                    return DialogLongSpeechSilenceChunks;
+                }
+                return MediumSpeechSilenceChunks;
             }
-            int idleShortTail = _streamingAsrActive
-                ? StreamingShortSpeechSilenceChunks
-                : ShortSpeechSilenceChunks;
-            return (speechDurationMs <= LongSpeechDurationMs)
-                ? idleShortTail
-                : LongSpeechSilenceChunks;
+
+            // v14 sub-second short-command tail (550ms wakeword / 600ms dialog)
+            if (voicedMs < ShortCommandMaxVoicedMs && speechDurationMs < ShortCommandMaxDurationMs)
+            {
+                return _dialogActiveMode
+                    ? DialogShortSpeechSilenceChunks
+                    : ShortSpeechSilenceChunks;
+            }
+
+            // Preserve 1250-1500ms tail for long dictations so 60-66s speech never chops mid-breath
+            if (voicedMs >= VeryLongSpeechVoicedMs)
+            {
+                return DialogVeryLongSpeechSilenceChunks;
+            }
+            if (voicedMs >= MediumCommandMaxVoicedMs || speechDurationMs >= LongDictationMinDurationMs)
+            {
+                return DialogLongSpeechSilenceChunks;
+            }
+
+            // Medium commands (850ms)
+            return MediumSpeechSilenceChunks;
         }
 
         internal static bool ShouldFinalizeAtUtteranceCap(int utteranceChunks, int silentAfterSpeechChunks)

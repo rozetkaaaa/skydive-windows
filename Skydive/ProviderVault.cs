@@ -633,6 +633,31 @@ namespace DeskDiveTray
             _cachedEntries = null;
         }
 
+        private static void QuarantineCorruptProviderVaultLocked(string path, long mtimeTicks, long len)
+        {
+            InvalidateCacheLocked();
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+            try
+            {
+                if (SecurityPolicy.HasReparsePointInHierarchy(path)) return;
+                string stamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
+                string corruptPath = path + ".corrupt." + stamp + "." + Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture);
+                if (!File.Exists(corruptPath))
+                {
+                    File.Move(path, corruptPath);
+                    TrayLogger.Log("PROVIDER_VAULT_QUARANTINED path=" + Path.GetFileName(corruptPath) + " bytes=" + len.ToString(CultureInfo.InvariantCulture));
+                }
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    TrayLogger.Log("PROVIDER_VAULT_QUARANTINE_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+                }
+                catch { }
+            }
+        }
+
         private static List<ProviderKeyEntry> LoadEntriesLocked()
         {
             bool isTestOverride = !string.IsNullOrEmpty(_testVaultPathOverride);
@@ -645,17 +670,9 @@ namespace DeskDiveTray
 
             try
             {
-                if (SecurityPolicy.IsReparsePointPath(path))
+                if (SecurityPolicy.HasReparsePointInHierarchy(path))
                 {
                     TrayLogger.Log("PROVIDER_VAULT_LOAD_ERR: reparse_point_blocked");
-                    return new List<ProviderKeyEntry>();
-                }
-
-                string parentDir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(parentDir) &&
-                    SecurityPolicy.IsReparsePointPath(parentDir))
-                {
-                    TrayLogger.Log("PROVIDER_VAULT_LOAD_ERR: parent_reparse_point_blocked");
                     return new List<ProviderKeyEntry>();
                 }
             }
@@ -695,6 +712,7 @@ namespace DeskDiveTray
                     {
                         TrayLogger.Log("PROVIDER_VAULT_LOAD_ERR: file_too_large bytes=" + fi.Length);
                     }
+                    QuarantineCorruptProviderVaultLocked(path, fi.LastWriteTimeUtc.Ticks, fi.Length);
                     return new List<ProviderKeyEntry>();
                 }
 
@@ -711,6 +729,7 @@ namespace DeskDiveTray
                 byte[] protectedBytes = ReadAllBytesLimited(path, MaxVaultFileBytes);
                 if (protectedBytes == null || protectedBytes.Length == 0)
                 {
+                    QuarantineCorruptProviderVaultLocked(path, mtimeTicks, fileLen);
                     return new List<ProviderKeyEntry>();
                 }
 
@@ -721,10 +740,21 @@ namespace DeskDiveTray
                     plainBytes = ProtectedData.Unprotect(protectedBytes, VaultEntropy, DataProtectionScope.CurrentUser);
                     if (plainBytes == null || plainBytes.Length == 0)
                     {
+                        QuarantineCorruptProviderVaultLocked(path, mtimeTicks, fileLen);
                         return new List<ProviderKeyEntry>();
                     }
                     int offset = (plainBytes.Length >= 3 && plainBytes[0] == 0xEF && plainBytes[1] == 0xBB && plainBytes[2] == 0xBF) ? 3 : 0;
                     json = Utf8NoBom.GetString(plainBytes, offset, plainBytes.Length - offset);
+                }
+                catch (Exception unprotEx)
+                {
+                    QuarantineCorruptProviderVaultLocked(path, mtimeTicks, fileLen);
+                    try
+                    {
+                        TrayLogger.Log("PROVIDER_VAULT_CORRUPT: " + SecurityPolicy.ScrubSecretsForLog(unprotEx.Message));
+                    }
+                    catch { }
+                    return new List<ProviderKeyEntry>();
                 }
                 finally
                 {
@@ -781,7 +811,7 @@ namespace DeskDiveTray
             byte[] plainBytes = null;
             try
             {
-                if (SecurityPolicy.IsReparsePointPath(path))
+                if (SecurityPolicy.HasReparsePointInHierarchy(path))
                 {
                     TrayLogger.Log("PROVIDER_VAULT_SAVE_ERR: reparse_point_blocked");
                     return false;
@@ -790,7 +820,7 @@ namespace DeskDiveTray
                 string dir = Path.GetDirectoryName(path);
                 if (!string.IsNullOrEmpty(dir))
                 {
-                    if (SecurityPolicy.IsReparsePointPath(dir))
+                    if (SecurityPolicy.HasReparsePointInHierarchy(dir))
                     {
                         TrayLogger.Log("PROVIDER_VAULT_SAVE_ERR: dir_reparse_point_blocked");
                         return false;

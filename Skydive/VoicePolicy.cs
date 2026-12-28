@@ -578,7 +578,86 @@ namespace DeskDiveTray
             "abort",
             "stop please",
             "cancel please",
-            "stop skydive"
+            "stop skydive",
+            // v14 C2: Standalone Russian abandonment phrases (cancel cleanly without steering)
+            "ладно забей",
+            "ну ладно забей",
+            "да ладно забей",
+            "ой ладно забей",
+            "все ладно забей",
+            "всё ладно забей",
+            "забей",
+            "ну забей",
+            "да забей",
+            "все забей",
+            "всё забей",
+            "короче забей",
+            "забей на это",
+            "забей на это все",
+            "забей на это всё",
+            "забей на все",
+            "забей на всё",
+            "забей на эту задачу",
+            "забей на задачу",
+            "ладно забей на это",
+            "ладно забей на эту задачу",
+            "ладно забей на задачу",
+            "ладно забей на все",
+            "ладно забей на всё",
+            "хрен на эту задачу",
+            "хрен на задачу",
+            "хрен на это",
+            "хрен с ним",
+            "хрен с ней",
+            "хрен с этим",
+            "хрен с этой задачей",
+            "фиг с ним",
+            "фиг с ней",
+            "фиг на эту задачу",
+            "пофиг на эту задачу",
+            "пофиг на это",
+            "пофиг на все",
+            "пофиг на всё",
+            "нафиг",
+            "нафиг это",
+            "нафиг эту задачу",
+            "нафиг все",
+            "нафиг всё",
+            "на фиг",
+            "на фиг это",
+            "на фиг эту задачу",
+            "забудь",
+            "забудь это",
+            "забудь про это",
+            "забудь эту задачу",
+            "забудь задачу",
+            "забудь вообще",
+            "брось",
+            "брось это",
+            "брось эту задачу",
+            "брось задачу",
+            "не надо уже",
+            "уже не надо",
+            "не надо это",
+            "не надо эту задачу",
+            "не надо задачу",
+            "не нужно уже",
+            "уже не нужно",
+            "отмени все",
+            "отмени всё",
+            "отменить все",
+            "отменить всё",
+            "отменяй все",
+            "отменяй всё",
+            "отмени эту задачу",
+            "отмени это",
+            "отменить эту задачу",
+            "отменить это",
+            "сбрось все",
+            "сбрось всё",
+            "сбрось задачу",
+            "сбрось эту задачу",
+            "сбрось это"
         };
 
         private static readonly HashSet<string> NormalizedPureCancelSet = BuildNormalizedSet(PureCancellationPhrases);
@@ -1889,6 +1968,406 @@ namespace DeskDiveTray
             "stop"
         };
 
+        // v14: Russian abandon/pivot phrases for IsAbortAndReplaceTask (folded: lowercase, ё->е, ordered longest-first)
+        private static readonly string[] AbortAndReplaceMultiWordPhrases = new string[]
+        {
+            "ладно забей на эту задачу",
+            "ладно забей на задачу",
+            "ладно забей на это все",
+            "ладно забей на все это",
+            "ладно забей на это",
+            "ладно забей на нее",
+            "ладно забей на него",
+            "ладно забей на все",
+            "ладно забей вообще",
+            "ладно забей короче",
+            "ладно забей",
+            "забей на эту задачу",
+            "забей на эту фигню",
+            "забей на эту хрень",
+            "забей на эту тему",
+            "забей на задачу",
+            "забей на это все",
+            "забей на все это",
+            "забей на это",
+            "забей на нее",
+            "забей на него",
+            "забей на все",
+            "забей вообще",
+            "забей короче",
+            "хрен с ней с этой задачей",
+            "хрен на эту задачу",
+            "хрен на задачу",
+            "хрен на это все",
+            "хрен на это",
+            "хрен с этой задачей",
+            "хрен с ней",
+            "хрен с ним",
+            "хрен с этим",
+            "хер на эту задачу",
+            "хер на это",
+            "хер с этой задачей",
+            "хер с ней",
+            "хер с ним",
+            "хер с этим",
+            "фиг на эту задачу",
+            "фиг на это",
+            "фиг с этой задачей",
+            "фиг с ней",
+            "фиг с ним",
+            "фиг с этим",
+            "нафиг эту задачу",
+            "нафиг задачу",
+            "нафиг это все",
+            "нафиг все это",
+            "нафиг это",
+            "нафиг ее",
+            "нафиг его",
+            "нафиг все",
+            "на фиг эту задачу",
+            "на фиг задачу",
+            "на фиг это все",
+            "на фиг это",
+            "на фиг все",
+            "на фиг",
+            "нахрен эту задачу",
+            "нахрен это все",
+            "нахрен это",
+            "на хрен эту задачу",
+            "на хрен это",
+            "нахер эту задачу",
+            "нахер это все",
+            "нахер это",
+            "на хер эту задачу",
+            "на хер это",
+            "пофиг на эту задачу",
+            "пофиг на задачу",
+            "пофиг на это все",
+            "пофиг на это",
+            "пофиг на все",
+            "плевать на эту задачу",
+            "плевать на это",
+            "к черту эту задачу",
+            "к черту это",
+            "к чертям эту задачу",
+            "к чертям это",
+            "забудь про эту задачу",
+            "забудь про задачу",
+            "забудь про это все",
+            "забудь про это",
+            "забудь эту задачу",
+            "забудь задачу",
+            "забудь это все",
+            "забудь все это",
+            "забудь это",
+            "забудь вообще",
+            "забудь короче",
+            "брось эту задачу",
+            "брось задачу",
+            "брось это дело",
+            "брось это все",
+            "брось все это",
+            "брось это",
+            "бросай эту задачу",
+            "бросай задачу",
+            "бросай это все",
+            "бросай это",
+            "не надо эту задачу",
+            "не надо задачу",
+            "не надо это делать",
+            "не надо этого делать",
+            "не надо это все",
+            "не надо все это",
+            "не надо это",
+            "не надо уже",
+            "уже не надо",
+            "не нужно эту задачу",
+            "не нужно это делать",
+            "не нужно это",
+            "отмени эту задачу",
+            "отмени задачу",
+            "отмени это все",
+            "отмени все это",
+            "отмени это",
+            "отмени все",
+            "отменить эту задачу",
+            "отменить задачу",
+            "отменить это все",
+            "отменить все это",
+            "отменить это",
+            "отменить все",
+            "отменяй эту задачу",
+            "отменяй задачу",
+            "отменяй это все",
+            "отменяй все это",
+            "отменяй это",
+            "отменяй все",
+            "отмена этой задачи",
+            "отмена задачи",
+            "отмена все",
+            "сбрось эту задачу",
+            "сбрось задачу",
+            "сбрось это все",
+            "сбрось все это",
+            "сбрось это",
+            "сбрось все",
+            "останови эту задачу",
+            "останови задачу",
+            "останови это все",
+            "останови это",
+            "останови все",
+            "прекрати это все",
+            "прекрати это",
+            "прекрати все",
+            "давай другую задачу",
+            "давай другое дело",
+            "давай что нибудь другое",
+            "давай что то другое",
+            "давай лучше другое",
+            "давай вообще другое",
+            "давай сделаем другое",
+            "давай другое",
+            "сделаем другое",
+            "сделай другое",
+            "другую задачу"
+        };
+
+        // Single-word abandon starters (require pause punctuation, chained abandon clause, or command-starting remainder)
+        private static readonly string[] AbortAndReplaceSingleWordPhrases = new string[]
+        {
+            "забей",
+            "нафиг",
+            "нахрен",
+            "нахер",
+            "забудь",
+            "брось",
+            "бросай",
+            "отмена",
+            "отмени",
+            "отменяй"
+        };
+
+        // Soft conversational lead-in fillers permitted BEFORE an abandon clause (NEVER includes "не")
+        private static readonly string[] AbortLeadInFillers = new string[]
+        {
+            "ладно",
+            "окей",
+            "хорошо",
+            "короче",
+            "слушай",
+            "смотри",
+            "хватит",
+            "подожди",
+            "погоди",
+            "отбой",
+            "сбрось",
+            "сброс",
+            "пофигу",
+            "пофиг",
+            "блин",
+            "стоп",
+            "стой",
+            "все",
+            "так",
+            "ок",
+            "ну",
+            "да",
+            "ой",
+            "эй",
+            "а",
+            "и"
+        };
+
+        // Discourse fillers allowed BETWEEN/AFTER an abandon clause when followed by pause punctuation or another abandon clause
+        private static readonly string[] AbortAfterPauseFillers = new string[]
+        {
+            "короче",
+            "вообще",
+            "ладно",
+            "хорошо",
+            "окей",
+            "все",
+            "так",
+            "ок",
+            "ну",
+            "да",
+            "ой",
+            "блин",
+            "пофиг"
+        };
+
+        private static readonly HashSet<string> PureDismissalRemainderExactSet = BuildNormalizedSet(new string[]
+        {
+            "пожалуйста",
+            "спасибо",
+            "ладно",
+            "хорошо",
+            "окей",
+            "ок",
+            "все",
+            "всё",
+            "короче",
+            "вообще",
+            "не важно",
+            "неважно",
+            "ничего",
+            "ничего не надо",
+            "уже не надо",
+            "не нужно",
+            "сам сделаю",
+            "сама сделаю",
+            "я сам",
+            "я сама",
+            "я сам сделаю",
+            "я сама сделаю",
+            "я передумал",
+            "я передумала",
+            "передумал",
+            "передумала",
+            "потом",
+            "позже",
+            "не сейчас",
+            "потом сделаю",
+            "потом как нибудь",
+            "пофиг",
+            "плевать",
+            "да",
+            "нет"
+        });
+
+        private static readonly string[] ZabeiNonAbandonNextWords = new string[]
+        {
+            "в",
+            "во",
+            "сюда",
+            "туда",
+            "текст",
+            "гол",
+            "гвоздь"
+        };
+
+        private static readonly string[] AbortReplacementFirstPersonVerbs = new string[]
+        {
+            "откроем",
+            "закроем",
+            "запустим",
+            "посмотрим",
+            "проверим",
+            "зайдем",
+            "напишем",
+            "найдем",
+            "сделаем",
+            "переключим",
+            "включим",
+            "выключим",
+            "поищем",
+            "загуглим"
+        };
+
+        private static readonly string[] AbortNonReplacementSteeringStarts = new string[]
+        {
+            "не ",
+            "нет ",
+            "чуть ",
+            "левее",
+            "правее",
+            "выше",
+            "ниже",
+            "медленнее",
+            "медленней",
+            "помедленнее",
+            "быстрее",
+            "быстрей",
+            "побыстрее"
+        };
+
+        // v14: Quick voice memory triggers for TryExtractQuickMemoryFact (folded: lowercase, ё->е, ordered longest-first)
+        private static readonly string[] QuickMemoryTriggerPhrases = new string[]
+        {
+            "запиши в базу знаний что",
+            "запиши в базу знаний",
+            "запиши в базу данных что",
+            "запиши в базу данных",
+            "запиши в личную базу что",
+            "запиши в личную базу",
+            "запиши в свою базу что",
+            "запиши в свою базу",
+            "запиши в базу пожалуйста что",
+            "запиши в базу пожалуйста",
+            "запиши в базу что",
+            "запиши в базу",
+            "сохрани в базу знаний что",
+            "сохрани в базу знаний",
+            "сохрани в базу данных что",
+            "сохрани в базу данных",
+            "сохрани в личную базу что",
+            "сохрани в личную базу",
+            "сохрани в свою базу что",
+            "сохрани в свою базу",
+            "сохрани в базу пожалуйста что",
+            "сохрани в базу пожалуйста",
+            "сохрани в базу что",
+            "сохрани в базу",
+            "добавь в базу знаний что",
+            "добавь в базу знаний",
+            "добавь в базу данных что",
+            "добавь в базу данных",
+            "добавь в личную базу что",
+            "добавь в личную базу",
+            "добавь в свою базу что",
+            "добавь в свою базу",
+            "добавь в базу пожалуйста что",
+            "добавь в базу пожалуйста",
+            "добавь в базу что",
+            "добавь в базу",
+            "запомни пожалуйста что",
+            "запомни пожалуйста",
+            "запомни себе что",
+            "запомни себе",
+            "запомни что",
+            "запомни"
+        };
+
+        private static readonly string[] QuickMemoryLeadInFillers = new string[]
+        {
+            "пожалуйста",
+            "слушай",
+            "смотри",
+            "кстати",
+            "хорошо",
+            "ладно",
+            "окей",
+            "давай",
+            "так",
+            "ок",
+            "ну",
+            "эй"
+        };
+
+        private static readonly string[] QuickMemoryQuestionMarkers = new string[]
+        {
+            "ты помнишь",
+            "вы помните",
+            "помнишь ли",
+            "ты запомнил",
+            "ты запомнила",
+            "запомнил ли",
+            "запомнила ли",
+            "можешь вспомнить",
+            "ты знаешь"
+        };
+
+        private static readonly HashSet<string> QuickMemoryPlaceholderFactSet = BuildNormalizedSet(new string[]
+        {
+            "что нибудь",
+            "что то",
+            "кое что",
+            "ничего",
+            "это все",
+            "все это",
+            "пожалуйста"
+        });
+
         public static bool ContainsSpokenCredentialHint(string transcript)
         {
             if (string.IsNullOrWhiteSpace(transcript)) return false;
@@ -2353,6 +2832,12 @@ namespace DeskDiveTray
                 return true;
             }
 
+            string quickFactCheck;
+            if (TryExtractQuickMemoryFact(normalized, out quickFactCheck) && !string.IsNullOrEmpty(quickFactCheck))
+            {
+                return true;
+            }
+
             if (IsProfanityWithoutAction(normalized)) return false;
 
             string lower = normalized.ToLowerInvariant().Replace('ё', 'е');
@@ -2464,7 +2949,14 @@ namespace DeskDiveTray
             string norm = NormalizePhrase(working);
             if (norm.Length == 0) return false;
 
-            return NormalizedPureCancelSet.Contains(norm);
+            if (NormalizedPureCancelSet.Contains(norm))
+            {
+                return true;
+            }
+
+            // v14 C2: Recognize chained pure abandonment without a replacement command
+            // (e.g. "Ладно, забей, хрен на эту задачу." or "Забей, я сам сделаю")
+            return IsChainedPureAbandonmentWithoutCommand(working);
         }
 
         public static bool TryParseLiveScrollControl(string transcript, out string scrollAction)
@@ -2575,6 +3067,13 @@ namespace DeskDiveTray
 
             // Pure stop/cancel is cancellation, NOT mid-task steering
             if (IsPureCancellationNotSteering(normalized))
+            {
+                return false;
+            }
+
+            // Abandon-and-replace ("Ладно, забей, хрен на эту задачу. Открой Chrome.") is a task pivot, NOT mid-task steering
+            string abortPivotCheck;
+            if (IsAbortAndReplaceTask(normalized, out abortPivotCheck) && !string.IsNullOrEmpty(abortPivotCheck))
             {
                 return false;
             }
@@ -2716,6 +3215,689 @@ namespace DeskDiveTray
             return false;
         }
 
+        // v14: Detects Russian abandon/pivot phrases ("ладно забей...", "забей на эту задачу...", "хрен на эту задачу...",
+        // "нафиг эту задачу...", "забудь...", "брось это...", "не надо это...", "отмена, ...", "давай другое...") followed
+        // by a new replacement command, extracting replacementCommand cleanly.
+        public static bool IsAbortAndReplaceTask(string heard, out string replacementCommand)
+        {
+            replacementCommand = string.Empty;
+            if (string.IsNullOrWhiteSpace(heard)) return false;
+
+            string normalized = NormalizeNoisyRussianTranscript(heard);
+            if (string.IsNullOrEmpty(normalized)) return false;
+            if (IsLikelyAmbientNoiseTranscript(normalized)) return false;
+            if (IsPromptEchoOrTimestampHallucination(normalized)) return false;
+
+            string working = StripMatchingOuterQuotes(normalized);
+            if (working.Length == 0) return false;
+
+            string lower = ToFoldedLowerSameLength(working);
+            int pos = SkipLeadingSeparators(lower, 0);
+
+            // Strip optional leading wake word (without touching wake words that appear inside the replacement command)
+            int afterWake;
+            if (TryMatchWakeWordAt(lower, pos, out afterWake))
+            {
+                pos = SkipLeadingSeparators(lower, afterWake);
+            }
+
+            bool matchedAbandon = false;
+            bool hadStrongAbandon = false;
+            bool onlyBareDavaiDrugoeNoPunct = false;
+            int abandonCount = 0;
+
+            int steps = 0;
+            while (pos < lower.Length && steps < 12)
+            {
+                steps++;
+
+                // Optional wake word after a leading filler ("эй, Скайдайв, забей...")
+                if (!matchedAbandon && TryMatchWakeWordAt(lower, pos, out afterWake))
+                {
+                    if (afterWake > pos)
+                    {
+                        pos = SkipLeadingSeparators(lower, afterWake);
+                        continue;
+                    }
+                }
+
+                // 1. Try explicit multi-word abandon phrases (longest-first)
+                int nextPos;
+                bool followedByPause;
+                string matchedMulti;
+                if (TryMatchAnyPhraseAt(lower, pos, AbortAndReplaceMultiWordPhrases, out nextPos, out followedByPause, out matchedMulti))
+                {
+                    if (string.Equals(matchedMulti, "давай другое", StringComparison.Ordinal) &&
+                        !followedByPause &&
+                        !matchedAbandon)
+                    {
+                        // Guard against "давай другое окно" (noun phrase) vs "давай другое открой Chrome" (new command)
+                        if (!StartsWithAbortReplacementStarter(lower, nextPos) &&
+                            !StartsWithAnyAbandonPhraseAt(lower, nextPos))
+                        {
+                            return false;
+                        }
+                        onlyBareDavaiDrugoeNoPunct = true;
+                    }
+                    else
+                    {
+                        onlyBareDavaiDrugoeNoPunct = false;
+                    }
+
+                    matchedAbandon = true;
+                    hadStrongAbandon = true;
+                    abandonCount++;
+                    if (nextPos <= pos) break;
+                    pos = SkipLeadingSeparators(lower, nextPos);
+                    continue;
+                }
+
+                // 2. Try single-word abandon starters ("забей", "забудь", "брось", "отмена", "отмени", "нафиг", ...)
+                string matchedSingle;
+                if (TryMatchAnyPhraseAt(lower, pos, AbortAndReplaceSingleWordPhrases, out nextPos, out followedByPause, out matchedSingle))
+                {
+                    if (!followedByPause)
+                    {
+                        // Guard against Russian search/input idiom "забей в поиске ..." / "забей сюда ..."
+                        if (string.Equals(matchedSingle, "забей", StringComparison.Ordinal) &&
+                            StartsWithAnyWordAt(lower, nextPos, ZabeiNonAbandonNextWords))
+                        {
+                            break;
+                        }
+
+                        // Without pause punctuation, require another abandon clause, explicit command starter,
+                        // or coordinating conjunction ("и"/"а") leading into an explicit command starter
+                        // (blocks "забудь пароль", "брось ссылку в чат", "отмени загрузку")
+                        if (!StartsWithAnyAbandonPhraseAt(lower, nextPos) &&
+                            !StartsWithAbortReplacementStarter(lower, nextPos) &&
+                            !StartsWithCoordinatingConjunctionAndCommand(lower, nextPos))
+                        {
+                            break;
+                        }
+                    }
+
+                    matchedAbandon = true;
+                    if (followedByPause) hadStrongAbandon = true;
+                    onlyBareDavaiDrugoeNoPunct = false;
+                    abandonCount++;
+                    if (nextPos <= pos) break;
+                    pos = SkipLeadingSeparators(lower, nextPos);
+                    continue;
+                }
+
+                // 3. Before first abandon clause: allow soft conversational lead-in fillers ("ну", "да", "ладно", "ой", "всё", "стоп", ...)
+                if (!matchedAbandon)
+                {
+                    string matchedLead;
+                    if (TryMatchAnyPhraseAt(lower, pos, AbortLeadInFillers, out nextPos, out followedByPause, out matchedLead))
+                    {
+                        if (nextPos <= pos) break;
+                        pos = SkipLeadingSeparators(lower, nextPos);
+                        continue;
+                    }
+                    break;
+                }
+
+                // 4. After an abandon clause: consume discourse bridge fillers only when followed by pause punct or another abandon clause
+                string matchedBridge;
+                if (TryMatchAnyPhraseAt(lower, pos, AbortAfterPauseFillers, out nextPos, out followedByPause, out matchedBridge))
+                {
+                    if (followedByPause || StartsWithAnyAbandonPhraseAt(lower, nextPos))
+                    {
+                        if (nextPos <= pos) break;
+                        pos = SkipLeadingSeparators(lower, nextPos);
+                        continue;
+                    }
+                }
+
+                break;
+            }
+
+            if (!matchedAbandon || pos >= working.Length) return false;
+
+            // Optional single leading conjunction ("а " / "и ") right before the replacement command ("Отмени всё и открой хром")
+            int afterConj;
+            bool conjPause;
+            if ((TryMatchPhraseAt(lower, pos, "а", out afterConj, out conjPause) ||
+                 TryMatchPhraseAt(lower, pos, "и", out afterConj, out conjPause)) &&
+                afterConj > pos &&
+                afterConj < working.Length &&
+                (StartsWithAbortReplacementStarter(lower, afterConj) ||
+                 IsActionableCommand(working.Substring(afterConj))))
+            {
+                pos = afterConj;
+            }
+
+            string remainder = working.Substring(pos).Trim();
+            if (remainder.Length < 2) return false;
+            if (CountSpeechLetters(remainder) < 2) return false;
+            if (IsLikelyAmbientNoiseTranscript(remainder)) return false;
+            if (IsPromptEchoOrTimestampHallucination(remainder)) return false;
+            if (IsStopCommand(remainder) || IsPureCancellationNotSteering(remainder)) return false;
+
+            string remNorm = NormalizePhrase(remainder);
+            if (remNorm.Length == 0 || PureDismissalRemainderExactSet.Contains(remNorm))
+            {
+                return false;
+            }
+
+            string quickFact;
+            bool looksLikeCommand =
+                IsActionableCommand(remainder) ||
+                LooksLikeDirectAssistantUtterance(remainder) ||
+                (TryExtractQuickMemoryFact(remainder, out quickFact) && !string.IsNullOrEmpty(quickFact));
+
+            if (!looksLikeCommand)
+            {
+                if (onlyBareDavaiDrugoeNoPunct) return false;
+                if (!hadStrongAbandon && abandonCount < 2) return false;
+                if (CountWords(remainder) < 2) return false;
+                if (IsProfanityWithoutAction(remainder)) return false;
+                if (ContainsAnyStandalonePhrase(remNorm, RoomSideChatterPhrases)) return false;
+
+                // Reject bare mid-task steering fragments after "отмена, ..." (e.g. "отмена, не туда", "отмена, не этот чат")
+                string remLower = ToFoldedLowerSameLength(remainder);
+                for (int i = 0; i < AbortNonReplacementSteeringStarts.Length; i++)
+                {
+                    if (remLower.StartsWith(AbortNonReplacementSteeringStarts[i], StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            replacementCommand = remainder;
+            return true;
+        }
+
+        // v14: Extracts quick personal memory facts from Tier-0 voice phrases:
+        // "запомни [что] ...", "запиши в базу ...", "сохрани в базу ...", "добавь в базу ..."
+        // Requires >= 5 chars after trigger and rejects questions like "ты помнишь ...".
+        public static bool TryExtractQuickMemoryFact(string heard, out string factText)
+        {
+            factText = string.Empty;
+            if (string.IsNullOrWhiteSpace(heard)) return false;
+
+            string normalized = NormalizeNoisyRussianTranscript(heard);
+            if (string.IsNullOrEmpty(normalized)) return false;
+            if (IsLikelyAmbientNoiseTranscript(normalized)) return false;
+            if (IsPromptEchoOrTimestampHallucination(normalized)) return false;
+
+            string working = StripMatchingOuterQuotes(normalized);
+            if (working.Length == 0) return false;
+
+            // Reject questions ("ты помнишь ...?", "запомнишь это?", "ты запомнил ...?")
+            string trimmedEnd = working.TrimEnd(' ', '"', '\'', '«', '»', '`', ')', ']');
+            if (trimmedEnd.EndsWith("?", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            string lower = ToFoldedLowerSameLength(working);
+            if (ContainsAnyStandalonePhrase(lower, QuickMemoryQuestionMarkers))
+            {
+                return false;
+            }
+
+            int pos = SkipLeadingSeparators(lower, 0);
+
+            // Strip optional leading wake word and up to 2 polite lead-in fillers ("Скайдайв, окей, запомни, что ...")
+            int afterWake;
+            if (TryMatchWakeWordAt(lower, pos, out afterWake))
+            {
+                pos = SkipLeadingSeparators(lower, afterWake);
+            }
+
+            for (int f = 0; f < 2 && pos < lower.Length; f++)
+            {
+                int nextPos;
+                bool pause;
+                string matchedFiller;
+                if (TryMatchAnyPhraseAt(lower, pos, QuickMemoryLeadInFillers, out nextPos, out pause, out matchedFiller) &&
+                    nextPos > pos)
+                {
+                    pos = SkipLeadingSeparators(lower, nextPos);
+                    if (TryMatchWakeWordAt(lower, pos, out afterWake) && afterWake > pos)
+                    {
+                        pos = SkipLeadingSeparators(lower, afterWake);
+                    }
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            int factStart;
+            bool triggerPause;
+            string matchedTrigger;
+            if (!TryMatchAnyPhraseAt(lower, pos, QuickMemoryTriggerPhrases, out factStart, out triggerPause, out matchedTrigger))
+            {
+                return false;
+            }
+
+            if (factStart >= working.Length) return false;
+
+            string extracted = working.Substring(factStart).Trim();
+            extracted = StripMatchingOuterQuotes(extracted);
+            if (extracted.Length < 5) return false;
+
+            string coreForLen = extracted.TrimEnd('.', '!', '?', ',', ';', ':', ' ');
+            if (coreForLen.Length < 5) return false;
+            if (CountSpeechLetters(coreForLen) < 2) return false;
+            if (CountAlnumChars(coreForLen) < 5) return false;
+            if (IsLikelyAmbientNoiseTranscript(coreForLen)) return false;
+
+            string factNorm = NormalizePhrase(coreForLen);
+            if (factNorm.Length == 0 || QuickMemoryPlaceholderFactSet.Contains(factNorm))
+            {
+                return false;
+            }
+
+            factText = extracted;
+            return true;
+        }
+
+        private static bool IsPivotNotPureCancelPhrase(string phrase)
+        {
+            if (string.IsNullOrEmpty(phrase)) return false;
+            return phrase.IndexOf("друго", StringComparison.Ordinal) >= 0 ||
+                   phrase.IndexOf("другую", StringComparison.Ordinal) >= 0;
+        }
+
+        private static bool IsChainedPureAbandonmentWithoutCommand(string working)
+        {
+            if (string.IsNullOrWhiteSpace(working)) return false;
+
+            string trimmed = StripMatchingOuterQuotes(working);
+            if (trimmed.Length == 0) return false;
+
+            string lower = ToFoldedLowerSameLength(trimmed);
+            int pos = SkipLeadingSeparators(lower, 0);
+
+            int afterWake;
+            if (TryMatchWakeWordAt(lower, pos, out afterWake) && afterWake > pos)
+            {
+                pos = SkipLeadingSeparators(lower, afterWake);
+            }
+
+            bool matchedAbandon = false;
+            int steps = 0;
+            while (pos < lower.Length && steps < 12)
+            {
+                steps++;
+
+                if (!matchedAbandon && TryMatchWakeWordAt(lower, pos, out afterWake) && afterWake > pos)
+                {
+                    pos = SkipLeadingSeparators(lower, afterWake);
+                    continue;
+                }
+
+                int nextPos;
+                bool followedByPause;
+                string matchedMulti;
+                if (TryMatchAnyPhraseAt(lower, pos, AbortAndReplaceMultiWordPhrases, out nextPos, out followedByPause, out matchedMulti))
+                {
+                    if (IsPivotNotPureCancelPhrase(matchedMulti))
+                    {
+                        return false;
+                    }
+                    matchedAbandon = true;
+                    if (nextPos <= pos) break;
+                    pos = SkipLeadingSeparators(lower, nextPos);
+                    continue;
+                }
+
+                string matchedSingle;
+                if (TryMatchAnyPhraseAt(lower, pos, AbortAndReplaceSingleWordPhrases, out nextPos, out followedByPause, out matchedSingle))
+                {
+                    if (!followedByPause && nextPos < lower.Length)
+                    {
+                        if (string.Equals(matchedSingle, "забей", StringComparison.Ordinal) &&
+                            StartsWithAnyWordAt(lower, nextPos, ZabeiNonAbandonNextWords))
+                        {
+                            return false;
+                        }
+                        if (!StartsWithAnyAbandonPhraseAt(lower, nextPos))
+                        {
+                            string remCheck = NormalizePhrase(trimmed.Substring(nextPos));
+                            if (!NormalizedPureCancelSet.Contains(remCheck) &&
+                                !PureDismissalRemainderExactSet.Contains(remCheck))
+                            {
+                                return false;
+                            }
+                        }
+                    }
+
+                    matchedAbandon = true;
+                    if (nextPos <= pos) break;
+                    pos = SkipLeadingSeparators(lower, nextPos);
+                    continue;
+                }
+
+                if (!matchedAbandon)
+                {
+                    string matchedLead;
+                    if (TryMatchAnyPhraseAt(lower, pos, AbortLeadInFillers, out nextPos, out followedByPause, out matchedLead))
+                    {
+                        if (nextPos <= pos) break;
+                        pos = SkipLeadingSeparators(lower, nextPos);
+                        continue;
+                    }
+                    break;
+                }
+
+                string matchedBridge;
+                if (TryMatchAnyPhraseAt(lower, pos, AbortAfterPauseFillers, out nextPos, out followedByPause, out matchedBridge))
+                {
+                    if (nextPos >= lower.Length || followedByPause || StartsWithAnyAbandonPhraseAt(lower, nextPos))
+                    {
+                        if (nextPos <= pos) break;
+                        pos = SkipLeadingSeparators(lower, nextPos);
+                        continue;
+                    }
+                }
+
+                break;
+            }
+
+            if (!matchedAbandon) return false;
+            if (pos >= trimmed.Length) return true;
+
+            string remNorm = NormalizePhrase(trimmed.Substring(pos));
+            if (remNorm.Length == 0) return true;
+            return NormalizedPureCancelSet.Contains(remNorm) ||
+                   PureDismissalRemainderExactSet.Contains(remNorm);
+        }
+
+        private static bool StartsWithCoordinatingConjunctionAndCommand(string lower, int startPos)
+        {
+            if (string.IsNullOrEmpty(lower) || startPos < 0 || startPos >= lower.Length) return false;
+
+            int afterConj;
+            bool conjPause;
+            if ((TryMatchPhraseAt(lower, startPos, "и", out afterConj, out conjPause) ||
+                 TryMatchPhraseAt(lower, startPos, "а", out afterConj, out conjPause)) &&
+                afterConj > startPos &&
+                afterConj < lower.Length)
+            {
+                return StartsWithAbortReplacementStarter(lower, afterConj);
+            }
+            return false;
+        }
+
+        private static string ToFoldedLowerSameLength(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return string.Empty;
+            char[] buf = new char[text.Length];
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = char.ToLowerInvariant(text[i]);
+                if (c == 'ё') c = 'е';
+                buf[i] = c;
+            }
+            return new string(buf);
+        }
+
+        private static bool IsIntraPhraseSeparator(char c)
+        {
+            return char.IsWhiteSpace(c) || c == ',' || c == '-' || c == '\u2013' || c == '\u2014';
+        }
+
+        private static bool IsPausePunctuation(char c)
+        {
+            return c == ',' || c == '.' || c == '!' || c == ';' || c == ':' ||
+                   c == '\u2013' || c == '\u2014' || c == '\u2026';
+        }
+
+        private static int SkipLeadingSeparators(string text, int pos)
+        {
+            int i = pos;
+            while (i < text.Length)
+            {
+                char c = text[i];
+                if (char.IsWhiteSpace(c) || IsPausePunctuation(c))
+                {
+                    i++;
+                    continue;
+                }
+                if (c == '-' && !(i + 1 < text.Length && char.IsDigit(text[i + 1])))
+                {
+                    i++;
+                    continue;
+                }
+                break;
+            }
+            return i;
+        }
+
+        private static bool TryMatchPhraseAt(string lower, int startPos, string phrase, out int nextPos, out bool followedByPausePunct)
+        {
+            nextPos = startPos;
+            followedByPausePunct = false;
+
+            if (string.IsNullOrEmpty(lower) || string.IsNullOrEmpty(phrase)) return false;
+            if (startPos < 0 || startPos >= lower.Length) return false;
+            if (startPos > 0 && char.IsLetterOrDigit(lower[startPos - 1])) return false;
+
+            int i = startPos;
+            int p = 0;
+            while (p < phrase.Length)
+            {
+                if (phrase[p] == ' ')
+                {
+                    int sepStart = i;
+                    while (i < lower.Length && IsIntraPhraseSeparator(lower[i]))
+                    {
+                        i++;
+                    }
+                    if (i == sepStart) return false;
+                    p++;
+                    continue;
+                }
+
+                if (i >= lower.Length || lower[i] != phrase[p])
+                {
+                    return false;
+                }
+                i++;
+                p++;
+            }
+
+            if (i < lower.Length)
+            {
+                char after = lower[i];
+                if (char.IsLetterOrDigit(after)) return false;
+                if (after == '-' && i + 1 < lower.Length && char.IsLetterOrDigit(lower[i + 1])) return false;
+            }
+
+            while (i < lower.Length)
+            {
+                char c = lower[i];
+                if (IsPausePunctuation(c))
+                {
+                    followedByPausePunct = true;
+                    i++;
+                    continue;
+                }
+                if (c == '-' && !(i + 1 < lower.Length && char.IsDigit(lower[i + 1])))
+                {
+                    followedByPausePunct = true;
+                    i++;
+                    continue;
+                }
+                if (char.IsWhiteSpace(c))
+                {
+                    i++;
+                    continue;
+                }
+                break;
+            }
+
+            nextPos = i;
+            return true;
+        }
+
+        private static bool TryMatchAnyPhraseAt(string lower, int startPos, string[] phrases, out int nextPos, out bool followedByPausePunct, out string matchedPhrase)
+        {
+            nextPos = startPos;
+            followedByPausePunct = false;
+            matchedPhrase = string.Empty;
+
+            for (int i = 0; i < phrases.Length; i++)
+            {
+                int candNext;
+                bool candPause;
+                if (TryMatchPhraseAt(lower, startPos, phrases[i], out candNext, out candPause))
+                {
+                    nextPos = candNext;
+                    followedByPausePunct = candPause;
+                    matchedPhrase = phrases[i];
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool TryMatchWakeWordAt(string lower, int startPos, out int nextPos)
+        {
+            nextPos = startPos;
+            for (int i = 0; i < WakeWords.Length; i++)
+            {
+                int candNext;
+                bool candPause;
+                if (TryMatchPhraseAt(lower, startPos, WakeWords[i], out candNext, out candPause))
+                {
+                    nextPos = candNext;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool StartsWithAnyWordAt(string lower, int startPos, string[] words)
+        {
+            for (int i = 0; i < words.Length; i++)
+            {
+                int candNext;
+                bool candPause;
+                if (TryMatchPhraseAt(lower, startPos, words[i], out candNext, out candPause))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool StartsWithAnyAbandonPhraseAt(string lower, int startPos)
+        {
+            int nextPos;
+            bool pause;
+            string matched;
+            if (TryMatchAnyPhraseAt(lower, startPos, AbortAndReplaceMultiWordPhrases, out nextPos, out pause, out matched))
+            {
+                return true;
+            }
+            if (TryMatchAnyPhraseAt(lower, startPos, AbortAndReplaceSingleWordPhrases, out nextPos, out pause, out matched))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static bool StartsWithAbortReplacementStarter(string lower, int startPos)
+        {
+            if (startPos < 0 || startPos >= lower.Length) return false;
+            string tail = lower.Substring(startPos);
+
+            for (int i = 0; i < ExplicitActionVerbStems.Length; i++)
+            {
+                if (tail.StartsWith(ExplicitActionVerbStems[i], StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            for (int i = 0; i < DirectAssistantVerbStems.Length; i++)
+            {
+                if (tail.StartsWith(DirectAssistantVerbStems[i], StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            for (int i = 0; i < DirectQuestionStarters.Length; i++)
+            {
+                if (tail.StartsWith(DirectQuestionStarters[i], StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            for (int i = 0; i < AbortReplacementFirstPersonVerbs.Length; i++)
+            {
+                if (tail.StartsWith(AbortReplacementFirstPersonVerbs[i], StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            int nextPos;
+            bool pause;
+            string matchedTrigger;
+            if (TryMatchAnyPhraseAt(lower, startPos, QuickMemoryTriggerPhrases, out nextPos, out pause, out matchedTrigger))
+            {
+                return true;
+            }
+
+            // Polite replacement starters ("давай откроем ...", "лучше проверь ...", "просто открой ...")
+            if (tail.StartsWith("давай ", StringComparison.Ordinal) ||
+                tail.StartsWith("лучше ", StringComparison.Ordinal) ||
+                tail.StartsWith("просто ", StringComparison.Ordinal) ||
+                tail.StartsWith("можешь ", StringComparison.Ordinal) ||
+                tail.StartsWith("сможешь ", StringComparison.Ordinal) ||
+                tail.StartsWith("теперь ", StringComparison.Ordinal) ||
+                tail.StartsWith("попробуй ", StringComparison.Ordinal))
+            {
+                return IsActionableCommand(tail) || LooksLikeDirectAssistantUtterance(tail);
+            }
+
+            return false;
+        }
+
+        private static string StripMatchingOuterQuotes(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return string.Empty;
+            string s = text.Trim();
+            while (s.Length >= 2)
+            {
+                char first = s[0];
+                char last = s[s.Length - 1];
+                bool matchedPair =
+                    (first == '"' && last == '"') ||
+                    (first == '\'' && last == '\'') ||
+                    (first == '«' && last == '»') ||
+                    (first == '`' && last == '`');
+                if (!matchedPair) break;
+                s = s.Substring(1, s.Length - 2).Trim();
+            }
+            return s;
+        }
+
+        private static int CountAlnumChars(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return 0;
+            int count = 0;
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (char.IsLetterOrDigit(text[i]))
+                {
+                    count++;
+                }
+            }
+            return count;
+        }
+
         // v13: Classifies Russian continuation, dictation, and referential steering WITHOUT any 25-char length cap.
         // Returns true when heard contains continuation/dictation/referential phrasing OR when activeTaskGoal involves
         // prompt/chat/screenshot composition and heard is neither pure cancellation nor an unrelated standalone new task.
@@ -2728,6 +3910,14 @@ namespace DeskDiveTray
             if (IsLikelyAmbientNoiseTranscript(normalized)) return false;
             if (IsPromptEchoOrTimestampHallucination(normalized)) return false;
             if (IsPureCancellationNotSteering(normalized)) return false;
+
+            // v14: Abandon-and-replace ("Ладно, забей, хрен на эту задачу. Открой Chrome.") MUST NEVER be swallowed as dictation steering!
+            string abortReplacement;
+            if (IsAbortAndReplaceTask(normalized, out abortReplacement) && !string.IsNullOrEmpty(abortReplacement))
+            {
+                return false;
+            }
+
             if (IsExplicitStandaloneNewTask(normalized)) return false;
 
             string working = normalized;

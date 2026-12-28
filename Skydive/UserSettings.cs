@@ -32,12 +32,13 @@ namespace DeskDiveTray
         public const int MinDialogTimeoutSec = 10;
         public const int MaxDialogTimeoutSec = 60;
 
-        public const int CurrentSettingsVersion = 10;
+        public const int CurrentSettingsVersion = 11;
         public const string LocalAsrAuto = "auto";
         public const string LocalAsrVadOnly = "vad_only";
         public const string LocalAsrCloudOnly = "cloud_only";
 
         public const string StrategyAuto = "auto";
+        public const string StrategyHybridFastDeep = "hybrid_fast_deep";
         public const string DefaultUpdateManifestUrl = "https://skydive-releases.seryak-license-control.workers.dev/manifest.json";
         public const string DefaultGitHubRepoSlug = "rozetkaaaa/skydive-windows";
 
@@ -85,6 +86,11 @@ namespace DeskDiveTray
         public string PreferredClaudeCliModel = string.Empty;
         public string PreferredCodexCliModel = string.Empty;
 
+        // Skydive v14 Personal Knowledge Base, speculative Live ASR capture, and Tier-0 window focus preferences
+        public bool EnablePersonalKnowledgeBase = true;
+        public bool EnableSpeculativeLiveCapture = true;
+        public bool EnableFastPathWindowFocus = true;
+
         public UserSettings()
         {
             SettingsVersion = CurrentSettingsVersion;
@@ -121,6 +127,9 @@ namespace DeskDiveTray
             PreferredFastModel = string.Empty;
             PreferredClaudeCliModel = string.Empty;
             PreferredCodexCliModel = string.Empty;
+            EnablePersonalKnowledgeBase = true;
+            EnableSpeculativeLiveCapture = true;
+            EnableFastPathWindowFocus = true;
         }
 
         public static string SettingsFilePath
@@ -267,6 +276,9 @@ namespace DeskDiveTray
                 settings.PreferredFastModel = ReadString(dict, "PreferredFastModel", settings.PreferredFastModel);
                 settings.PreferredClaudeCliModel = ReadString(dict, "PreferredClaudeCliModel", settings.PreferredClaudeCliModel);
                 settings.PreferredCodexCliModel = ReadString(dict, "PreferredCodexCliModel", settings.PreferredCodexCliModel);
+                settings.EnablePersonalKnowledgeBase = ReadBool(dict, "EnablePersonalKnowledgeBase", settings.EnablePersonalKnowledgeBase);
+                settings.EnableSpeculativeLiveCapture = ReadBool(dict, "EnableSpeculativeLiveCapture", settings.EnableSpeculativeLiveCapture);
+                settings.EnableFastPathWindowFocus = ReadBool(dict, "EnableFastPathWindowFocus", settings.EnableFastPathWindowFocus);
 
                 // Non-destructive S2-4 backfill from legacy PreferredSmartModel when bridge-specific fields are empty
                 string backfillSmart = NormalizeModelPreference(settings.PreferredSmartModel);
@@ -337,7 +349,10 @@ namespace DeskDiveTray
                     " ExcludeFromCapture=" + settings.ExcludeFromCapture +
                     " Mode=" + settings.ListeningMode +
                     " DialogTimeoutSec=" + settings.DialogTimeoutSec +
-                    " EnableLiveBrainWs=" + settings.EnableLiveBrainWs);
+                    " EnableLiveBrainWs=" + settings.EnableLiveBrainWs +
+                    " EnablePersonalKnowledgeBase=" + settings.EnablePersonalKnowledgeBase +
+                    " EnableSpeculativeLiveCapture=" + settings.EnableSpeculativeLiveCapture +
+                    " EnableFastPathWindowFocus=" + settings.EnableFastPathWindowFocus);
             }
 
             return settings;
@@ -575,6 +590,12 @@ namespace DeskDiveTray
         {
             if (string.IsNullOrWhiteSpace(raw)) return StrategyAuto;
             string s = raw.Trim().ToLowerInvariant();
+            if (string.Equals(s, StrategyHybridFastDeep, StringComparison.Ordinal) ||
+                string.Equals(s, "hybrid", StringComparison.Ordinal) ||
+                string.Equals(s, "fast_deep", StringComparison.Ordinal))
+            {
+                return StrategyHybridFastDeep;
+            }
             if (string.Equals(s, "auto", StringComparison.Ordinal) ||
                 string.Equals(s, "gemini", StringComparison.Ordinal) ||
                 string.Equals(s, "openai", StringComparison.Ordinal) ||
@@ -729,7 +750,7 @@ namespace DeskDiveTray
 
         private string SerializeJson()
         {
-            var sb = new StringBuilder(1280);
+            var sb = new StringBuilder(1536);
             sb.Append('{');
             AppendJsonLongField(sb, "SettingsVersion", (long)SettingsVersion, true);
             AppendJsonStringField(sb, "AnchorPreset", AnchorPreset, false);
@@ -763,6 +784,9 @@ namespace DeskDiveTray
             AppendJsonStringField(sb, "PreferredFastModel", PreferredFastModel, false);
             AppendJsonStringField(sb, "PreferredClaudeCliModel", PreferredClaudeCliModel, false);
             AppendJsonStringField(sb, "PreferredCodexCliModel", PreferredCodexCliModel, false);
+            AppendJsonBoolField(sb, "EnablePersonalKnowledgeBase", EnablePersonalKnowledgeBase, false);
+            AppendJsonBoolField(sb, "EnableSpeculativeLiveCapture", EnableSpeculativeLiveCapture, false);
+            AppendJsonBoolField(sb, "EnableFastPathWindowFocus", EnableFastPathWindowFocus, false);
             sb.Append('}');
             return sb.ToString();
         }
@@ -906,7 +930,7 @@ namespace DeskDiveTray
                 if (pos >= json.Length || json[pos] != '{') return null;
                 pos++;
 
-                var dict = new Dictionary<string, object>(36, StringComparer.Ordinal);
+                var dict = new Dictionary<string, object>(44, StringComparer.Ordinal);
                 SkipWs(json, ref pos);
                 if (pos < json.Length && json[pos] == '}')
                 {

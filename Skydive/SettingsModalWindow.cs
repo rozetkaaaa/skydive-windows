@@ -21,9 +21,16 @@ namespace DeskDiveTray
     internal sealed class SettingsModalWindow : Window
     {
         private const double WindowWidthDip = 980.0;
-        private const double WindowHeightDip = 648.0;
+        private const double WindowHeightDip = 716.0;
         private const int QaWidthPx = 1024;
-        private const int QaHeightPx = 680;
+        private const int QaHeightPx = 748;
+
+        private const int TabCount = 5;
+        private const int TabIdxAi = 0;
+        private const int TabIdxCli = 1;
+        private const int TabIdxVoice = 2;
+        private const int TabIdxKb = 3;
+        private const int TabIdxUpdates = 4;
 
         private static readonly Regex SafeGitHubSlugRegex = new Regex(
             @"^[A-Za-z0-9_.\-]{1,64}/[A-Za-z0-9_.\-]{1,100}$",
@@ -43,6 +50,95 @@ namespace DeskDiveTray
             public override string ToString()
             {
                 return Label ?? string.Empty;
+            }
+        }
+
+        private sealed class KbRowTag
+        {
+            public string Category;
+            public string Id;
+            public string DisplayName;
+        }
+
+        private sealed class KbFilterPillButton : Border
+        {
+            private readonly TextBlock _label;
+            private bool _active;
+
+            public event Action Clicked;
+
+            public KbFilterPillButton(string text)
+            {
+                CornerRadius = new CornerRadius(6);
+                BorderThickness = new Thickness(1);
+                Padding = new Thickness(9, 4, 9, 4);
+                Margin = new Thickness(0, 0, 5, 0);
+                Cursor = Cursors.Hand;
+                Focusable = true;
+                FocusVisualStyle = null;
+                SnapsToDevicePixels = true;
+
+                _label = new TextBlock
+                {
+                    Text = text ?? string.Empty,
+                    FontFamily = StudioTokens.UiFont,
+                    FontSize = 11.0,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                Child = _label;
+                ApplyVisual();
+
+                MouseEnter += delegate { ApplyVisual(); };
+                MouseLeave += delegate { ApplyVisual(); };
+                GotKeyboardFocus += delegate { ApplyVisual(); };
+                LostKeyboardFocus += delegate { ApplyVisual(); };
+                MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    if (Clicked != null) Clicked();
+                };
+                KeyDown += delegate(object s, KeyEventArgs e)
+                {
+                    if (e.Key == Key.Enter || e.Key == Key.Space)
+                    {
+                        e.Handled = true;
+                        if (Clicked != null) Clicked();
+                    }
+                };
+            }
+
+            public void SetActive(bool active)
+            {
+                _active = active;
+                ApplyVisual();
+            }
+
+            private void ApplyVisual()
+            {
+                if (_active)
+                {
+                    Background = StudioTokens.Brush(StudioTokens.EmeraldSurface);
+                    BorderBrush = IsKeyboardFocused
+                        ? StudioTokens.Brush(StudioTokens.FocusRing)
+                        : StudioTokens.Brush(StudioTokens.EmeraldBorder);
+                    BorderThickness = IsKeyboardFocused ? new Thickness(2) : new Thickness(1);
+                    _label.Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright);
+                    _label.FontWeight = FontWeights.SemiBold;
+                }
+                else
+                {
+                    Background = IsMouseOver
+                        ? StudioTokens.Brush(StudioTokens.ElevatedHover)
+                        : StudioTokens.Brush(StudioTokens.ConfirmCodeBg);
+                    BorderBrush = IsKeyboardFocused
+                        ? StudioTokens.Brush(StudioTokens.FocusRing)
+                        : (IsMouseOver
+                            ? StudioTokens.Brush(StudioTokens.BorderTranslucentHover)
+                            : StudioTokens.Brush(StudioTokens.BorderTranslucent));
+                    BorderThickness = IsKeyboardFocused ? new Thickness(2) : new Thickness(1);
+                    _label.Foreground = StudioTokens.Brush(StudioTokens.InkSecondary);
+                    _label.FontWeight = FontWeights.Medium;
+                }
             }
         }
 
@@ -258,6 +354,8 @@ namespace DeskDiveTray
 
                 MouseEnter += delegate { ApplyVisual(); };
                 MouseLeave += delegate { ApplyVisual(); };
+                GotKeyboardFocus += delegate { ApplyVisual(); };
+                LostKeyboardFocus += delegate { ApplyVisual(); };
                 MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
                 {
                     e.Handled = true;
@@ -329,8 +427,8 @@ namespace DeskDiveTray
         private string _lastEditedCliBridge;
 
         // Shared header/rail/footer elements
-        private readonly NavTabButton[] _navButtons = new NavTabButton[4];
-        private readonly UIElement[] _tabPages = new UIElement[4];
+        private readonly NavTabButton[] _navButtons = new NavTabButton[TabCount];
+        private readonly UIElement[] _tabPages = new UIElement[TabCount];
         private Border _activeBrainPill;
         private System.Windows.Shapes.Ellipse _activeBrainDot;
         private TextBlock _activeBrainBadgeText;
@@ -372,7 +470,43 @@ namespace DeskDiveTray
         private Slider _dialogTimeoutSlider;
         private TextBlock _dialogTimeoutValueText;
 
-        // Tab 4: Updates
+        // Tab 4 (index 3): Profile & Personal Knowledge Base
+        private PersonalKbDocument _kbCachedDoc;
+        private string _kbActiveCategoryFilter = "all";
+        private readonly Dictionary<string, KbFilterPillButton> _kbFilterButtons =
+            new Dictionary<string, KbFilterPillButton>(StringComparer.OrdinalIgnoreCase);
+        private TextBox _kbPromptBox;
+        private TextBox _kbSearchBox;
+        private SettingsPillButton _kbCompileBtn;
+        private SettingsPillButton _kbDictateBtn;
+        private SettingsPillButton _kbScanPcBtn;
+        private SettingsPillButton _kbImportBtn;
+        private SettingsPillButton _kbExportBtn;
+        private SettingsPillButton _kbWipeBtn;
+        private bool _kbWipeConfirmArmed;
+        private DispatcherTimer _kbWipeResetTimer;
+        private Border _kbStatusBanner;
+        private TextBlock _kbStatusBannerText;
+        private TextBox _kbAccAliasBox;
+        private TextBox _kbAccServicesBox;
+        private TextBox _kbAccLoginBox;
+        private PasswordBox _kbAccPasswordBox;
+        private SettingsPillButton _kbSaveAccountBtn;
+        private ListView _kbListView;
+        private TextBlock _kbCountBadgeText;
+        private SettingsPillButton _kbDeleteSelectedBtn;
+        private WaveInRecorder _kbDictationRecorder;
+        private bool _kbDictationActive;
+        private int _kbMicPausedFlag;
+        private readonly object _kbDictationQueueLock = new object();
+        private readonly Queue<byte[]> _kbDictationPendingWavs = new Queue<byte[]>();
+        private bool _kbDictationDrainRunning;
+        private bool _kbDictationStopFinalized;
+        private int _kbDictationAppendedCount;
+        private bool _kbDictationUsedCloud;
+        private bool _kbDictationUsedLocal;
+
+        // Tab 5 (index 4): Updates
         private TextBox _manifestUrlBox;
         private Border _updateStatusCard;
         private TextBlock _updateStatusTitle;
@@ -383,6 +517,8 @@ namespace DeskDiveTray
         private SettingsPillButton _installUpdateBtn;
 
         public event Action<UserSettings> SettingsApplied;
+        public event Action<bool> MicPauseRequested;
+        public Func<byte[], CancellationToken, string> LocalOfflineTranscriber;
 
         public SettingsModalWindow(UserSettings currentSettings, Action checkUpdatesNowCallback)
             : this(currentSettings, checkUpdatesNowCallback, false)
@@ -406,11 +542,11 @@ namespace DeskDiveTray
             _lastEditedCliBridge = string.Empty;
             _liveOpCts = new CancellationTokenSource();
 
-            Title = "Skydive v13.0.0 · Настройки и AI Hub";
+            Title = "Skydive v14.0.0 · Настройки и AI Hub";
             Width = WindowWidthDip;
             Height = WindowHeightDip;
             MinWidth = 860.0;
-            MinHeight = 580.0;
+            MinHeight = 620.0;
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
             Background = Brushes.Transparent;
@@ -425,13 +561,14 @@ namespace DeskDiveTray
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.Grayscale);
             RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality);
 
-            AutomationProperties.SetName(this, "Skydive v13.0.0 Настройки и AI Hub");
+            AutomationProperties.SetName(this, "Skydive v14.0.0 · Настройки и AI Hub");
 
             if (!_isQaSnapshotMode)
             {
                 LoadEntriesFromVault();
+                LoadKbDocumentSafe();
                 Content = BuildWindowRootVisual(false);
-                SelectTab(0);
+                SelectTab(TabIdxAi);
                 RefreshActiveBrainBadge();
             }
 
@@ -449,6 +586,20 @@ namespace DeskDiveTray
 
         public static void RenderQaSamplePng(string outputPngPath)
         {
+            RenderTabQaSamplePng(outputPngPath, TabIdxAi, "SETTINGS_RENDER_QA_OK", "RenderQaSamplePng");
+        }
+
+        public static void RenderKbTabQaSamplePng(string outputPngPath)
+        {
+            RenderTabQaSamplePng(outputPngPath, TabIdxKb, "SETTINGS_KB_RENDER_QA_OK", "RenderKbTabQaSamplePng");
+        }
+
+        private static void RenderTabQaSamplePng(
+            string outputPngPath,
+            int targetTabIndex,
+            string logTag,
+            string methodLabel)
+        {
             if (string.IsNullOrWhiteSpace(outputPngPath))
             {
                 throw new ArgumentException("outputPngPath must not be empty.", "outputPngPath");
@@ -456,7 +607,7 @@ namespace DeskDiveTray
 
             if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
             {
-                RenderQaSamplePngOnSta(outputPngPath);
+                RenderTabQaSamplePngOnSta(outputPngPath, targetTabIndex, logTag);
                 return;
             }
 
@@ -465,7 +616,7 @@ namespace DeskDiveTray
             {
                 try
                 {
-                    RenderQaSamplePngOnSta(outputPngPath);
+                    RenderTabQaSamplePngOnSta(outputPngPath, targetTabIndex, logTag);
                 }
                 catch (Exception ex)
                 {
@@ -479,11 +630,11 @@ namespace DeskDiveTray
 
             if (captured != null)
             {
-                throw new InvalidOperationException("SettingsModalWindow.RenderQaSamplePng failed: " + captured.Message, captured);
+                throw new InvalidOperationException("SettingsModalWindow." + methodLabel + " failed: " + captured.Message, captured);
             }
         }
 
-        private static void RenderQaSamplePngOnSta(string outputPngPath)
+        private static void RenderTabQaSamplePngOnSta(string outputPngPath, int targetTabIndex, string logTag)
         {
             const double dpi = 96.0;
 
@@ -504,10 +655,13 @@ namespace DeskDiveTray
 
             // Build isolated synthetic sample settings & key pool (zero disk/network/secret touch)
             var sampleSettings = new UserSettings();
-            sampleSettings.ActiveProviderStrategy = "auto";
+            sampleSettings.ActiveProviderStrategy = (targetTabIndex == TabIdxKb)
+                ? ProviderRouter.StrategyHybridFastDeep
+                : "auto";
             sampleSettings.EnableClaudeCliBridge = true;
             sampleSettings.EnableCodexCliBridge = true;
             sampleSettings.EnableAutoUpdateCheck = true;
+            sampleSettings.EnablePersonalKnowledgeBase = true;
             sampleSettings.DialogTimeoutSec = 30;
             sampleSettings.EnableScreenOverlay = true;
             sampleSettings.EnableLiveStreaming = true;
@@ -539,15 +693,15 @@ namespace DeskDiveTray
             var modalHost = new Border
             {
                 Width = 996.0,
-                Height = 656.0,
+                Height = 724.0,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = modalVisual
             };
             canvasRoot.Children.Add(modalHost);
 
-            helper.SelectTab(0);
-            helper.ApplyQaOverlayPolish();
+            helper.SelectTab(targetTabIndex);
+            helper.ApplyQaOverlayPolish(targetTabIndex);
 
             var hp = new HwndSourceParameters("SkydiveSettingsQaRenderHost");
             hp.Width = QaWidthPx;
@@ -580,8 +734,8 @@ namespace DeskDiveTray
             long bytes = new FileInfo(fullPath).Length;
             TrayLogger.Log(string.Format(
                 CultureInfo.InvariantCulture,
-                "SETTINGS_RENDER_QA_OK path={0} px={1}x{2} bytes={3}",
-                fullPath, QaWidthPx, QaHeightPx, bytes));
+                "{0} path={1} px={2}x{3} bytes={4}",
+                logTag, fullPath, QaWidthPx, QaHeightPx, bytes));
         }
 
         private void PopulateQaSampleState()
@@ -627,10 +781,134 @@ namespace DeskDiveTray
                 DetectedTier = "paid",
                 AllowLocalLoopback = false
             });
+
+            // Anonymized synthetic Personal KB sample (ZERO real user data, ZERO secrets)
+            _kbCachedDoc = BuildQaSampleKbDocument();
         }
 
-        private void ApplyQaOverlayPolish()
+        private static PersonalKbDocument BuildQaSampleKbDocument()
         {
+            var doc = new PersonalKbDocument();
+            doc.SchemaVersion = 1;
+            doc.UpdatedUtc = "2026-01-15T10:00:00Z";
+            doc.Profile = new KbProfileSummary
+            {
+                OwnerName = "Алекс",
+                Role = "Разработчик",
+                WorkStyle = "Быстрые голосовые команды",
+                Languages = "RU, EN",
+                Notes = "Предпочитает краткие ответы без лишних шагов"
+            };
+            doc.Apps = new List<KbAppEntry>
+            {
+                new KbAppEntry
+                {
+                    Id = "qa_app_1",
+                    Name = "WorkTG (клон Telegram)",
+                    Aliases = new List<string> { "рабочий телеграм", "worktg" },
+                    Kind = "clone",
+                    TargetPath = "%LOCALAPPDATA%\\WorkTG\\Telegram.exe",
+                    WindowTitleHint = "WorkTG",
+                    Notes = "Рабочий мессенджер"
+                }
+            };
+            doc.Plugins = new List<KbPluginScriptEntry>
+            {
+                new KbPluginScriptEntry
+                {
+                    Id = "qa_plg_1",
+                    Name = "Synapse Swarm",
+                    Aliases = new List<string> { "синапс", "сварм" },
+                    HarnessOrTool = "Antigravity CLI",
+                    HowToOpen = "Команда /swarm",
+                    PathOrCommand = "/swarm",
+                    Purpose = "Параллельная оркестрация агентов"
+                }
+            };
+            doc.Contacts = new List<KbContactEntry>
+            {
+                new KbContactEntry
+                {
+                    Id = "qa_cnt_1",
+                    Name = "Иван (тимлид)",
+                    Aliases = new List<string> { "ваня", "тимлид" },
+                    Messenger = "Telegram",
+                    AccountHint = "WorkTG",
+                    HandleOrChatName = "@ivan_dev_demo",
+                    Notes = "Писать в рабочий клон"
+                }
+            };
+            doc.Accounts = new List<KbAccountEntry>
+            {
+                new KbAccountEntry
+                {
+                    Id = "qa_acc_1",
+                    Alias = "Рабочая почта",
+                    Services = new List<string> { "mail", "calendar", "git" },
+                    Login = "alex.dev@example.com",
+                    Notes = "Корпоративный вход",
+                    HasPassword = true
+                }
+            };
+            doc.Facts = new List<KbFactEntry>
+            {
+                new KbFactEntry
+                {
+                    Id = "qa_fct_1",
+                    Category = "preference",
+                    Key = "Стиль ответов",
+                    Value = "Коротко и по делу на русском языке",
+                    Tags = new List<string> { "стиль", "голос" }
+                }
+            };
+            return doc;
+        }
+
+        private void ApplyQaOverlayPolish(int targetTabIndex)
+        {
+            if (_navButtons[TabIdxAi] != null) _navButtons[TabIdxAi].SetBadge("3");
+            if (_navButtons[TabIdxKb] != null)
+            {
+                _navButtons[TabIdxKb].SetBadge(CountKbEntries(_kbCachedDoc).ToString(CultureInfo.InvariantCulture));
+            }
+            if (_navButtons[TabIdxUpdates] != null) _navButtons[TabIdxUpdates].SetBadge("v" + AutoUpdater.CurrentVersion);
+
+            if (targetTabIndex == TabIdxKb)
+            {
+                if (_navButtons[TabIdxCli] != null) _navButtons[TabIdxCli].SetBadge("1 CLI");
+                UpdateRailCliVisual(_railClaudeDot, _railClaudeState, "Пауза", StudioTokens.AmberBright);
+                UpdateRailCliVisual(_railCodexDot, _railCodexState, "Активен", StudioTokens.EmeraldBright);
+
+                if (_activeBrainBadgeText != null)
+                {
+                    _activeBrainBadgeText.Text = "Гибрид · Flash + Codex";
+                }
+                if (_kbPromptBox != null)
+                {
+                    _kbPromptBox.Text =
+                        "Мой основной браузер — Opera GX, рабочий клон Telegram называется WorkTG. " +
+                        "Контакт Иван (тимлид) в WorkTG: @ivan_dev_demo. " +
+                        "Плагин Synapse Swarm открывается командой /swarm. Отвечай коротко и по делу.";
+                }
+                ShowKbStatusBanner(
+                    true,
+                    "База обновлена · Приложений: 1, плагинов: 1, контактов: 1, аккаунтов: 1 (в сейфе: 1), фактов: 1");
+                RenderKbListItems();
+                if (_kbListView != null && _kbListView.Items.Count > 3)
+                {
+                    _kbListView.SelectedIndex = 3;
+                }
+                if (_footerStatusText != null)
+                {
+                    _footerStatusText.Text = "Персональная база хранится локально · пароли защищены локальным сейфом Windows";
+                }
+                return;
+            }
+
+            if (_navButtons[TabIdxCli] != null) _navButtons[TabIdxCli].SetBadge("2 CLI");
+            UpdateRailCliVisual(_railClaudeDot, _railClaudeState, "Активен", StudioTokens.EmeraldBright);
+            UpdateRailCliVisual(_railCodexDot, _railCodexState, "Готов", StudioTokens.SkyBright);
+
             if (_activeBrainBadgeText != null)
             {
                 _activeBrainBadgeText.Text = "Gemini 3 Flash · Авто";
@@ -644,11 +922,6 @@ namespace DeskDiveTray
             {
                 _footerStatusText.Text = "Защищённое хранилище Windows активно · ключи не записываются в настройки";
             }
-            if (_navButtons[0] != null) _navButtons[0].SetBadge("3");
-            if (_navButtons[1] != null) _navButtons[1].SetBadge("2 CLI");
-            if (_navButtons[3] != null) _navButtons[3].SetBadge("v" + AutoUpdater.CurrentVersion);
-            UpdateRailCliVisual(_railClaudeDot, _railClaudeState, "Активен", StudioTokens.EmeraldBright);
-            UpdateRailCliVisual(_railCodexDot, _railCodexState, "Готов", StudioTokens.SkyBright);
         }
 
         private void OnWindowSourceInitialized(object sender, EventArgs e)
@@ -689,6 +962,18 @@ namespace DeskDiveTray
                 }
             }
             catch { }
+
+            try
+            {
+                if (_kbAccPasswordBox != null)
+                {
+                    _kbAccPasswordBox.Clear();
+                }
+            }
+            catch { }
+
+            DisarmKbWipeConfirm();
+            StopAndCleanupKbDictationOnClose();
 
             try
             {
@@ -796,10 +1081,11 @@ namespace DeskDiveTray
             contentHost.Children.Add(_failoverBanner);
 
             var tabsHost = new Grid();
-            _tabPages[0] = BuildTab1AiAndKeys();
-            _tabPages[1] = BuildTab2CliSubscriptions();
-            _tabPages[2] = BuildTab3VoiceAndScreen();
-            _tabPages[3] = BuildTab4Updates();
+            _tabPages[TabIdxAi] = BuildTab1AiAndKeys();
+            _tabPages[TabIdxCli] = BuildTab2CliSubscriptions();
+            _tabPages[TabIdxVoice] = BuildTab3VoiceAndScreen();
+            _tabPages[TabIdxKb] = BuildTab4ProfileAndKb();
+            _tabPages[TabIdxUpdates] = BuildTab5Updates();
 
             for (int i = 0; i < _tabPages.Length; i++)
             {
@@ -825,6 +1111,7 @@ namespace DeskDiveTray
             outerHost.Children.Add(mainShell);
 
             RefreshKeyPoolUi();
+            RenderKbListItems();
             return outerHost;
         }
 
@@ -888,7 +1175,7 @@ namespace DeskDiveTray
             var titleTextStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             titleTextStack.Children.Add(new TextBlock
             {
-                Text = "Skydive v13.0.0 · Настройки и AI Hub",
+                Text = "Skydive v14.0.0 · Настройки и AI Hub",
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 14.0,
                 FontWeight = FontWeights.SemiBold,
@@ -896,7 +1183,7 @@ namespace DeskDiveTray
             });
             titleTextStack.Children.Add(new TextBlock
             {
-                Text = "Мульти-провайдер, пул ваших ключей, CLI-подписки и обновления",
+                Text = "Гибрид, пул ключей, CLI-подписки, персональная база знаний и обновления",
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 11.0,
                 Foreground = StudioTokens.Brush(StudioTokens.InkMuted)
@@ -1018,9 +1305,10 @@ namespace DeskDiveTray
             var navStack = new StackPanel { Orientation = Orientation.Vertical };
             string[] tabTitles = new string[]
             {
-                "AI и ключи",
+                "ИИ и ключи",
                 "CLI-подписки",
                 "Голос и экран",
+                "Профиль и База",
                 "Обновления"
             };
             string[] tabBadges = new string[]
@@ -1028,10 +1316,11 @@ namespace DeskDiveTray
                 _entries.Count.ToString(CultureInfo.InvariantCulture),
                 "CLI",
                 string.Empty,
+                CountKbEntries(_kbCachedDoc).ToString(CultureInfo.InvariantCulture),
                 "v" + AutoUpdater.CurrentVersion
             };
 
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < TabCount; i++)
             {
                 int idx = i;
                 var btn = new NavTabButton(tabTitles[i], tabBadges[i]);
@@ -1193,10 +1482,11 @@ namespace DeskDiveTray
             // Card 1: Active provider strategy
             var stratCard = CreateSectionCard("Стратегия выбора провайдера", 7);
             var stratGrid = new Grid();
-            stratGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(250.0) });
+            stratGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(292.0) });
             stratGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
 
             _strategyCombo = CreateDarkComboBox();
+            _strategyCombo.Items.Add(new OptionItem(ProviderRouter.StrategyHybridFastDeep, "Гибрид: Быстро + Умно (рекомендуется)"));
             _strategyCombo.Items.Add(new OptionItem("auto", "Авто (Gemini 3 Flash / CLI)"));
             _strategyCombo.Items.Add(new OptionItem("gemini", "Gemini 3 Flash (gemini-3-flash-preview)"));
             _strategyCombo.Items.Add(new OptionItem("openai", "OpenAI"));
@@ -1221,7 +1511,7 @@ namespace DeskDiveTray
 
             var stratHint = new TextBlock
             {
-                Text = "По умолчанию: Gemini 3 Flash (gemini-3-flash-preview) и активные CLI-подписки (Claude / OpenAI Codex GPT-6.3 Astra). При сбое оплаты или лимите 429 резерв включается за 0 мс.",
+                Text = "Гибрид: быстрые команды идут через Gemini 3 Flash (~1.5с), а сложное зрение и планирование — через Codex/Claude CLI. При лимите 429 резерв включается за 0 мс.",
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 11.5,
                 Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
@@ -1755,7 +2045,341 @@ namespace DeskDiveTray
             return scroll;
         }
 
-        private UIElement BuildTab4Updates()
+        private UIElement BuildTab4ProfileAndKb()
+        {
+            var scroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Padding = new Thickness(16, 8, 16, 8)
+            };
+
+            var stack = new StackPanel { Orientation = Orientation.Vertical };
+
+            // Card 1: Обучение из текста / голосом
+            var teachCard = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = StudioTokens.Brush(StudioTokens.ElevatedBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 8, 12, 8),
+                Margin = new Thickness(0, 0, 0, 7)
+            };
+            var teachBody = new StackPanel { Orientation = Orientation.Vertical };
+
+            var teachHeader = new Grid { Margin = new Thickness(0, 0, 0, 3) };
+            teachHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            teachHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var teachTitle = new TextBlock
+            {
+                Text = "Обучение из текста / голосом",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(teachTitle, 0);
+            teachHeader.Children.Add(teachTitle);
+
+            CheckBox enableKbCheck = CreateDarkCheckBox("База знаний активна", _workingSettings.EnablePersonalKnowledgeBase);
+            enableKbCheck.FontSize = 11.0;
+            enableKbCheck.Checked += delegate { _workingSettings.EnablePersonalKnowledgeBase = true; };
+            enableKbCheck.Unchecked += delegate { _workingSettings.EnablePersonalKnowledgeBase = false; };
+            Grid.SetColumn(enableKbCheck, 1);
+            teachHeader.Children.Add(enableKbCheck);
+            teachBody.Children.Add(teachHeader);
+
+            teachBody.Children.Add(new TextBlock
+            {
+                Text = "Опишите себя, клоны приложений, плагины, редакторы и инструменты, контакты и аккаунты — ИИ соберёт структурированную базу. Пароли вводите текстом или в блок ниже — не диктуйте их вслух.",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.0,
+                LineHeight = 14.5,
+                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 5)
+            });
+
+            _kbPromptBox = CreateDarkMultilineTextBox(
+                92.0,
+                "Опишите приложения, клоны, плагины, контакты, предпочтения и аккаунты");
+            UIElement promptWrapped = WrapMultilineTextBoxWithWatermark(
+                _kbPromptBox,
+                "Например: «Мой браузер — Opera GX, рабочий клон Telegram — WorkTG. Плагин Synapse открывается через /swarm. Контакт Иван в WorkTG @ivan_dev.» Пароли вводите текстом или в блок ниже — не диктуйте их вслух.");
+            teachBody.Children.Add(promptWrapped);
+
+            var kbBtnRow = new Grid { Margin = new Thickness(0, 6, 0, 0) };
+            kbBtnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            kbBtnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            kbBtnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var kbLeftBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            _kbCompileBtn = new SettingsPillButton("Собрать базу ИИ", true, false);
+            _kbCompileBtn.Padding = new Thickness(10, 5, 10, 5);
+            _kbCompileBtn.Margin = new Thickness(0, 0, 5, 0);
+            _kbCompileBtn.Clicked += OnKbCompileClicked;
+            kbLeftBtns.Children.Add(_kbCompileBtn);
+
+            _kbDictateBtn = new SettingsPillButton("Надиктовать", false, false);
+            _kbDictateBtn.Padding = new Thickness(10, 5, 10, 5);
+            _kbDictateBtn.Margin = new Thickness(0, 0, 5, 0);
+            _kbDictateBtn.ToolTip = "Непрерывная диктовка до нажатия «Стоп запись» (сначала локальный ASR; не диктуйте пароли вслух)";
+            _kbDictateBtn.Clicked += OnKbDictateClicked;
+            kbLeftBtns.Children.Add(_kbDictateBtn);
+
+            _kbScanPcBtn = new SettingsPillButton("Сканировать ПК", false, false);
+            _kbScanPcBtn.Padding = new Thickness(10, 5, 10, 5);
+            _kbScanPcBtn.Margin = new Thickness(0, 0, 5, 0);
+            _kbScanPcBtn.Clicked += OnKbScanPcClicked;
+            kbLeftBtns.Children.Add(_kbScanPcBtn);
+
+            _kbImportBtn = new SettingsPillButton("Импорт", false, false);
+            _kbImportBtn.Padding = new Thickness(10, 5, 10, 5);
+            _kbImportBtn.Margin = new Thickness(0, 0, 5, 0);
+            _kbImportBtn.ToolTip = "Импортировать базу знаний из JSON-файла с объединением записей";
+            _kbImportBtn.Clicked += OnKbImportSafeClicked;
+            kbLeftBtns.Children.Add(_kbImportBtn);
+
+            _kbExportBtn = new SettingsPillButton("Экспорт без паролей", false, false);
+            _kbExportBtn.Padding = new Thickness(10, 5, 10, 5);
+            _kbExportBtn.Clicked += OnKbExportSafeClicked;
+            kbLeftBtns.Children.Add(_kbExportBtn);
+
+            Grid.SetColumn(kbLeftBtns, 0);
+            kbBtnRow.Children.Add(kbLeftBtns);
+
+            _kbWipeBtn = new SettingsPillButton("Очистить", false, true);
+            _kbWipeBtn.Padding = new Thickness(10, 5, 10, 5);
+            _kbWipeBtn.ToolTip = "Двойное нажатие удалит всю персональную базу и сохранённые пароли";
+            _kbWipeBtn.Clicked += OnKbWipeAllClicked;
+            Grid.SetColumn(_kbWipeBtn, 2);
+            kbBtnRow.Children.Add(_kbWipeBtn);
+            teachBody.Children.Add(kbBtnRow);
+
+            _kbStatusBannerText = new TextBlock
+            {
+                Text = string.Empty,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.0,
+                FontWeight = FontWeights.Medium,
+                TextWrapping = TextWrapping.Wrap
+            };
+            _kbStatusBanner = new Border
+            {
+                CornerRadius = new CornerRadius(7),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 4, 10, 4),
+                Margin = new Thickness(0, 5, 0, 0),
+                Visibility = Visibility.Collapsed,
+                Child = _kbStatusBannerText
+            };
+            teachBody.Children.Add(_kbStatusBanner);
+
+            teachCard.Child = teachBody;
+            stack.Children.Add(teachCard);
+
+            // Card 2: Быстрое добавление аккаунта (локальный сейф Windows)
+            var accCard = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = StudioTokens.Brush(StudioTokens.ElevatedBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 8, 12, 8),
+                Margin = new Thickness(0, 0, 0, 7)
+            };
+            var accBody = new StackPanel { Orientation = Orientation.Vertical };
+
+            var accHeader = new Grid { Margin = new Thickness(0, 0, 0, 5) };
+            accHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            accHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            accHeader.Children.Add(new TextBlock
+            {
+                Text = "Добавить аккаунт (локальный сейф)",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+
+            var vaultChip = new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                Background = StudioTokens.Brush(StudioTokens.EmeraldSurface),
+                BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(7, 2, 7, 2),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = "Локальный сейф Windows",
+                    FontFamily = StudioTokens.UiFont,
+                    FontSize = 10.0,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright)
+                }
+            };
+            Grid.SetColumn(vaultChip, 1);
+            accHeader.Children.Add(vaultChip);
+            accBody.Children.Add(accHeader);
+
+            var accRow = new Grid();
+            accRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(116.0) });
+            accRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8.0) });
+            accRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(132.0) });
+            accRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8.0) });
+            accRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150.0) });
+            accRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8.0) });
+            accRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            accRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8.0) });
+            accRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _kbAccAliasBox = CreateDarkTextBox("Название аккаунта, например: Рабочая почта");
+            UIElement aliasField = WrapField("Название", WrapTextBoxWithWatermark(_kbAccAliasBox, "Рабочая почта"));
+            Grid.SetColumn(aliasField, 0);
+            accRow.Children.Add(aliasField);
+
+            _kbAccServicesBox = CreateDarkTextBox("Сервисы через запятую: mail, github, telegram");
+            UIElement servicesField = WrapField("Сервисы", WrapTextBoxWithWatermark(_kbAccServicesBox, "mail, github"));
+            Grid.SetColumn(servicesField, 2);
+            accRow.Children.Add(servicesField);
+
+            _kbAccLoginBox = CreateDarkTextBox("Логин или email");
+            UIElement loginField = WrapField("Логин / Email", WrapTextBoxWithWatermark(_kbAccLoginBox, "user@example.com"));
+            Grid.SetColumn(loginField, 4);
+            accRow.Children.Add(loginField);
+
+            _kbAccPasswordBox = CreateDarkPasswordBox();
+            _kbAccPasswordBox.ToolTip = "Пароль шифруется локально сейфом Windows и никогда не отправляется в ИИ";
+            UIElement passField = WrapField("Пароль (сейф)", WrapPasswordBoxWithWatermark(_kbAccPasswordBox, "••••••"));
+            Grid.SetColumn(passField, 6);
+            accRow.Children.Add(passField);
+
+            _kbSaveAccountBtn = new SettingsPillButton("Сохранить в сейф", true, false);
+            _kbSaveAccountBtn.VerticalAlignment = VerticalAlignment.Bottom;
+            _kbSaveAccountBtn.Height = 31.0;
+            _kbSaveAccountBtn.Clicked += OnKbSaveAccountClicked;
+            Grid.SetColumn(_kbSaveAccountBtn, 8);
+            accRow.Children.Add(_kbSaveAccountBtn);
+
+            accBody.Children.Add(accRow);
+            accCard.Child = accBody;
+            stack.Children.Add(accCard);
+
+            // Card 3: Сохранённые знания
+            var listCard = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = StudioTokens.Brush(StudioTokens.ElevatedBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 8, 12, 8),
+                Margin = new Thickness(0, 0, 0, 0)
+            };
+            var listBody = new StackPanel { Orientation = Orientation.Vertical };
+
+            var listHeader = new Grid { Margin = new Thickness(0, 0, 0, 5) };
+            listHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            listHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            listHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(224.0) });
+
+            var listTitleStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            listTitleStack.Children.Add(new TextBlock
+            {
+                Text = "Сохранённые знания",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 12.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+
+            _kbCountBadgeText = new TextBlock
+            {
+                Text = "Пусто",
+                FontFamily = StudioTokens.MonoFont,
+                FontSize = 10.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary)
+            };
+            var countPill = new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                Background = StudioTokens.Brush(StudioTokens.BadgeBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.BadgeBorder),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(7, 1, 7, 1),
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = _kbCountBadgeText
+            };
+            listTitleStack.Children.Add(countPill);
+            Grid.SetColumn(listTitleStack, 0);
+            listHeader.Children.Add(listTitleStack);
+
+            _kbSearchBox = CreateDarkTextBox("Поиск по названию, логину, пути или тегам");
+            _kbSearchBox.Height = 26.0;
+            _kbSearchBox.FontSize = 11.5;
+            _kbSearchBox.TextChanged += delegate { RenderKbListItems(); };
+            UIElement searchWrapped = WrapTextBoxWithWatermark(_kbSearchBox, "Поиск по базе…");
+            Grid.SetColumn(searchWrapped, 2);
+            listHeader.Children.Add(searchWrapped);
+            listBody.Children.Add(listHeader);
+
+            // Category filter pills + Delete Selected toolbar
+            var filterToolbar = new Grid { Margin = new Thickness(0, 0, 0, 5) };
+            filterToolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            filterToolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _kbFilterButtons.Clear();
+            var pillsRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            string[,] filterSpecs = new string[,]
+            {
+                { "all", "Все" },
+                { "app", "Приложения" },
+                { "plugin", "Плагины" },
+                { "contact", "Контакты" },
+                { "account", "Аккаунты" },
+                { "fact", "Факты" }
+            };
+            for (int i = 0; i < filterSpecs.GetLength(0); i++)
+            {
+                string catKey = filterSpecs[i, 0];
+                string catLabel = filterSpecs[i, 1];
+                var pill = new KbFilterPillButton(catLabel);
+                pill.SetActive(string.Equals(catKey, _kbActiveCategoryFilter, StringComparison.OrdinalIgnoreCase));
+                pill.Clicked += delegate { SelectKbCategoryFilter(catKey); };
+                _kbFilterButtons[catKey] = pill;
+                pillsRow.Children.Add(pill);
+            }
+            Grid.SetColumn(pillsRow, 0);
+            filterToolbar.Children.Add(pillsRow);
+
+            _kbDeleteSelectedBtn = new SettingsPillButton("Удалить выбранное", false, true);
+            _kbDeleteSelectedBtn.MinHeight = 25.0;
+            _kbDeleteSelectedBtn.Padding = new Thickness(10, 3, 10, 3);
+            _kbDeleteSelectedBtn.Clicked += OnKbDeleteSelectedClicked;
+            Grid.SetColumn(_kbDeleteSelectedBtn, 1);
+            filterToolbar.Children.Add(_kbDeleteSelectedBtn);
+            listBody.Children.Add(filterToolbar);
+
+            _kbListView = CreateDarkKbListView();
+            _kbListView.Height = 168.0;
+            listBody.Children.Add(_kbListView);
+
+            listCard.Child = listBody;
+            stack.Children.Add(listCard);
+
+            scroll.Content = stack;
+            return scroll;
+        }
+
+        private UIElement BuildTab5Updates()
         {
             var scroll = new ScrollViewer
             {
@@ -1994,7 +2618,7 @@ namespace DeskDiveTray
 
         private void SelectTab(int index)
         {
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < TabCount; i++)
             {
                 if (_navButtons[i] != null)
                 {
@@ -2006,11 +2630,20 @@ namespace DeskDiveTray
                 }
             }
 
-            if (index == 1 && !_cliProbedOnce && !_isQaSnapshotMode)
+            if (index != TabIdxKb)
+            {
+                DisarmKbWipeConfirm();
+            }
+
+            if (index == TabIdxCli && !_cliProbedOnce && !_isQaSnapshotMode)
             {
                 _cliProbedOnce = true;
                 ProbeClaudeAsync(true);
                 ProbeCodexAsync(true);
+            }
+            else if (index == TabIdxKb && !_isQaSnapshotMode)
+            {
+                RefreshKbListFromDisk();
             }
         }
 
@@ -3092,6 +3725,1311 @@ namespace DeskDiveTray
             catch { }
         }
 
+        // ---- Tab 4 (index 3): Profile & Personal Knowledge Base Logic ----
+
+        private void LoadKbDocumentSafe()
+        {
+            if (_isQaSnapshotMode) return;
+            try
+            {
+                _kbCachedDoc = PersonalKnowledgeBase.Load();
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("SETTINGS_KB_LOAD_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+                _kbCachedDoc = new PersonalKbDocument();
+            }
+        }
+
+        private void RefreshKbListFromDisk()
+        {
+            LoadKbDocumentSafe();
+            RenderKbListItems();
+        }
+
+        private static int CountKbEntries(PersonalKbDocument doc)
+        {
+            if (doc == null) return 0;
+            int total = 0;
+            if (doc.Apps != null) total += doc.Apps.Count;
+            if (doc.Plugins != null) total += doc.Plugins.Count;
+            if (doc.Contacts != null) total += doc.Contacts.Count;
+            if (doc.Accounts != null) total += doc.Accounts.Count;
+            if (doc.Facts != null) total += doc.Facts.Count;
+            return total;
+        }
+
+        private static string FormatKbCountRu(int count)
+        {
+            if (count <= 0) return "Пусто";
+            int mod100 = count % 100;
+            int mod10 = count % 10;
+            if (mod100 >= 11 && mod100 <= 14)
+            {
+                return count.ToString(CultureInfo.InvariantCulture) + " записей";
+            }
+            if (mod10 == 1)
+            {
+                return count.ToString(CultureInfo.InvariantCulture) + " запись";
+            }
+            if (mod10 >= 2 && mod10 <= 4)
+            {
+                return count.ToString(CultureInfo.InvariantCulture) + " записи";
+            }
+            return count.ToString(CultureInfo.InvariantCulture) + " записей";
+        }
+
+        private void SelectKbCategoryFilter(string catKey)
+        {
+            _kbActiveCategoryFilter = string.IsNullOrWhiteSpace(catKey) ? "all" : catKey.Trim().ToLowerInvariant();
+            foreach (KeyValuePair<string, KbFilterPillButton> kv in _kbFilterButtons)
+            {
+                if (kv.Value != null)
+                {
+                    kv.Value.SetActive(string.Equals(kv.Key, _kbActiveCategoryFilter, StringComparison.OrdinalIgnoreCase));
+                }
+            }
+            RenderKbListItems();
+        }
+
+        private static bool MatchesKbSearch(string query, params string[] fields)
+        {
+            if (string.IsNullOrEmpty(query)) return true;
+            if (fields == null || fields.Length == 0) return false;
+            for (int i = 0; i < fields.Length; i++)
+            {
+                string f = fields[i];
+                if (!string.IsNullOrEmpty(f) && f.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static string FormatPluginLaunchDetail(string howToOpen, string pathOrCommand)
+        {
+            string h = (howToOpen ?? string.Empty).Trim();
+            string p = (pathOrCommand ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(h)) return p;
+            if (string.IsNullOrEmpty(p)) return h;
+            if (h.IndexOf(p, StringComparison.OrdinalIgnoreCase) >= 0) return h;
+            if (p.IndexOf(h, StringComparison.OrdinalIgnoreCase) >= 0) return p;
+            return h + " · " + p;
+        }
+
+        private static string LocalizeKbAppKindDisplay(string kind)
+        {
+            string k = (kind ?? string.Empty).Trim().ToLowerInvariant();
+            if (k == "clone") return "клон";
+            if (k == "app" || k.Length == 0) return "приложение";
+            if (k == "browser") return "браузер";
+            if (k == "harness") return "инструмент";
+            if (k == "ide" || k == "editor") return "редактор";
+            if (k == "messenger") return "мессенджер";
+            if (k == "terminal") return "терминал";
+            return kind.Trim();
+        }
+
+        private static string LocalizeKbFactCategoryDisplay(string category)
+        {
+            string c = (category ?? string.Empty).Trim().ToLowerInvariant();
+            if (c == "preference" || c == "pref") return "предпочтение";
+            if (c == "workflow") return "процесс";
+            if (c == "rule") return "правило";
+            if (c == "note") return "заметка";
+            if (c == "fact" || c.Length == 0) return "факт";
+            if (c == "profile") return "профиль";
+            return category.Trim();
+        }
+
+        private void RenderKbListItems()
+        {
+            PersonalKbDocument doc = _kbCachedDoc;
+            int totalCount = CountKbEntries(doc);
+
+            if (_navButtons[TabIdxKb] != null)
+            {
+                _navButtons[TabIdxKb].SetBadge(totalCount.ToString(CultureInfo.InvariantCulture));
+            }
+            if (_kbListView == null)
+            {
+                if (_kbCountBadgeText != null) _kbCountBadgeText.Text = FormatKbCountRu(totalCount);
+                return;
+            }
+
+            _kbListView.Items.Clear();
+
+            string filter = (_kbActiveCategoryFilter ?? "all").Trim().ToLowerInvariant();
+            string searchQuery = (_kbSearchBox != null ? _kbSearchBox.Text : string.Empty).Trim();
+            int shownCount = 0;
+
+            if (doc != null)
+            {
+                if ((filter == "all" || filter == "app") && doc.Apps != null)
+                {
+                    for (int i = 0; i < doc.Apps.Count; i++)
+                    {
+                        KbAppEntry app = doc.Apps[i];
+                        if (app == null) continue;
+                        string aliasSummary = JoinCompactList(app.Aliases, 3);
+                        string title = string.IsNullOrWhiteSpace(app.Name) ? "(без названия)" : app.Name.Trim();
+                        string kind = string.IsNullOrWhiteSpace(app.Kind) ? "app" : app.Kind.Trim();
+                        string kindLabel = LocalizeKbAppKindDisplay(kind);
+                        if (!MatchesKbSearch(searchQuery, title, aliasSummary, app.TargetPath, app.WindowTitleHint, app.Notes, kind, kindLabel, "приложение"))
+                        {
+                            continue;
+                        }
+                        string details = JoinNonEmpty(" · ",
+                            string.IsNullOrEmpty(aliasSummary) ? string.Empty : ("синонимы: " + aliasSummary),
+                            app.TargetPath,
+                            app.WindowTitleHint,
+                            app.Notes);
+                        _kbListView.Items.Add(BuildKbListRowItem(
+                            "app",
+                            app.Id,
+                            "Приложение",
+                            StudioTokens.EmeraldBright,
+                            title,
+                            details,
+                            kindLabel,
+                            StudioTokens.InkSecondary,
+                            false));
+                        shownCount++;
+                    }
+                }
+
+                if ((filter == "all" || filter == "plugin") && doc.Plugins != null)
+                {
+                    for (int i = 0; i < doc.Plugins.Count; i++)
+                    {
+                        KbPluginScriptEntry plg = doc.Plugins[i];
+                        if (plg == null) continue;
+                        string aliasSummary = JoinCompactList(plg.Aliases, 2);
+                        string title = string.IsNullOrWhiteSpace(plg.Name) ? "(плагин)" : plg.Name.Trim();
+                        string tool = string.IsNullOrWhiteSpace(plg.HarnessOrTool) ? "инструмент" : plg.HarnessOrTool.Trim();
+                        if (!MatchesKbSearch(searchQuery, title, plg.HowToOpen, plg.PathOrCommand, plg.Purpose, tool, aliasSummary, "плагин"))
+                        {
+                            continue;
+                        }
+                        string launchDetail = FormatPluginLaunchDetail(plg.HowToOpen, plg.PathOrCommand);
+                        string details = JoinNonEmpty(" · ",
+                            launchDetail,
+                            plg.Purpose,
+                            aliasSummary);
+                        _kbListView.Items.Add(BuildKbListRowItem(
+                            "plugin",
+                            plg.Id,
+                            "Плагин",
+                            StudioTokens.SkyBright,
+                            title,
+                            details,
+                            tool,
+                            StudioTokens.SkyBright,
+                            false));
+                        shownCount++;
+                    }
+                }
+
+                if ((filter == "all" || filter == "contact") && doc.Contacts != null)
+                {
+                    for (int i = 0; i < doc.Contacts.Count; i++)
+                    {
+                        KbContactEntry cnt = doc.Contacts[i];
+                        if (cnt == null) continue;
+                        string aliasSummary = JoinCompactList(cnt.Aliases, 2);
+                        string title = string.IsNullOrWhiteSpace(cnt.Name) ? "(контакт)" : cnt.Name.Trim();
+                        string messenger = string.IsNullOrWhiteSpace(cnt.Messenger) ? "чат" : cnt.Messenger.Trim();
+                        if (!MatchesKbSearch(searchQuery, title, cnt.HandleOrChatName, cnt.AccountHint, cnt.Notes, messenger, aliasSummary, "контакт"))
+                        {
+                            continue;
+                        }
+                        string details = JoinNonEmpty(" · ",
+                            cnt.HandleOrChatName,
+                            cnt.AccountHint,
+                            cnt.Notes,
+                            aliasSummary);
+                        _kbListView.Items.Add(BuildKbListRowItem(
+                            "contact",
+                            cnt.Id,
+                            "Контакт",
+                            StudioTokens.WakeTealBright,
+                            title,
+                            details,
+                            messenger,
+                            StudioTokens.WakeTealBright,
+                            false));
+                        shownCount++;
+                    }
+                }
+
+                if ((filter == "all" || filter == "account") && doc.Accounts != null)
+                {
+                    for (int i = 0; i < doc.Accounts.Count; i++)
+                    {
+                        KbAccountEntry acc = doc.Accounts[i];
+                        if (acc == null) continue;
+                        string svcText = JoinCompactList(acc.Services, 3);
+                        string title = string.IsNullOrWhiteSpace(acc.Alias) ? (acc.Login ?? "(аккаунт)") : acc.Alias.Trim();
+                        if (!MatchesKbSearch(searchQuery, title, svcText, acc.Login, acc.Notes, "аккаунт", "сейф"))
+                        {
+                            continue;
+                        }
+                        string pwDisplay = acc.HasPassword ? "пароль: ••••••" : "без пароля";
+                        string details = JoinNonEmpty(" · ", svcText, acc.Login, pwDisplay, acc.Notes);
+                        _kbListView.Items.Add(BuildKbListRowItem(
+                            "account",
+                            acc.Id,
+                            "Аккаунт",
+                            StudioTokens.AmberBright,
+                            title,
+                            details,
+                            acc.HasPassword ? "•••••• Сейф" : "логин",
+                            acc.HasPassword ? StudioTokens.EmeraldBright : StudioTokens.InkMuted,
+                            acc.HasPassword));
+                        shownCount++;
+                    }
+                }
+
+                if ((filter == "all" || filter == "fact") && doc.Facts != null)
+                {
+                    for (int i = 0; i < doc.Facts.Count; i++)
+                    {
+                        KbFactEntry fact = doc.Facts[i];
+                        if (fact == null) continue;
+                        string tagSummary = JoinCompactList(fact.Tags, 3);
+                        string title = string.IsNullOrWhiteSpace(fact.Key) ? "(факт)" : fact.Key.Trim();
+                        string category = string.IsNullOrWhiteSpace(fact.Category) ? "факт" : fact.Category.Trim();
+                        string categoryLabel = LocalizeKbFactCategoryDisplay(category);
+                        if (!MatchesKbSearch(searchQuery, title, fact.Value, category, categoryLabel, tagSummary, "факт"))
+                        {
+                            continue;
+                        }
+                        string details = JoinNonEmpty(" · ", fact.Value, tagSummary);
+                        _kbListView.Items.Add(BuildKbListRowItem(
+                            "fact",
+                            fact.Id,
+                            "Факт",
+                            StudioTokens.CalmHintInk,
+                            title,
+                            details,
+                            categoryLabel,
+                            StudioTokens.InkMuted,
+                            false));
+                        shownCount++;
+                    }
+                }
+            }
+
+            if (_kbCountBadgeText != null)
+            {
+                bool isFiltered = (filter != "all" || !string.IsNullOrEmpty(searchQuery)) && totalCount > 0;
+                _kbCountBadgeText.Text = isFiltered
+                    ? (shownCount.ToString(CultureInfo.InvariantCulture) + " из " + totalCount.ToString(CultureInfo.InvariantCulture))
+                    : FormatKbCountRu(totalCount);
+            }
+
+            if (shownCount == 0)
+            {
+                string emptyMsg;
+                if (totalCount == 0)
+                {
+                    emptyMsg = "База знаний пуста. Расскажите о себе выше и нажмите «Собрать базу ИИ» или «Сканировать ПК».";
+                }
+                else if (!string.IsNullOrEmpty(searchQuery))
+                {
+                    emptyMsg = "Ничего не найдено по запросу «" + searchQuery + "».";
+                }
+                else
+                {
+                    emptyMsg = "В выбранной категории пока нет записей.";
+                }
+                _kbListView.Items.Add(new ListViewItem
+                {
+                    Focusable = false,
+                    IsHitTestVisible = false,
+                    Content = new TextBlock
+                    {
+                        Text = emptyMsg,
+                        FontFamily = StudioTokens.UiFont,
+                        FontSize = 11.5,
+                        Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                        TextWrapping = TextWrapping.Wrap,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        Margin = new Thickness(8, 28, 8, 28)
+                    }
+                });
+            }
+        }
+
+        private static ListViewItem BuildKbListRowItem(
+            string categoryKey,
+            string entryId,
+            string categoryLabelRu,
+            Color categoryAccent,
+            string title,
+            string details,
+            string rightTag,
+            Color rightTagAccent,
+            bool highlightRightPill)
+        {
+            var grid = new Grid { Margin = new Thickness(2, 1, 2, 1) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(82.0) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(160.0) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var catPill = new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                Background = StudioTokens.Brush(StudioTokens.ColorFromHex(0x28, categoryAccent.R, categoryAccent.G, categoryAccent.B)),
+                BorderBrush = StudioTokens.Brush(StudioTokens.ColorFromHex(0x66, categoryAccent.R, categoryAccent.G, categoryAccent.B)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(6, 1, 6, 1),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = categoryLabelRu ?? string.Empty,
+                    FontFamily = StudioTokens.UiFont,
+                    FontSize = 10.0,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = StudioTokens.Brush(categoryAccent)
+                }
+            };
+            Grid.SetColumn(catPill, 0);
+            grid.Children.Add(catPill);
+
+            var titleText = new TextBlock
+            {
+                Text = title ?? string.Empty,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 8, 0)
+            };
+            Grid.SetColumn(titleText, 1);
+            grid.Children.Add(titleText);
+
+            var detailText = new TextBlock
+            {
+                Text = details ?? string.Empty,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.0,
+                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 8, 0)
+            };
+            Grid.SetColumn(detailText, 2);
+            grid.Children.Add(detailText);
+
+            if (!string.IsNullOrWhiteSpace(rightTag))
+            {
+                var rightPill = new Border
+                {
+                    CornerRadius = new CornerRadius(5),
+                    Background = StudioTokens.Brush(highlightRightPill ? StudioTokens.EmeraldSurface : StudioTokens.BadgeBg),
+                    BorderBrush = StudioTokens.Brush(highlightRightPill
+                        ? StudioTokens.EmeraldBorder
+                        : StudioTokens.ColorFromHex(0x48, rightTagAccent.R, rightTagAccent.G, rightTagAccent.B)),
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(6, 1, 6, 1),
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = new TextBlock
+                    {
+                        Text = rightTag.Trim(),
+                        FontFamily = StudioTokens.MonoFont,
+                        FontSize = 10.0,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = StudioTokens.Brush(rightTagAccent)
+                    }
+                };
+                Grid.SetColumn(rightPill, 3);
+                grid.Children.Add(rightPill);
+            }
+
+            return new ListViewItem
+            {
+                Tag = new KbRowTag
+                {
+                    Category = categoryKey,
+                    Id = entryId,
+                    DisplayName = title
+                },
+                Content = grid
+            };
+        }
+
+        private static string JoinCompactList(List<string> items, int maxItems)
+        {
+            if (items == null || items.Count == 0) return string.Empty;
+            var parts = new List<string>();
+            for (int i = 0; i < items.Count && parts.Count < maxItems; i++)
+            {
+                string s = (items[i] ?? string.Empty).Trim();
+                if (!string.IsNullOrEmpty(s)) parts.Add(s);
+            }
+            return string.Join(", ", parts.ToArray());
+        }
+
+        private static string JoinNonEmpty(string separator, params string[] values)
+        {
+            if (values == null || values.Length == 0) return string.Empty;
+            var parts = new List<string>();
+            for (int i = 0; i < values.Length; i++)
+            {
+                string v = (values[i] ?? string.Empty).Trim();
+                if (!string.IsNullOrEmpty(v)) parts.Add(v);
+            }
+            return string.Join(separator, parts.ToArray());
+        }
+
+        private void ShowKbStatusBanner(bool ok, string text)
+        {
+            if (_kbStatusBanner == null || _kbStatusBannerText == null) return;
+            _kbStatusBanner.Visibility = Visibility.Visible;
+            _kbStatusBannerText.Text = text ?? string.Empty;
+
+            if (ok)
+            {
+                _kbStatusBanner.Background = StudioTokens.Brush(StudioTokens.EmeraldSurface);
+                _kbStatusBanner.BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder);
+                _kbStatusBannerText.Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright);
+            }
+            else
+            {
+                _kbStatusBanner.Background = StudioTokens.Brush(StudioTokens.CoralSurface);
+                _kbStatusBanner.BorderBrush = StudioTokens.Brush(StudioTokens.CoralBorder);
+                _kbStatusBannerText.Foreground = StudioTokens.Brush(StudioTokens.CoralBright);
+            }
+        }
+
+        private void SetKbButtonsBusy(bool busy, string compileLabel, string scanLabel)
+        {
+            if (_kbCompileBtn != null)
+            {
+                _kbCompileBtn.SetDisabled(busy);
+                _kbCompileBtn.SetLabel(string.IsNullOrEmpty(compileLabel) ? "Собрать базу ИИ" : compileLabel);
+            }
+            if (_kbScanPcBtn != null)
+            {
+                _kbScanPcBtn.SetDisabled(busy);
+                _kbScanPcBtn.SetLabel(string.IsNullOrEmpty(scanLabel) ? "Сканировать ПК" : scanLabel);
+            }
+            if (_kbImportBtn != null) _kbImportBtn.SetDisabled(busy);
+            if (_kbExportBtn != null) _kbExportBtn.SetDisabled(busy);
+            if (_kbWipeBtn != null) _kbWipeBtn.SetDisabled(busy);
+            if (_kbDictateBtn != null && !_kbDictationActive) _kbDictateBtn.SetDisabled(busy);
+        }
+
+        private void DisarmKbWipeConfirm()
+        {
+            _kbWipeConfirmArmed = false;
+            if (_kbWipeResetTimer != null)
+            {
+                try { _kbWipeResetTimer.Stop(); } catch { }
+                _kbWipeResetTimer = null;
+            }
+            if (_kbWipeBtn != null)
+            {
+                _kbWipeBtn.SetLabel("Очистить");
+            }
+        }
+
+        private void OnKbCompileClicked()
+        {
+            if (_isQaSnapshotMode) return;
+            DisarmKbWipeConfirm();
+            string rawPrompt = (_kbPromptBox != null ? _kbPromptBox.Text : string.Empty).Trim();
+            if (string.IsNullOrEmpty(rawPrompt))
+            {
+                ShowKbStatusBanner(false, "Опишите приложения, плагины, контакты или аккаунты перед сборкой базы.");
+                return;
+            }
+
+            SetKbButtonsBusy(true, "Сборка ИИ…", "Сканировать ПК");
+            ShowKbStatusBanner(true, "Перехватываю пароли локально в сейф Windows и собираю базу знаний через ИИ…");
+
+            UserSettings settingsSnap = CloneSettings(_workingSettings);
+            CancellationToken token = _liveOpCts != null ? _liveOpCts.Token : CancellationToken.None;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                KbCompileResult res = null;
+                try
+                {
+                    res = PersonalKnowledgeBase.CompileFromPrompt(settingsSnap, rawPrompt, token);
+                }
+                catch (Exception ex)
+                {
+                    res = new KbCompileResult
+                    {
+                        Ok = false,
+                        SummaryRu = "Ошибка сборки базы знаний.",
+                        ErrorDetail = SecurityPolicy.ScrubSecretsForLog(ex.Message)
+                    };
+                }
+
+                if (_isClosed) return;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_isClosed) return;
+                    SetKbButtonsBusy(false, "Собрать базу ИИ", "Сканировать ПК");
+
+                    if (res != null && res.Ok)
+                    {
+                        // Immediately wipe raw prompt so any typed password never lingers in UI memory
+                        if (_kbPromptBox != null) _kbPromptBox.Text = string.Empty;
+                        RefreshKbListFromDisk();
+
+                        string summary = !string.IsNullOrWhiteSpace(res.SummaryRu)
+                            ? res.SummaryRu
+                            : string.Format(
+                                CultureInfo.InvariantCulture,
+                                "База обновлена · Прил: {0}, плагины: {1}, контакты: {2}, аккаунты: {3} (в сейфе: {4}), факты: {5}",
+                                res.AddedOrUpdatedApps,
+                                res.AddedOrUpdatedPlugins,
+                                res.AddedOrUpdatedContacts,
+                                res.AddedOrUpdatedAccounts,
+                                res.VaultedPasswordsCount,
+                                res.AddedOrUpdatedFacts);
+                        if (!string.IsNullOrWhiteSpace(res.UsedModel))
+                        {
+                            summary = summary + " · " + res.UsedModel.Trim();
+                        }
+                        ShowKbStatusBanner(true, summary);
+                        SetFooterStatus("Персональная база знаний обновлена и сохранена локально.");
+                    }
+                    else
+                    {
+                        string errMsg = (res != null && !string.IsNullOrWhiteSpace(res.SummaryRu))
+                            ? res.SummaryRu
+                            : "Не удалось собрать базу знаний через ИИ.";
+                        if (res != null && !string.IsNullOrWhiteSpace(res.ErrorDetail))
+                        {
+                            errMsg = errMsg + " (" + SecurityPolicy.ScrubSecretsForLog(res.ErrorDetail) + ")";
+                        }
+                        ShowKbStatusBanner(false, errMsg);
+                    }
+                }));
+            });
+        }
+
+        private void OnKbScanPcClicked()
+        {
+            if (_isQaSnapshotMode) return;
+            DisarmKbWipeConfirm();
+            SetKbButtonsBusy(true, "Собрать базу ИИ", "Сканирование…");
+            ShowKbStatusBanner(true, "Сканирую ярлыки меню Пуск, рабочий стол, браузеры и открытые окна…");
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                KbScanResult res = null;
+                try
+                {
+                    res = PersonalKnowledgeBase.ScanPcEnvironmentAndMerge();
+                }
+                catch (Exception ex)
+                {
+                    res = new KbScanResult
+                    {
+                        Ok = false,
+                        SummaryRu = "Ошибка сканирования ПК: " + SecurityPolicy.ScrubSecretsForLog(ex.Message)
+                    };
+                }
+
+                if (_isClosed) return;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_isClosed) return;
+                    SetKbButtonsBusy(false, "Собрать базу ИИ", "Сканировать ПК");
+                    RefreshKbListFromDisk();
+
+                    if (res != null && res.Ok)
+                    {
+                        string msg = !string.IsNullOrWhiteSpace(res.SummaryRu)
+                            ? res.SummaryRu
+                            : string.Format(
+                                CultureInfo.InvariantCulture,
+                                "Сканирование завершено · Найдено программ: {0}, добавлено новых: {1}",
+                                res.DiscoveredTotal,
+                                res.AddedCount);
+                        ShowKbStatusBanner(true, msg);
+                        SetFooterStatus("Сканирование окружения ПК завершено.");
+                    }
+                    else
+                    {
+                        ShowKbStatusBanner(
+                            false,
+                            (res != null && !string.IsNullOrWhiteSpace(res.SummaryRu))
+                                ? res.SummaryRu
+                                : "Не удалось просканировать окружение ПК.");
+                    }
+                }));
+            });
+        }
+
+        private void OnKbImportSafeClicked()
+        {
+            if (_isQaSnapshotMode) return;
+            DisarmKbWipeConfirm();
+            try
+            {
+                var dlg = new Microsoft.Win32.OpenFileDialog
+                {
+                    Title = "Импорт персональной базы знаний (JSON)",
+                    Filter = "JSON файлы (*.json)|*.json|Все файлы (*.*)|*.*",
+                    CheckFileExists = true,
+                    Multiselect = false
+                };
+
+                bool? chosen = dlg.ShowDialog(this);
+                if (chosen != true || string.IsNullOrWhiteSpace(dlg.FileName)) return;
+
+                string fullPath = Path.GetFullPath(dlg.FileName);
+                if (SecurityPolicy.HasReparsePointInHierarchy(fullPath))
+                {
+                    ShowKbStatusBanner(false, "Импорт отклонён: путь содержит символическую ссылку или junction.");
+                    return;
+                }
+
+                var fi = new FileInfo(fullPath);
+                if (!fi.Exists || fi.Length <= 0L || fi.Length > 4L * 1024L * 1024L)
+                {
+                    ShowKbStatusBanner(false, "Файл импорта пустой или превышает допустимый размер (4 МБ).");
+                    return;
+                }
+
+                string json = File.ReadAllText(fullPath, new System.Text.UTF8Encoding(false));
+                string err;
+                bool ok = PersonalKnowledgeBase.ImportSafeJson(json, true, out err);
+                RefreshKbListFromDisk();
+
+                if (ok)
+                {
+                    ShowKbStatusBanner(true, "Импорт завершён: данные из «" + Path.GetFileName(fullPath) + "» объединены с базой.");
+                    SetFooterStatus("Записи импортированы в локальную базу знаний.");
+                }
+                else
+                {
+                    ShowKbStatusBanner(false, "Ошибка импорта: " + (string.IsNullOrWhiteSpace(err) ? "некорректный JSON" : SecurityPolicy.ScrubSecretsForLog(err)));
+                }
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("SETTINGS_KB_IMPORT_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+                ShowKbStatusBanner(false, "Не удалось прочитать файл импорта.");
+            }
+        }
+
+        private void OnKbExportSafeClicked()
+        {
+            if (_isQaSnapshotMode) return;
+            DisarmKbWipeConfirm();
+            try
+            {
+                string safeJson = PersonalKnowledgeBase.ExportSafeJsonWithoutPasswords();
+                var dlg = new Microsoft.Win32.SaveFileDialog
+                {
+                    Title = "Экспорт персональной базы знаний без паролей",
+                    Filter = "JSON файлы (*.json)|*.json|Все файлы (*.*)|*.*",
+                    FileName = "skydive_personal_kb_safe.json",
+                    AddExtension = true,
+                    DefaultExt = ".json"
+                };
+
+                bool? chosen = dlg.ShowDialog(this);
+                if (chosen != true || string.IsNullOrWhiteSpace(dlg.FileName)) return;
+
+                string fullPath = Path.GetFullPath(dlg.FileName);
+                if (SecurityPolicy.HasReparsePointInHierarchy(fullPath))
+                {
+                    ShowKbStatusBanner(false, "Экспорт отклонён: путь содержит символическую ссылку или junction.");
+                    return;
+                }
+
+                File.WriteAllText(fullPath, safeJson ?? "{}", new System.Text.UTF8Encoding(false));
+                ShowKbStatusBanner(true, "Безопасный экспорт без паролей сохранён: " + Path.GetFileName(fullPath));
+                SetFooterStatus("База знаний экспортирована без паролей.");
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("SETTINGS_KB_EXPORT_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+                ShowKbStatusBanner(false, "Не удалось сохранить файл экспорта.");
+            }
+        }
+
+        private void OnKbWipeAllClicked()
+        {
+            if (_isQaSnapshotMode) return;
+
+            // Dark-mode inline 2-click confirmation (no jarring light-mode Win32 MessageBox)
+            if (!_kbWipeConfirmArmed)
+            {
+                _kbWipeConfirmArmed = true;
+                if (_kbWipeBtn != null)
+                {
+                    _kbWipeBtn.SetLabel("Точно очистить?");
+                }
+                ShowKbStatusBanner(false, "Нажмите «Точно очистить?» ещё раз в течение 5 сек для удаления всей базы и сохранённых паролей.");
+
+                if (_kbWipeResetTimer != null)
+                {
+                    try { _kbWipeResetTimer.Stop(); } catch { }
+                }
+                _kbWipeResetTimer = new DispatcherTimer
+                {
+                    Interval = TimeSpan.FromSeconds(5.0)
+                };
+                _kbWipeResetTimer.Tick += delegate
+                {
+                    DisarmKbWipeConfirm();
+                };
+                _kbWipeResetTimer.Start();
+                return;
+            }
+
+            DisarmKbWipeConfirm();
+
+            string err;
+            bool ok = false;
+            try
+            {
+                ok = PersonalKnowledgeBase.WipeAll(out err);
+            }
+            catch (Exception ex)
+            {
+                err = SecurityPolicy.ScrubSecretsForLog(ex.Message);
+            }
+
+            if (_kbPromptBox != null) _kbPromptBox.Text = string.Empty;
+            if (_kbSearchBox != null) _kbSearchBox.Text = string.Empty;
+            if (_kbAccPasswordBox != null) _kbAccPasswordBox.Clear();
+            RefreshKbListFromDisk();
+
+            if (ok)
+            {
+                ShowKbStatusBanner(true, "Персональная база знаний и локальный сейф паролей полностью очищены.");
+                SetFooterStatus("Персональная база знаний очищена.");
+            }
+            else
+            {
+                ShowKbStatusBanner(false, "Ошибка очистки базы: " + (string.IsNullOrWhiteSpace(err) ? "неизвестная ошибка" : err));
+            }
+        }
+
+        private void OnKbSaveAccountClicked()
+        {
+            if (_isQaSnapshotMode) return;
+            DisarmKbWipeConfirm();
+
+            string alias = (_kbAccAliasBox != null ? _kbAccAliasBox.Text : string.Empty).Trim();
+            string servicesRaw = (_kbAccServicesBox != null ? _kbAccServicesBox.Text : string.Empty).Trim();
+            string login = (_kbAccLoginBox != null ? _kbAccLoginBox.Text : string.Empty).Trim();
+            string plainPassword = _kbAccPasswordBox != null ? _kbAccPasswordBox.Password : string.Empty;
+
+            if (string.IsNullOrEmpty(alias) && string.IsNullOrEmpty(login))
+            {
+                ShowKbStatusBanner(false, "Укажите название или логин аккаунта для сохранения.");
+                return;
+            }
+            if (string.IsNullOrEmpty(alias))
+            {
+                alias = login;
+            }
+
+            var servicesList = new List<string>();
+            if (!string.IsNullOrEmpty(servicesRaw))
+            {
+                string[] parts = servicesRaw.Split(new char[] { ',', ';', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    string svc = parts[i].Trim();
+                    if (!string.IsNullOrEmpty(svc) && !servicesList.Contains(svc))
+                    {
+                        servicesList.Add(svc);
+                    }
+                }
+            }
+
+            bool hasPw = !string.IsNullOrEmpty(plainPassword);
+            var entry = new KbAccountEntry
+            {
+                Id = "acc_" + Guid.NewGuid().ToString("N").Substring(0, 8),
+                Alias = alias,
+                Services = servicesList,
+                Login = login,
+                Notes = string.Empty,
+                HasPassword = hasPw
+            };
+
+            string err;
+            bool ok = false;
+            try
+            {
+                ok = PersonalKnowledgeBase.UpsertAccountWithPassword(entry, hasPw ? plainPassword : null, out err);
+            }
+            catch (Exception ex)
+            {
+                err = SecurityPolicy.ScrubSecretsForLog(ex.Message);
+            }
+
+            // Always wipe PasswordBox immediately after save attempt (ZERO secret retention in UI)
+            if (_kbAccPasswordBox != null) _kbAccPasswordBox.Clear();
+
+            if (!ok)
+            {
+                ShowKbStatusBanner(false, "Не удалось сохранить аккаунт: " + (string.IsNullOrWhiteSpace(err) ? "ошибка локального сейфа" : err));
+                return;
+            }
+
+            if (_kbAccAliasBox != null) _kbAccAliasBox.Text = string.Empty;
+            if (_kbAccServicesBox != null) _kbAccServicesBox.Text = string.Empty;
+            if (_kbAccLoginBox != null) _kbAccLoginBox.Text = string.Empty;
+
+            RefreshKbListFromDisk();
+            ShowKbStatusBanner(
+                true,
+                "Аккаунт «" + alias + "» сохранён" + (hasPw ? " · пароль зашифрован в локальном сейфе Windows (••••••)." : " (без пароля)."));
+            SetFooterStatus("Аккаунт добавлен в локальный сейф Windows.");
+        }
+
+        private void OnKbDeleteSelectedClicked()
+        {
+            if (_isQaSnapshotMode) return;
+            DisarmKbWipeConfirm();
+            if (_kbListView == null) return;
+            var item = _kbListView.SelectedItem as ListViewItem;
+            KbRowTag tag = item != null ? item.Tag as KbRowTag : null;
+            if (tag == null || string.IsNullOrEmpty(tag.Id))
+            {
+                ShowKbStatusBanner(false, "Выберите запись в списке «Сохранённые знания» для удаления.");
+                return;
+            }
+
+            string err;
+            bool ok = false;
+            try
+            {
+                if (string.Equals(tag.Category, "account", StringComparison.OrdinalIgnoreCase))
+                {
+                    ok = PersonalKnowledgeBase.DeleteAccount(tag.Id, out err);
+                }
+                else
+                {
+                    ok = PersonalKnowledgeBase.DeleteEntryById(tag.Category, tag.Id, out err);
+                }
+            }
+            catch (Exception ex)
+            {
+                err = SecurityPolicy.ScrubSecretsForLog(ex.Message);
+            }
+
+            RefreshKbListFromDisk();
+            if (ok)
+            {
+                ShowKbStatusBanner(true, "Запись «" + (tag.DisplayName ?? tag.Id) + "» удалена.");
+            }
+            else
+            {
+                ShowKbStatusBanner(false, "Не удалось удалить запись: " + (string.IsNullOrWhiteSpace(err) ? "ошибка" : err));
+            }
+        }
+
+        private void SetMicPaused(bool paused)
+        {
+            if (paused)
+            {
+                if (Interlocked.CompareExchange(ref _kbMicPausedFlag, 1, 0) != 0) return;
+            }
+            else
+            {
+                if (Interlocked.CompareExchange(ref _kbMicPausedFlag, 0, 1) != 1) return;
+            }
+
+            Action<bool> handler = MicPauseRequested;
+            if (handler != null)
+            {
+                try { handler(paused); } catch { }
+            }
+        }
+
+        private void OnKbDictateClicked()
+        {
+            if (_isQaSnapshotMode) return;
+            DisarmKbWipeConfirm();
+
+            if (_kbDictationActive)
+            {
+                _kbDictationActive = false;
+                WaveInRecorder activeRec = _kbDictationRecorder;
+                _kbDictationRecorder = null;
+
+                if (_kbDictateBtn != null)
+                {
+                    _kbDictateBtn.SetDisabled(true);
+                    _kbDictateBtn.SetLabel("Распознаю…");
+                }
+                ShowKbStatusBanner(true, "Завершаю запись и распознаю финальный фрагмент…");
+
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    if (activeRec != null)
+                    {
+                        try { activeRec.Stop(true); } catch { }
+                        try { activeRec.Dispose(); } catch { }
+                    }
+                    SetMicPaused(false);
+
+                    bool shouldFinishNow = false;
+                    lock (_kbDictationQueueLock)
+                    {
+                        _kbDictationStopFinalized = true;
+                        if (!_kbDictationDrainRunning)
+                        {
+                            shouldFinishNow = true;
+                        }
+                    }
+
+                    if (shouldFinishNow)
+                    {
+                        FinishKbDictationUiOnDispatcher();
+                    }
+                });
+                return;
+            }
+
+            lock (_kbDictationQueueLock)
+            {
+                _kbDictationPendingWavs.Clear();
+                _kbDictationStopFinalized = false;
+                _kbDictationAppendedCount = 0;
+                _kbDictationUsedCloud = false;
+                _kbDictationUsedLocal = false;
+            }
+
+            _kbDictationActive = true;
+            SetMicPaused(true);
+            SetKbButtonsBusy(true, "Собрать базу ИИ", "Сканировать ПК");
+
+            if (_kbDictateBtn != null)
+            {
+                _kbDictateBtn.SetDisabled(false);
+                _kbDictateBtn.SetLabel("Стоп запись");
+            }
+            ShowKbStatusBanner(
+                true,
+                "Запись голоса (непрерывно)… Делайте паузы спокойно — запись завершится только по «Стоп запись». Не диктуйте пароли вслух!");
+
+            var rec = new WaveInRecorder();
+            rec.ContinuousMode = true;
+            rec.DialogActiveMode = true;
+            rec.FastBargeInMode = false;
+            rec.RecordingFinished += OnKbDictationRecordingFinished;
+            rec.ErrorOccurred += OnKbDictationError;
+            _kbDictationRecorder = rec;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                // Brief pause lets tray WaveInRecorder release hWaveIn cleanly without MMSYSERR_ALLOCATED
+                Thread.Sleep(120);
+                if (_isClosed || !_kbDictationActive || !object.ReferenceEquals(_kbDictationRecorder, rec))
+                {
+                    try { rec.Dispose(); } catch { }
+                    SetMicPaused(false);
+                    return;
+                }
+
+                bool started = false;
+                try
+                {
+                    started = rec.Start();
+                }
+                catch { }
+
+                if (!started)
+                {
+                    try { rec.Dispose(); } catch { }
+                    if (object.ReferenceEquals(_kbDictationRecorder, rec))
+                    {
+                        _kbDictationRecorder = null;
+                    }
+                    SetMicPaused(false);
+                    if (_isClosed) return;
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (_isClosed) return;
+                        _kbDictationActive = false;
+                        SetKbButtonsBusy(false, "Собрать базу ИИ", "Сканировать ПК");
+                        if (_kbDictateBtn != null)
+                        {
+                            _kbDictateBtn.SetDisabled(false);
+                            _kbDictateBtn.SetLabel("Надиктовать");
+                        }
+                        ShowKbStatusBanner(false, "Не удалось открыть микрофон для диктовки.");
+                    }));
+                }
+            });
+        }
+
+        private void OnKbDictationError(string errMsg)
+        {
+            _kbDictationActive = false;
+            WaveInRecorder recToDispose = _kbDictationRecorder;
+            _kbDictationRecorder = null;
+
+            lock (_kbDictationQueueLock)
+            {
+                _kbDictationPendingWavs.Clear();
+                _kbDictationStopFinalized = true;
+            }
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                if (recToDispose != null)
+                {
+                    try { recToDispose.Dispose(); } catch { }
+                }
+                SetMicPaused(false);
+            });
+
+            if (_isClosed) return;
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (_isClosed) return;
+                SetKbButtonsBusy(false, "Собрать базу ИИ", "Сканировать ПК");
+                if (_kbDictateBtn != null)
+                {
+                    _kbDictateBtn.SetDisabled(false);
+                    _kbDictateBtn.SetLabel("Надиктовать");
+                }
+                ShowKbStatusBanner(false, "Ошибка микрофона: " + SecurityPolicy.ScrubSecretsForLog(errMsg ?? string.Empty));
+            }));
+        }
+
+        private void OnKbDictationRecordingFinished(byte[] wavBytes, bool hadSpeech)
+        {
+            if (_isClosed) return;
+            if (wavBytes == null || wavBytes.Length <= 44) return;
+            if (!hadSpeech && _kbDictationActive) return;
+
+            bool startDrain = false;
+            lock (_kbDictationQueueLock)
+            {
+                _kbDictationPendingWavs.Enqueue(wavBytes);
+                if (!_kbDictationDrainRunning)
+                {
+                    _kbDictationDrainRunning = true;
+                    startDrain = true;
+                }
+            }
+
+            if (startDrain)
+            {
+                ThreadPool.QueueUserWorkItem(delegate { DrainKbDictationQueue(); });
+            }
+        }
+
+        private void DrainKbDictationQueue()
+        {
+            CancellationToken token = _liveOpCts != null ? _liveOpCts.Token : CancellationToken.None;
+            UserSettings settingsSnap = CloneSettings(_workingSettings);
+
+            while (true)
+            {
+                byte[] nextWav = null;
+                bool doneAfterDrain = false;
+                lock (_kbDictationQueueLock)
+                {
+                    if (_kbDictationPendingWavs.Count > 0 && !_isClosed && !token.IsCancellationRequested)
+                    {
+                        nextWav = _kbDictationPendingWavs.Dequeue();
+                    }
+                    else
+                    {
+                        _kbDictationPendingWavs.Clear();
+                        _kbDictationDrainRunning = false;
+                        doneAfterDrain = _kbDictationStopFinalized;
+                    }
+                }
+
+                if (nextWav == null)
+                {
+                    if (doneAfterDrain)
+                    {
+                        FinishKbDictationUiOnDispatcher();
+                    }
+                    return;
+                }
+
+                bool usedLocalOffline = false;
+                long asrMs = 0L;
+                string transcript = string.Empty;
+
+                // 1. Prefer 100% local offline ASR first (zero audio upload to cloud)
+                Func<byte[], CancellationToken, string> localFn = LocalOfflineTranscriber;
+                if (localFn != null)
+                {
+                    Stopwatch swLocal = Stopwatch.StartNew();
+                    try
+                    {
+                        string localRes = localFn(nextWav, token);
+                        swLocal.Stop();
+                        if (!string.IsNullOrWhiteSpace(localRes))
+                        {
+                            transcript = localRes.Trim();
+                            usedLocalOffline = true;
+                            asrMs = swLocal.ElapsedMilliseconds;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        swLocal.Stop();
+                        TrayLogger.Log("SETTINGS_KB_LOCAL_ASR_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+                    }
+                }
+
+                // 2. Fall back to cloud Gemini/OpenAI ASR only when local offline ASR is unavailable
+                if (string.IsNullOrEmpty(transcript) && !_isClosed && !token.IsCancellationRequested)
+                {
+                    try
+                    {
+                        using (var asrClient = new GeminiClient())
+                        {
+                            asrClient.ActiveSettings = settingsSnap;
+                            string cloudRes = asrClient.TranscribeRussianAudio(nextWav, token, out asrMs);
+                            if (!string.IsNullOrWhiteSpace(cloudRes))
+                            {
+                                transcript = cloudRes.Trim();
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        TrayLogger.Log("SETTINGS_KB_DICTATE_ASR_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(transcript) && !_isClosed)
+                {
+                    lock (_kbDictationQueueLock)
+                    {
+                        _kbDictationAppendedCount++;
+                        if (usedLocalOffline) _kbDictationUsedLocal = true;
+                        else _kbDictationUsedCloud = true;
+                    }
+
+                    string capturedText = transcript;
+                    bool capturedLocal = usedLocalOffline;
+                    long capturedMs = asrMs;
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (_isClosed) return;
+                        if (_kbPromptBox != null)
+                        {
+                            string existing = (_kbPromptBox.Text ?? string.Empty).TrimEnd();
+                            _kbPromptBox.Text = string.IsNullOrEmpty(existing)
+                                ? capturedText
+                                : (existing + " " + capturedText);
+                            _kbPromptBox.CaretIndex = _kbPromptBox.Text.Length;
+                        }
+
+                        if (_kbDictationActive)
+                        {
+                            string liveMsg = capturedLocal
+                                ? string.Format(
+                                    CultureInfo.InvariantCulture,
+                                    "Распознано локально ({0} мс) · запись продолжается, нажмите «Стоп запись» по завершении.",
+                                    capturedMs)
+                                : string.Format(
+                                    CultureInfo.InvariantCulture,
+                                    "Распознано через облако ({0} мс) · запись продолжается. Не диктуйте пароли вслух!",
+                                    capturedMs);
+                            ShowKbStatusBanner(true, liveMsg);
+                        }
+                    }));
+                }
+            }
+        }
+
+        private void FinishKbDictationUiOnDispatcher()
+        {
+            if (_isClosed) return;
+            int appended;
+            bool usedLocal;
+            bool usedCloud;
+            lock (_kbDictationQueueLock)
+            {
+                appended = _kbDictationAppendedCount;
+                usedLocal = _kbDictationUsedLocal;
+                usedCloud = _kbDictationUsedCloud;
+            }
+
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (_isClosed) return;
+                _kbDictationActive = false;
+                SetKbButtonsBusy(false, "Собрать базу ИИ", "Сканировать ПК");
+                if (_kbDictateBtn != null)
+                {
+                    _kbDictateBtn.SetDisabled(false);
+                    _kbDictateBtn.SetLabel("Надиктовать");
+                }
+
+                if (appended > 0)
+                {
+                    string modeText;
+                    if (usedLocal && !usedCloud)
+                    {
+                        modeText = "Распознано локально";
+                    }
+                    else if (usedCloud && !usedLocal)
+                    {
+                        modeText = "Распознано через облако (не диктуйте пароли вслух)";
+                    }
+                    else
+                    {
+                        modeText = "Распознано локально и через облако";
+                    }
+                    ShowKbStatusBanner(true, modeText + ". Проверьте текст и нажмите «Собрать базу ИИ».");
+                }
+                else
+                {
+                    ShowKbStatusBanner(false, "Речь не обнаружена. Проверьте микрофон, локальный ASR или API-ключ.");
+                }
+            }));
+        }
+
+        private void StopAndCleanupKbDictationOnClose()
+        {
+            _kbDictationActive = false;
+            lock (_kbDictationQueueLock)
+            {
+                _kbDictationPendingWavs.Clear();
+                _kbDictationStopFinalized = true;
+            }
+            WaveInRecorder recToDispose = _kbDictationRecorder;
+            _kbDictationRecorder = null;
+            if (recToDispose != null)
+            {
+                try { recToDispose.Stop(false); } catch { }
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try { recToDispose.Dispose(); } catch { }
+                    SetMicPaused(false);
+                });
+            }
+            else
+            {
+                SetMicPaused(false);
+            }
+        }
+
         private void OnSaveAndApplyClicked()
         {
             if (_isQaSnapshotMode) return;
@@ -3105,7 +5043,7 @@ namespace DeskDiveTray
                     if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out parsed) ||
                         !SecurityPolicy.IsAllowedUpdateUri(parsed))
                     {
-                        SelectTab(3);
+                        SelectTab(TabIdxUpdates);
                         UpdateStatusDisplay(false, "Недопустимый URL манифеста.", "Укажите доверенный HTTPS-адрес GitHub или Cloudflare Workers.");
                         SetFooterStatus("Сохранение отменено: проверьте URL манифеста обновлений.");
                         return;
@@ -3117,6 +5055,10 @@ namespace DeskDiveTray
             if (_addKeyPasswordBox != null)
             {
                 _addKeyPasswordBox.Clear();
+            }
+            if (_kbAccPasswordBox != null)
+            {
+                _kbAccPasswordBox.Clear();
             }
 
             SyncEffectivePreferredModelsToWorkingSettings();
@@ -3547,6 +5489,83 @@ namespace DeskDiveTray
             };
         }
 
+        private static TextBox CreateDarkMultilineTextBox(double height, string tooltipHint)
+        {
+            var tb = new TextBox
+            {
+                Height = height,
+                Background = StudioTokens.Brush(StudioTokens.ConfirmCodeBg),
+                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                CaretBrush = StudioTokens.Brush(StudioTokens.EmeraldBright),
+                SelectionBrush = StudioTokens.Brush(StudioTokens.SelectionEmerald),
+                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8, 6, 8, 6),
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.5,
+                AcceptsReturn = true,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalContentAlignment = VerticalAlignment.Top,
+                ToolTip = tooltipHint,
+                Template = BuildRoundedMultilineInputTemplate()
+            };
+            tb.Resources.Add(typeof(ScrollBar), BuildDarkScrollBarStyle());
+            return tb;
+        }
+
+        private static UIElement WrapMultilineTextBoxWithWatermark(TextBox textBox, string placeholder)
+        {
+            var host = new Grid();
+            host.Children.Add(textBox);
+
+            var hint = new TextBlock
+            {
+                Text = placeholder ?? string.Empty,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.0,
+                LineHeight = 15.5,
+                Foreground = StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x7D, 0x85, 0x96)),
+                Margin = new Thickness(10, 7, 10, 6),
+                VerticalAlignment = VerticalAlignment.Top,
+                TextWrapping = TextWrapping.Wrap,
+                IsHitTestVisible = false,
+                Visibility = string.IsNullOrEmpty(textBox.Text) ? Visibility.Visible : Visibility.Collapsed
+            };
+            textBox.TextChanged += delegate
+            {
+                hint.Visibility = string.IsNullOrEmpty(textBox.Text) ? Visibility.Visible : Visibility.Collapsed;
+            };
+            host.Children.Add(hint);
+            return host;
+        }
+
+        private static ControlTemplate BuildRoundedMultilineInputTemplate()
+        {
+            var ct = new ControlTemplate(typeof(TextBox));
+            var bd = new FrameworkElementFactory(typeof(Border), "InputBd");
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
+            bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+            bd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
+            bd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
+            bd.SetValue(UIElement.SnapsToDevicePixelsProperty, true);
+
+            var host = new FrameworkElementFactory(typeof(ScrollViewer), "PART_ContentHost");
+            host.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Stretch);
+            host.SetValue(Control.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
+            host.SetValue(ScrollViewer.HorizontalScrollBarVisibilityProperty, ScrollBarVisibility.Disabled);
+            host.SetValue(ScrollViewer.VerticalScrollBarVisibilityProperty, ScrollBarVisibility.Auto);
+            bd.AppendChild(host);
+
+            ct.VisualTree = bd;
+
+            var focusTrigger = new Trigger { Property = UIElement.IsKeyboardFocusedProperty, Value = true };
+            focusTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.EmeraldBorder), "InputBd"));
+            ct.Triggers.Add(focusTrigger);
+
+            ct.Seal();
+            return ct;
+        }
+
         private static PasswordBox CreateDarkPasswordBox()
         {
             return new PasswordBox
@@ -3889,6 +5908,43 @@ namespace DeskDiveTray
             return style;
         }
 
+        private static ListView CreateDarkKbListView()
+        {
+            ListView lv = CreateDarkKeyListView();
+            lv.Padding = new Thickness(4, 3, 4, 3);
+
+            var itemStyle = new Style(typeof(ListViewItem));
+            itemStyle.Setters.Add(new Setter(Control.HorizontalContentAlignmentProperty, HorizontalAlignment.Stretch));
+            itemStyle.Setters.Add(new Setter(Control.CursorProperty, Cursors.Hand));
+            itemStyle.Setters.Add(new Setter(FrameworkElement.MarginProperty, new Thickness(0, 1, 0, 1)));
+
+            var ct = new ControlTemplate(typeof(ListViewItem));
+            var bd = new FrameworkElementFactory(typeof(Border), "RowBd");
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
+            bd.SetValue(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ElevatedBg));
+            bd.SetValue(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.DividerHairline));
+            bd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            bd.SetValue(Border.PaddingProperty, new Thickness(8, 3, 8, 3));
+
+            var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            bd.AppendChild(cp);
+            ct.VisualTree = bd;
+
+            var hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+            hover.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ElevatedHover), "RowBd"));
+            ct.Triggers.Add(hover);
+
+            var sel = new Trigger { Property = ListBoxItem.IsSelectedProperty, Value = true };
+            sel.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.EmeraldSurface), "RowBd"));
+            sel.Setters.Add(new Setter(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.EmeraldBorder), "RowBd"));
+            ct.Triggers.Add(sel);
+
+            ct.Seal();
+            itemStyle.Setters.Add(new Setter(Control.TemplateProperty, ct));
+            lv.ItemContainerStyle = itemStyle;
+            return lv;
+        }
+
         private static ListView CreateDarkKeyListView()
         {
             var lv = new ListView
@@ -4124,6 +6180,9 @@ namespace DeskDiveTray
             dst.PreferredFastModel = src.PreferredFastModel;
             dst.PreferredClaudeCliModel = src.PreferredClaudeCliModel;
             dst.PreferredCodexCliModel = src.PreferredCodexCliModel;
+            dst.EnablePersonalKnowledgeBase = src.EnablePersonalKnowledgeBase;
+            dst.EnableSpeculativeLiveCapture = src.EnableSpeculativeLiveCapture;
+            dst.EnableFastPathWindowFocus = src.EnableFastPathWindowFocus;
 
             dst.Normalize();
             return dst;

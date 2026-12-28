@@ -9,15 +9,15 @@ const WORKER_ORIGIN = "https://skydive-releases.seryak-license-control.workers.d
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
 const RELEASE = Object.freeze({
-  version: "13.0.0",
-  tag: "v13.0.0",
-  publishedAt: "2026-12-28T01:02:18Z",
-  releaseNotesRu: "Skydive v13.0.0: постоянный тёплый мост OpenAI Codex CLI (codex app-server JSON-RPC 2.0, gpt-6.2-astra, ~2.7 с повторный ход, UTF-8 без BOM и Job Object), дисковый предохранитель Circuit Breaker для подписок Claude/Codex с 0 мс автопереходом на Gemini 3 Flash REST, честная индикация активной модели, диктовка и правки в чат без обрыва задачи, защита скриншота в буфере обмена, визуальная проверка вставки и ввода, стабильный потоковый ASR и расширенная очистка секретов в логах.",
-  releaseNotesEn: "Skydive v13.0.0: persistent warm OpenAI Codex CLI app-server bridge (JSON-RPC 2.0, gpt-6.2-astra, 2.7s warm turns, zero-BOM UTF-8 Win32 pipe + Job Object), disk-persisted CLI circuit-breaker with 0ms failover to Gemini 3 Flash REST, truthful active-brain badges, non-destructive live dictation steering into chat inputs, pre-loaded clipboard screenshot preservation, input-focus and paste/type visual verification, stall-free streaming ASR, and enhanced log secret scrubbing.",
+  version: "14.0.0",
+  tag: "v14.0.0",
+  publishedAt: "2026-12-28T05:53:27Z",
+  releaseNotesRu: "Skydive v14.0.0: гибридный режим Flash + Codex (мгновенный локальный Tier-0 FastPath, параллельный спекулятивный захват экрана при потоковой речи и адаптивный VAD), стабильный Codex CLI без 5-минутных банов и мгновенная голосовая отмена/перезапуск задачи через Job Object, пустая из коробки персональная база знаний (вкладка «Профиль и База» с ИИ-сборкой из свободного текста/голоса, сканированием ПК, RU-склонениями и клонами #N за <1 мс) и локальный сейф паролей Windows DPAPI с пред-перехватом до LLM и безопасным SendInput без буфера обмена.",
+  releaseNotesEn: "Skydive v14.0.0: Hybrid Fast+Deep routing (Gemini Flash/Lite + persistent zero-hang Codex/Claude CLI, Tier-0 local FastPath, speculative live desktop capture, adaptive VAD), instant Job-Object voice abort-and-replace barge-in, empty-by-default Per-User Personal Knowledge Base (Tab 'Profile & KB' with AI prompt compilation, 1-click PC scan, <1ms BM25+RU inflection retrieval, #N clone & brand isolation), and Zero-Plaintext-in-LLM Windows DPAPI Account Credential Vault with SendInput password-field safety guards.",
   assets: Object.freeze({
     "DeskDiveTray.exe": Object.freeze({
-      sha256: "726901bf68ed3f7d0159fd47d80d161f4d8080e9ffd34f4f0708d53d86f5d9e2",
-      sizeBytes: Number("1722880") || 0,
+      sha256: "65767f3e9703e661b807f93354467bf001d219e4c0b6ecc8ae32da75dc344bf3",
+      sizeBytes: Number("2092544") || 0,
       contentType: "application/vnd.microsoft.portable-executable",
     }),
     "DeskDiveTray.exe.config": Object.freeze({
@@ -25,13 +25,13 @@ const RELEASE = Object.freeze({
       sizeBytes: Number("372") || 0,
       contentType: "application/xml; charset=utf-8",
     }),
-    "Skydive-v13.0.0-win-x64.zip": Object.freeze({
-      sha256: "90494153e90b281d3b86b32099fe422bcc167b8c5a876095d4f55ebbc7242913",
-      sizeBytes: Number("661431") || 0,
+    "Skydive-v14.0.0-win-x64.zip": Object.freeze({
+      sha256: "e7c24136b6b234840bfde6eec8eef9f732bfc6e6a0f20f208288a3c1039f50f7",
+      sizeBytes: Number("784699") || 0,
       contentType: "application/zip",
     }),
     "SHA256SUMS.txt": Object.freeze({
-      sha256: "7776fb8bed7d12102e830676f2d00d91946ffc32ac612aaacbe3389d409389d3",
+      sha256: "e66f0c3e59f215123cf7eba1235b9ce94835e73efb8883d7544bb831347f78a8",
       sizeBytes: Number("267") || 0,
       contentType: "text/plain; charset=utf-8",
     }),
@@ -42,7 +42,7 @@ function isReleaseStamped() {
   if (!RELEASE.publishedAt || RELEASE.publishedAt.includes("__")) return false;
   const exe = RELEASE.assets["DeskDiveTray.exe"];
   const cfg = RELEASE.assets["DeskDiveTray.exe.config"];
-  const zip = RELEASE.assets["Skydive-v13.0.0-win-x64.zip"];
+  const zip = RELEASE.assets["Skydive-v14.0.0-win-x64.zip"];
   return (
     SHA256_RE.test(exe.sha256) &&
     exe.sizeBytes > 0 &&
@@ -76,7 +76,7 @@ function workerMirrorUrl(fileName) {
 function buildManifest() {
   const exe = RELEASE.assets["DeskDiveTray.exe"];
   const cfg = RELEASE.assets["DeskDiveTray.exe.config"];
-  const zip = RELEASE.assets["Skydive-v13.0.0-win-x64.zip"];
+  const zip = RELEASE.assets["Skydive-v14.0.0-win-x64.zip"];
 
   return {
     schema_version: 1,
@@ -91,7 +91,7 @@ function buildManifest() {
     exe_size_bytes: exe.sizeBytes,
     config_download_url: workerMirrorUrl("DeskDiveTray.exe.config"),
     config_sha256: cfg.sha256,
-    zip_download_url: workerDownloadUrl("Skydive-v13.0.0-win-x64.zip"),
+    zip_download_url: workerDownloadUrl("Skydive-v14.0.0-win-x64.zip"),
     zip_sha256: zip.sha256,
     zip_size_bytes: zip.sizeBytes,
     files: [
@@ -114,12 +114,12 @@ function buildManifest() {
         ],
       },
       {
-        name: "Skydive-v13.0.0-win-x64.zip",
+        name: "Skydive-v14.0.0-win-x64.zip",
         size: zip.sizeBytes,
         sha256: zip.sha256,
         urls: [
-          workerDownloadUrl("Skydive-v13.0.0-win-x64.zip"),
-          githubAssetUrl("Skydive-v13.0.0-win-x64.zip"),
+          workerDownloadUrl("Skydive-v14.0.0-win-x64.zip"),
+          githubAssetUrl("Skydive-v14.0.0-win-x64.zip"),
         ],
       },
     ],
@@ -143,11 +143,11 @@ function escapeHtml(value) {
 }
 
 function renderLandingHtml() {
-  const zip = RELEASE.assets["Skydive-v13.0.0-win-x64.zip"];
+  const zip = RELEASE.assets["Skydive-v14.0.0-win-x64.zip"];
   const exe = RELEASE.assets["DeskDiveTray.exe"];
   const repoUrl = `https://github.com/${GITHUB_REPO}`;
   const releaseUrl = `${repoUrl}/releases/tag/${RELEASE.tag}`;
-  const zipHref = workerDownloadUrl("Skydive-v13.0.0-win-x64.zip");
+  const zipHref = workerDownloadUrl("Skydive-v14.0.0-win-x64.zip");
   const exeHref = workerMirrorUrl("DeskDiveTray.exe");
 
   return `<!DOCTYPE html>
@@ -738,7 +738,7 @@ export default {
         const upstream = await fetch(githubAssetUrl(fileName), {
           method: request.method,
           redirect: "follow",
-          headers: { "User-Agent": "Skydive-Release-Mirror/13.0.0" },
+          headers: { "User-Agent": "Skydive-Release-Mirror/14.0.0" },
           cf: { cacheTtl: 600, cacheEverything: true },
         });
         if (!upstream.ok) {

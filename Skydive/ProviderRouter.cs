@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -21,6 +22,8 @@ namespace DeskDiveTray
 
     internal static class ProviderRouter
     {
+        public const string StrategyHybridFastDeep = "hybrid_fast_deep";
+
         private const string GeminiModelsEndpoint = "https://generativelanguage.googleapis.com/v1beta/models";
         private const string OpenAiDefaultBaseUrl = "https://api.openai.com/v1";
         private const string AnthropicDefaultBaseUrl = "https://api.anthropic.com/v1";
@@ -165,10 +168,22 @@ namespace DeskDiveTray
             string actualTrim = SanitizeModelLabelForBadge(lastActualModel);
             bool actualIsTrippedClaude = claudeTripped && IsModelFromBridge(actualTrim, CliBridgeProvider.BridgeClaude);
             bool actualIsTrippedCodex = codexTripped && IsModelFromBridge(actualTrim, CliBridgeProvider.BridgeCodex);
+            bool actualIsCooledGemini = IsActualGeminiModelCooledDown(actualTrim);
 
-            // 1. Truthful runtime view: if a live model actually served (and isn't stale from a now-tripped CLI),
+            // 0. Hybrid Fast+Deep strategy: always display honest live Fast + Deep brain pairing (or live fallback)
+            if (strategy == StrategyHybridFastDeep)
+            {
+                return ClampBadgeLength(ResolveHybridFastDeepBadge(
+                    actualTrim,
+                    claudeEnabled,
+                    codexEnabled,
+                    claudeTripped,
+                    codexTripped));
+            }
+
+            // 1. Truthful runtime view: if a live model actually served (and isn't stale from a now-tripped CLI or cooled Gemini model),
             //    render the real served brain immediately (marking reserve failover honestly).
-            if (!string.IsNullOrEmpty(actualTrim) && !actualIsTrippedClaude && !actualIsTrippedCodex)
+            if (!string.IsNullOrEmpty(actualTrim) && !actualIsTrippedClaude && !actualIsTrippedCodex && !actualIsCooledGemini)
             {
                 bool isReserve = false;
                 if (strategy == CliBridgeProvider.BridgeClaude)
@@ -372,6 +387,35 @@ namespace DeskDiveTray
                 return string.Empty;
             }
 
+            // strategy == "hybrid_fast_deep": check Codex (primary deep brain) first; suppress unrelated secondary
+            // Claude CLI billing/cooldown banner whenever primary Codex CLI is healthy & active (S9)!
+            if (strategy == StrategyHybridFastDeep)
+            {
+                if (codexTripped && codexEnabled)
+                {
+                    return FormatCompactCliFailoverNoticeRu(
+                        CliBridgeProvider.BridgeCodex,
+                        cxReason,
+                        cxNotice,
+                        fallbackTarget,
+                        "Codex недоступен");
+                }
+                bool codexHealthyActive = IsCliBridgeAvailableForBadge(
+                    CliBridgeProvider.BridgeCodex,
+                    codexEnabled,
+                    codexTripped);
+                if (claudeTripped && claudeEnabled && !codexHealthyActive)
+                {
+                    return FormatCompactCliFailoverNoticeRu(
+                        CliBridgeProvider.BridgeClaude,
+                        clReason,
+                        clNotice,
+                        fallbackTarget,
+                        "Claude недоступен");
+                }
+                return string.Empty;
+            }
+
             // strategy == "auto"
             if (claudeTripped && claudeEnabled)
             {
@@ -515,6 +559,30 @@ namespace DeskDiveTray
             string lastErr = string.Empty;
             int lastHttp = 0;
 
+            // 0. Hybrid Fast+Deep strategy (Skydive v14):
+            //    - VoiceFastAction -> fastest healthy fast-tier brain (0ms defer to Gemini 3 Flash / 3.1 Lite if top healthy key,
+            //      else fast non-Gemini API, else warm codex_cli -> claude_cli)
+            //    - DeepVisionGround / TextSummary -> smartest healthy reasoning brain (codex_cli -> claude_cli -> smart non-Gemini API -> Gemini REST)
+            if (strategy == StrategyHybridFastDeep)
+            {
+                return TryGenerateHybridFastDeepTurn(
+                    settings,
+                    systemPrompt,
+                    geminiContents,
+                    geminiTools,
+                    workload,
+                    includeGeminiKeys,
+                    effectiveTimeout,
+                    allowFastGeminiDefer,
+                    totalSw,
+                    cancel,
+                    out usedProviderAndModel,
+                    out elapsedMs,
+                    out httpStatus,
+                    out errorDetail,
+                    out deferredToFastGemini);
+            }
+
             // 1. If user explicitly selected a local CLI subscription bridge, invoke it FIRST
             //    (with 0ms circuit-breaker bypass; RC-3 unified priority prefers fast healthy API keys
             //     in Step 2 / Gemini REST before falling back to a secondary CLI bridge in Step 3)
@@ -620,56 +688,71 @@ namespace DeskDiveTray
                         continue;
                     }
 
-                    string modelOverride = ResolveEffectiveModelOverride(entry, settings, workload);
-                    string model = SelectSmartModelForProvider(prov, entry.DetectedTier, workload, modelOverride);
-
-                    if (!string.IsNullOrEmpty(entry.Id) && ProviderVault.IsKeyModelOnCooldown(entry.Id, model))
+                    List<string> candidateModels = ResolveCandidateModelsForApiEntry(entry, prov, settings, workload);
+                    for (int m = 0; m < candidateModels.Count; m++)
                     {
-                        continue;
-                    }
+                        if (cancel.IsCancellationRequested)
+                        {
+                            totalSw.Stop();
+                            elapsedMs = totalSw.ElapsedMilliseconds;
+                            errorDetail = "cancelled";
+                            return null;
+                        }
 
-                    int attemptStatus = 0;
-                    string attemptErr = string.Empty;
-                    string servedLabel = prov + ":" + model;
-                    Dictionary<string, object> canonical = ExecuteApiProviderTurn(
-                        entry,
-                        prov,
-                        model,
-                        systemPrompt,
-                        geminiContents,
-                        geminiTools,
-                        workload,
-                        effectiveTimeout,
-                        cancel,
-                        out servedLabel,
-                        out attemptStatus,
-                        out attemptErr);
+                        string model = candidateModels[m];
+                        if (!string.IsNullOrEmpty(entry.Id) && ProviderVault.IsKeyModelOnCooldown(entry.Id, model))
+                        {
+                            continue;
+                        }
 
-                    if (canonical != null)
-                    {
-                        totalSw.Stop();
-                        usedProviderAndModel = servedLabel;
-                        elapsedMs = totalSw.ElapsedMilliseconds;
-                        httpStatus = attemptStatus > 0 ? attemptStatus : 200;
-                        errorDetail = string.Empty;
+                        int attemptStatus = 0;
+                        string attemptErr = string.Empty;
+                        string servedLabel = prov + ":" + model;
+                        Dictionary<string, object> canonical = ExecuteApiProviderTurn(
+                            entry,
+                            prov,
+                            model,
+                            systemPrompt,
+                            geminiContents,
+                            geminiTools,
+                            workload,
+                            effectiveTimeout,
+                            cancel,
+                            out servedLabel,
+                            out attemptStatus,
+                            out attemptErr);
+
+                        if (canonical != null)
+                        {
+                            totalSw.Stop();
+                            usedProviderAndModel = servedLabel;
+                            elapsedMs = totalSw.ElapsedMilliseconds;
+                            httpStatus = attemptStatus > 0 ? attemptStatus : 200;
+                            errorDetail = string.Empty;
+                            TrayLogger.Log(string.Format(
+                                CultureInfo.InvariantCulture,
+                                "ROUTER_OK brain={0} ms={1}",
+                                servedLabel,
+                                elapsedMs));
+                            return canonical;
+                        }
+
+                        if (attemptStatus > 0) lastHttp = attemptStatus;
+                        if (!string.IsNullOrEmpty(attemptErr)) lastErr = attemptErr;
+
                         TrayLogger.Log(string.Format(
                             CultureInfo.InvariantCulture,
-                            "ROUTER_OK brain={0} ms={1}",
-                            servedLabel,
-                            elapsedMs));
-                        return canonical;
+                            "ROUTER_FAILOVER provider={0} model={1} http={2} err={3}",
+                            prov,
+                            model,
+                            attemptStatus,
+                            SecurityPolicy.ScrubSecretsForLog(TrimForLog(attemptErr, 160))));
+
+                        if (attemptStatus == 401 || attemptStatus == 403)
+                        {
+                            break;
+                        }
                     }
-
-                    if (attemptStatus > 0) lastHttp = attemptStatus;
-                    if (!string.IsNullOrEmpty(attemptErr)) lastErr = attemptErr;
-
-                    TrayLogger.Log(string.Format(
-                        CultureInfo.InvariantCulture,
-                        "ROUTER_FAILOVER provider={0} model={1} http={2} err={3}",
-                        prov,
-                        model,
-                        attemptStatus,
-                        SecurityPolicy.ScrubSecretsForLog(TrimForLog(attemptErr, 160))));
                 }
             }
 
@@ -803,6 +886,1385 @@ namespace DeskDiveTray
                 ? "cancelled"
                 : (string.IsNullOrEmpty(lastErr) ? "no_healthy_ai_provider" : SecurityPolicy.ScrubSecretsForLog(lastErr));
             return null;
+        }
+
+        private static Dictionary<string, object> TryGenerateHybridFastDeepTurn(
+            UserSettings settings,
+            string systemPrompt,
+            List<object> geminiContents,
+            List<object> geminiTools,
+            AiWorkload workload,
+            bool includeGeminiKeys,
+            int effectiveTimeout,
+            bool allowFastGeminiDefer,
+            Stopwatch totalSw,
+            CancellationToken cancel,
+            out string usedProviderAndModel,
+            out long elapsedMs,
+            out int httpStatus,
+            out string errorDetail,
+            out bool deferredToFastGemini)
+        {
+            usedProviderAndModel = string.Empty;
+            elapsedMs = 0;
+            httpStatus = 0;
+            errorDetail = string.Empty;
+            deferredToFastGemini = false;
+
+            bool claudeCliEnabled = settings == null || settings.EnableClaudeCliBridge;
+            bool codexCliEnabled = settings == null || settings.EnableCodexCliBridge;
+            string lastErr = string.Empty;
+            int lastHttp = 0;
+
+            if (workload == AiWorkload.VoiceFastAction)
+            {
+                // 1. 0ms handoff to GeminiClient fast chain (gemini-3-flash-preview / 3.1-flash-lite) when Gemini is top healthy key
+                if (!includeGeminiKeys && allowFastGeminiDefer && IsGeminiTopHealthyFallbackKey())
+                {
+                    deferredToFastGemini = true;
+                    totalSw.Stop();
+                    elapsedMs = totalSw.ElapsedMilliseconds;
+                    errorDetail = "hybrid_deferred_to_fast_gemini";
+                    TrayLogger.Log(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "ROUTER_HYBRID_DEFER_FAST_GEMINI workload=VoiceFastAction ms={0}",
+                        elapsedMs));
+                    return null;
+                }
+
+                // 2. Try fastest healthy API keys (non-Gemini mini/haiku/openrouter, or Gemini too when includeGeminiKeys==true)
+                string apiModel;
+                int apiHttp;
+                string apiErr;
+                Dictionary<string, object> apiResp = TryOrderedApiKeysForHybrid(
+                    settings,
+                    systemPrompt,
+                    geminiContents,
+                    geminiTools,
+                    workload,
+                    includeGeminiKeys,
+                    effectiveTimeout,
+                    cancel,
+                    out apiModel,
+                    out apiHttp,
+                    out apiErr);
+                if (apiResp != null)
+                {
+                    totalSw.Stop();
+                    usedProviderAndModel = apiModel;
+                    elapsedMs = totalSw.ElapsedMilliseconds;
+                    httpStatus = apiHttp > 0 ? apiHttp : 200;
+                    errorDetail = string.Empty;
+                    return apiResp;
+                }
+                if (cancel.IsCancellationRequested)
+                {
+                    totalSw.Stop();
+                    elapsedMs = totalSw.ElapsedMilliseconds;
+                    errorDetail = "cancelled";
+                    return null;
+                }
+                if (apiHttp > 0) lastHttp = apiHttp;
+                if (!string.IsNullOrEmpty(apiErr)) lastErr = apiErr;
+
+                // 2b. If a higher-priority non-Gemini key failed and a healthy Gemini key is still ready, defer to fast Gemini before CLIs
+                if (!includeGeminiKeys && allowFastGeminiDefer && HasHealthyGeminiApiKeyAvailable())
+                {
+                    deferredToFastGemini = true;
+                    totalSw.Stop();
+                    elapsedMs = totalSw.ElapsedMilliseconds;
+                    httpStatus = lastHttp;
+                    errorDetail = string.IsNullOrEmpty(lastErr)
+                        ? "hybrid_deferred_to_fast_gemini"
+                        : SecurityPolicy.ScrubSecretsForLog(lastErr);
+                    TrayLogger.Log(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "ROUTER_HYBRID_DEFER_FAST_GEMINI workload=VoiceFastAction after_api_fail=1 ms={0}",
+                        elapsedMs));
+                    return null;
+                }
+
+                // 3. Fallback / Step 3 rescue: warm healthy codex_cli -> claude_cli
+                Dictionary<string, object> fastCliResp = TryHybridCliPair(
+                    settings,
+                    systemPrompt,
+                    geminiContents,
+                    geminiTools,
+                    AiWorkload.VoiceFastAction,
+                    codexCliEnabled,
+                    claudeCliEnabled,
+                    effectiveTimeout,
+                    totalSw,
+                    cancel,
+                    out usedProviderAndModel,
+                    out elapsedMs,
+                    ref lastErr);
+                if (fastCliResp != null)
+                {
+                    httpStatus = 200;
+                    errorDetail = string.Empty;
+                    return fastCliResp;
+                }
+
+                totalSw.Stop();
+                elapsedMs = totalSw.ElapsedMilliseconds;
+                httpStatus = lastHttp;
+                errorDetail = cancel.IsCancellationRequested
+                    ? "cancelled"
+                    : (string.IsNullOrEmpty(lastErr) ? "no_healthy_ai_provider" : SecurityPolicy.ScrubSecretsForLog(lastErr));
+                return null;
+            }
+
+            // DeepVisionGround / TextSummary: smartest healthy reasoning path
+            // 1. Healthy un-cooled codex_cli -> 2. Healthy un-cooled claude_cli
+            Dictionary<string, object> deepCliResp = TryHybridCliPair(
+                settings,
+                systemPrompt,
+                geminiContents,
+                geminiTools,
+                workload,
+                codexCliEnabled,
+                claudeCliEnabled,
+                effectiveTimeout,
+                totalSw,
+                cancel,
+                out usedProviderAndModel,
+                out elapsedMs,
+                ref lastErr);
+            if (deepCliResp != null)
+            {
+                httpStatus = 200;
+                errorDetail = string.Empty;
+                return deepCliResp;
+            }
+            if (cancel.IsCancellationRequested)
+            {
+                totalSw.Stop();
+                elapsedMs = totalSw.ElapsedMilliseconds;
+                errorDetail = "cancelled";
+                return null;
+            }
+
+            // 3. Healthy smart API keys (non-Gemini when called from GeminiClient; Gemini too if includeGeminiKeys==true)
+            string smartApiModel;
+            int smartApiHttp;
+            string smartApiErr;
+            Dictionary<string, object> smartApiResp = TryOrderedApiKeysForHybrid(
+                settings,
+                systemPrompt,
+                geminiContents,
+                geminiTools,
+                workload,
+                includeGeminiKeys,
+                effectiveTimeout,
+                cancel,
+                out smartApiModel,
+                out smartApiHttp,
+                out smartApiErr);
+            if (smartApiResp != null)
+            {
+                totalSw.Stop();
+                usedProviderAndModel = smartApiModel;
+                elapsedMs = totalSw.ElapsedMilliseconds;
+                httpStatus = smartApiHttp > 0 ? smartApiHttp : 200;
+                errorDetail = string.Empty;
+                return smartApiResp;
+            }
+            if (smartApiHttp > 0) lastHttp = smartApiHttp;
+            if (!string.IsNullOrEmpty(smartApiErr)) lastErr = smartApiErr;
+
+            // 4. Caller (GeminiClient) falls back directly to Gemini REST (gemini-3-flash-preview MEDIUM);
+            //    keep deferredToFastGemini=false so Step 3 never double-retries CLIs/non-Gemini APIs.
+            totalSw.Stop();
+            elapsedMs = totalSw.ElapsedMilliseconds;
+            httpStatus = lastHttp;
+            errorDetail = cancel.IsCancellationRequested
+                ? "cancelled"
+                : (string.IsNullOrEmpty(lastErr) ? "hybrid_deep_fallback_gemini" : SecurityPolicy.ScrubSecretsForLog(lastErr));
+            return null;
+        }
+
+        private static Dictionary<string, object> TryHybridCliPair(
+            UserSettings settings,
+            string systemPrompt,
+            List<object> geminiContents,
+            List<object> geminiTools,
+            AiWorkload workload,
+            bool codexCliEnabled,
+            bool claudeCliEnabled,
+            int effectiveTimeout,
+            Stopwatch totalSw,
+            CancellationToken cancel,
+            out string usedProviderAndModel,
+            out long elapsedMs,
+            ref string lastErr)
+        {
+            usedProviderAndModel = string.Empty;
+            elapsedMs = 0;
+
+            string[] bridges = new string[] { CliBridgeProvider.BridgeCodex, CliBridgeProvider.BridgeClaude };
+            bool[] enabledFlags = new bool[] { codexCliEnabled, claudeCliEnabled };
+
+            for (int i = 0; i < bridges.Length; i++)
+            {
+                if (cancel.IsCancellationRequested) return null;
+                if (!enabledFlags[i]) continue;
+
+                string bridge = bridges[i];
+                string skipErr;
+                if (IsCliBridgeCircuitTrippedAndLogSkip(bridge, out skipErr))
+                {
+                    if (string.IsNullOrEmpty(lastErr)) lastErr = skipErr;
+                    continue;
+                }
+
+                CliBridgeStatus st = CliBridgeProvider.GetCachedOrProbeStatus(bridge, true);
+                if (st == null || !st.Installed || !st.LoggedIn)
+                {
+                    continue;
+                }
+
+                string cliModel;
+                string cliErr;
+                Dictionary<string, object> cliResp = TryRunCliBridge(
+                    bridge,
+                    settings,
+                    systemPrompt,
+                    geminiContents,
+                    geminiTools,
+                    workload,
+                    effectiveTimeout,
+                    cancel,
+                    out cliModel,
+                    out cliErr);
+                if (cliResp != null)
+                {
+                    totalSw.Stop();
+                    usedProviderAndModel = cliModel;
+                    elapsedMs = totalSw.ElapsedMilliseconds;
+                    TrayLogger.Log(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "ROUTER_HYBRID_OK workload={0} brain={1} ms={2}",
+                        workload,
+                        string.IsNullOrEmpty(cliModel) ? bridge : cliModel,
+                        elapsedMs));
+                    return cliResp;
+                }
+                if (cancel.IsCancellationRequested) return null;
+                if (!string.IsNullOrEmpty(cliErr)) lastErr = cliErr;
+            }
+
+            return null;
+        }
+
+        private static Dictionary<string, object> TryOrderedApiKeysForHybrid(
+            UserSettings settings,
+            string systemPrompt,
+            List<object> geminiContents,
+            List<object> geminiTools,
+            AiWorkload workload,
+            bool includeGeminiKeys,
+            int effectiveTimeout,
+            CancellationToken cancel,
+            out string usedProviderAndModel,
+            out int lastHttp,
+            out string lastErr)
+        {
+            usedProviderAndModel = string.Empty;
+            lastHttp = 0;
+            lastErr = string.Empty;
+
+            List<ProviderKeyEntry> candidates = ProviderVault.GetAllActiveHealthyKeysOrdered(string.Empty, string.Empty);
+            if (candidates == null || candidates.Count == 0)
+            {
+                return null;
+            }
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                if (cancel.IsCancellationRequested)
+                {
+                    lastErr = "cancelled";
+                    return null;
+                }
+
+                ProviderKeyEntry entry = candidates[i];
+                if (entry == null || !entry.Enabled) continue;
+
+                string prov = (entry.Provider ?? string.Empty).Trim().ToLowerInvariant();
+                if (!includeGeminiKeys && prov == ProviderVault.ProviderGemini)
+                {
+                    continue;
+                }
+
+                List<string> candidateModels = ResolveCandidateModelsForApiEntry(entry, prov, settings, workload);
+                for (int m = 0; m < candidateModels.Count; m++)
+                {
+                    if (cancel.IsCancellationRequested)
+                    {
+                        lastErr = "cancelled";
+                        return null;
+                    }
+
+                    string model = candidateModels[m];
+                    if (!string.IsNullOrEmpty(entry.Id) && ProviderVault.IsKeyModelOnCooldown(entry.Id, model))
+                    {
+                        continue;
+                    }
+
+                    int attemptStatus = 0;
+                    string attemptErr = string.Empty;
+                    string servedLabel = prov + ":" + model;
+                    Dictionary<string, object> canonical = ExecuteApiProviderTurn(
+                        entry,
+                        prov,
+                        model,
+                        systemPrompt,
+                        geminiContents,
+                        geminiTools,
+                        workload,
+                        effectiveTimeout,
+                        cancel,
+                        out servedLabel,
+                        out attemptStatus,
+                        out attemptErr);
+
+                    if (canonical != null)
+                    {
+                        usedProviderAndModel = servedLabel;
+                        lastHttp = attemptStatus > 0 ? attemptStatus : 200;
+                        lastErr = string.Empty;
+                        TrayLogger.Log(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "ROUTER_HYBRID_API_OK workload={0} brain={1}",
+                            workload,
+                            servedLabel));
+                        return canonical;
+                    }
+
+                    if (attemptStatus > 0) lastHttp = attemptStatus;
+                    if (!string.IsNullOrEmpty(attemptErr)) lastErr = attemptErr;
+
+                    TrayLogger.Log(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "ROUTER_FAILOVER provider={0} model={1} http={2} err={3}",
+                        prov,
+                        model,
+                        attemptStatus,
+                        SecurityPolicy.ScrubSecretsForLog(TrimForLog(attemptErr, 160))));
+
+                    if (attemptStatus == 401 || attemptStatus == 403)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        internal static List<string> ResolveCandidateModelsForApiEntry(
+            ProviderKeyEntry entry,
+            string normalizedProvider,
+            UserSettings settings,
+            AiWorkload workload)
+        {
+            var models = new List<string>(3);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            string modelOverride = ResolveEffectiveModelOverride(entry, settings, workload);
+            string primary = SelectSmartModelForProvider(normalizedProvider, entry.DetectedTier, workload, modelOverride);
+            if (!string.IsNullOrWhiteSpace(primary) && seen.Add(primary))
+            {
+                models.Add(primary);
+            }
+
+            if (normalizedProvider == ProviderVault.ProviderGemini)
+            {
+                string[] chain = new string[]
+                {
+                    "gemini-3-flash-preview",
+                    "gemini-3.1-flash-lite",
+                    "gemini-3.5-flash-lite"
+                };
+                for (int i = 0; i < chain.Length; i++)
+                {
+                    if (seen.Add(chain[i]))
+                    {
+                        models.Add(chain[i]);
+                    }
+                }
+            }
+
+            return models;
+        }
+
+        // Skydive v14 text-only JSON utility completion across ALL healthy providers
+        // (Codex CLI, Claude CLI, Gemini REST via GeminiClient.GenerateUtilityJsonText, OpenAI, Anthropic, OpenRouter, Ollama/Custom).
+        public static string TryGenerateTextJsonForUtility(
+            UserSettings settings,
+            string systemPrompt,
+            string userPrompt,
+            int timeoutMs,
+            CancellationToken cancel,
+            out string usedModel,
+            out string errorDetail)
+        {
+            usedModel = string.Empty;
+            errorDetail = string.Empty;
+
+            if (cancel.IsCancellationRequested)
+            {
+                errorDetail = "cancelled";
+                return string.Empty;
+            }
+            if (string.IsNullOrWhiteSpace(userPrompt))
+            {
+                errorDetail = "empty_prompt";
+                return string.Empty;
+            }
+
+            int totalBudgetMs = timeoutMs > 0 ? timeoutMs : 25000;
+            var sw = Stopwatch.StartNew();
+
+            string strategy = NormalizeStrategy(settings != null ? settings.ActiveProviderStrategy : "auto");
+            bool claudeCliEnabled = settings == null || settings.EnableClaudeCliBridge;
+            bool codexCliEnabled = settings == null || settings.EnableCodexCliBridge;
+            bool triedCodex = false;
+            bool triedClaude = false;
+            bool triedGemini = false;
+            string lastErr = string.Empty;
+
+            bool preferCliFirst =
+                strategy == StrategyHybridFastDeep ||
+                strategy == CliBridgeProvider.BridgeCodex ||
+                strategy == CliBridgeProvider.BridgeClaude;
+            bool hasApiFallback = HasHealthyGeminiApiKeyAvailable() || HasAnyHealthyNonGeminiApiKey();
+
+            // 1. CLI-first path for hybrid_fast_deep / codex_cli / claude_cli
+            if (preferCliFirst)
+            {
+                string[] cliOrder = (strategy == CliBridgeProvider.BridgeClaude)
+                    ? new string[] { CliBridgeProvider.BridgeClaude, CliBridgeProvider.BridgeCodex }
+                    : new string[] { CliBridgeProvider.BridgeCodex, CliBridgeProvider.BridgeClaude };
+
+                for (int i = 0; i < cliOrder.Length; i++)
+                {
+                    if (cancel.IsCancellationRequested)
+                    {
+                        errorDetail = "cancelled";
+                        return string.Empty;
+                    }
+
+                    string bridge = cliOrder[i];
+                    bool isCodex = string.Equals(bridge, CliBridgeProvider.BridgeCodex, StringComparison.OrdinalIgnoreCase);
+                    if (isCodex)
+                    {
+                        if (!codexCliEnabled || triedCodex) continue;
+                        triedCodex = true;
+                    }
+                    else
+                    {
+                        if (!claudeCliEnabled || triedClaude) continue;
+                        triedClaude = true;
+                    }
+
+                    int rem = totalBudgetMs - (int)sw.ElapsedMilliseconds;
+                    if (rem < 2000) break;
+
+                    // LC-R3-01: Reserve explicit headroom for API fallback (Gemini REST) so dual-CLI stalls cannot starve it
+                    int apiReserveMs = hasApiFallback ? Math.Min(12000, totalBudgetMs / 3) : 0;
+                    int cliBudgetLeft = rem - apiReserveMs;
+                    if (hasApiFallback && cliBudgetLeft < 3500)
+                    {
+                        break;
+                    }
+
+                    bool hasFallbackLeft = hasApiFallback || (i + 1 < cliOrder.Length);
+                    int stepTimeout = hasFallbackLeft
+                        ? Math.Min(Math.Max(3500, cliBudgetLeft), Math.Min(12000, Math.Max(8000, totalBudgetMs / 2)))
+                        : rem;
+
+                    string cliModel;
+                    string cliErr;
+                    string cliJson = TryRunCliUtilityJson(
+                        bridge,
+                        settings,
+                        systemPrompt,
+                        userPrompt,
+                        stepTimeout,
+                        cancel,
+                        out cliModel,
+                        out cliErr);
+                    if (!string.IsNullOrEmpty(cliJson))
+                    {
+                        sw.Stop();
+                        usedModel = cliModel;
+                        errorDetail = string.Empty;
+                        TrayLogger.Log(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "UTILITY_ROUTER_OK brain={0} ms={1} chars={2}",
+                            usedModel,
+                            sw.ElapsedMilliseconds,
+                            cliJson.Length));
+                        return cliJson;
+                    }
+                    if (!string.IsNullOrEmpty(cliErr)) lastErr = cliErr;
+                }
+            }
+
+            // 2. API providers path (Gemini REST + OpenAI / Anthropic / OpenRouter / Custom / Ollama)
+            if (!cancel.IsCancellationRequested && strategy == ProviderVault.ProviderGemini && !triedGemini)
+            {
+                triedGemini = true;
+                int remGem = totalBudgetMs - (int)sw.ElapsedMilliseconds;
+                if (remGem >= 1500)
+                {
+                    string gemModel;
+                    string gemErr;
+                    string gemJson = TryRunGeminiUtilityJson(systemPrompt, userPrompt, remGem, cancel, out gemModel, out gemErr);
+                    if (!string.IsNullOrEmpty(gemJson))
+                    {
+                        sw.Stop();
+                        usedModel = gemModel;
+                        errorDetail = string.Empty;
+                        TrayLogger.Log(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "UTILITY_ROUTER_OK brain={0} ms={1} chars={2}",
+                            usedModel,
+                            sw.ElapsedMilliseconds,
+                            gemJson.Length));
+                        return gemJson;
+                    }
+                    if (!string.IsNullOrEmpty(gemErr)) lastErr = gemErr;
+                }
+            }
+
+            string preferredApi = IsApiProviderName(strategy) ? strategy : string.Empty;
+            List<ProviderKeyEntry> apiKeys = ProviderVault.GetAllActiveHealthyKeysOrdered(preferredApi, string.Empty);
+            if (apiKeys != null)
+            {
+                for (int i = 0; i < apiKeys.Count; i++)
+                {
+                    if (cancel.IsCancellationRequested)
+                    {
+                        errorDetail = "cancelled";
+                        return string.Empty;
+                    }
+
+                    int remApi = totalBudgetMs - (int)sw.ElapsedMilliseconds;
+                    if (remApi < 1500) break;
+
+                    ProviderKeyEntry entry = apiKeys[i];
+                    if (entry == null || !entry.Enabled) continue;
+
+                    string prov = (entry.Provider ?? string.Empty).Trim().ToLowerInvariant();
+                    if (prov == ProviderVault.ProviderGemini)
+                    {
+                        if (triedGemini) continue;
+                        triedGemini = true;
+
+                        string gemModel;
+                        string gemErr;
+                        string gemJson = TryRunGeminiUtilityJson(systemPrompt, userPrompt, remApi, cancel, out gemModel, out gemErr);
+                        if (!string.IsNullOrEmpty(gemJson))
+                        {
+                            sw.Stop();
+                            usedModel = gemModel;
+                            errorDetail = string.Empty;
+                            TrayLogger.Log(string.Format(
+                                CultureInfo.InvariantCulture,
+                                "UTILITY_ROUTER_OK brain={0} ms={1} chars={2}",
+                                usedModel,
+                                sw.ElapsedMilliseconds,
+                                gemJson.Length));
+                            return gemJson;
+                        }
+                        if (!string.IsNullOrEmpty(gemErr)) lastErr = gemErr;
+                        continue;
+                    }
+
+                    string modelOverride = ResolveEffectiveModelOverride(entry, settings, AiWorkload.TextSummary);
+                    string model = SelectSmartModelForProvider(prov, entry.DetectedTier, AiWorkload.TextSummary, modelOverride);
+                    if (!string.IsNullOrEmpty(entry.Id) && ProviderVault.IsKeyModelOnCooldown(entry.Id, model))
+                    {
+                        continue;
+                    }
+
+                    string apiModel;
+                    string apiErr;
+                    string apiJson = TryRunNonGeminiApiUtilityJson(
+                        entry,
+                        prov,
+                        model,
+                        systemPrompt,
+                        userPrompt,
+                        remApi,
+                        cancel,
+                        out apiModel,
+                        out apiErr);
+                    if (!string.IsNullOrEmpty(apiJson))
+                    {
+                        sw.Stop();
+                        usedModel = apiModel;
+                        errorDetail = string.Empty;
+                        TrayLogger.Log(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "UTILITY_ROUTER_OK brain={0} ms={1} chars={2}",
+                            usedModel,
+                            sw.ElapsedMilliseconds,
+                            apiJson.Length));
+                        return apiJson;
+                    }
+                    if (!string.IsNullOrEmpty(apiErr)) lastErr = apiErr;
+                }
+            }
+
+            // 2b. Legacy/env Gemini key fallback if vault had no Gemini entries
+            if (!triedGemini && !cancel.IsCancellationRequested)
+            {
+                triedGemini = true;
+                int remGemLegacy = totalBudgetMs - (int)sw.ElapsedMilliseconds;
+                if (remGemLegacy >= 1500)
+                {
+                    string gemModel;
+                    string gemErr;
+                    string gemJson = TryRunGeminiUtilityJson(systemPrompt, userPrompt, remGemLegacy, cancel, out gemModel, out gemErr);
+                    if (!string.IsNullOrEmpty(gemJson))
+                    {
+                        sw.Stop();
+                        usedModel = gemModel;
+                        errorDetail = string.Empty;
+                        TrayLogger.Log(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "UTILITY_ROUTER_OK brain={0} ms={1} chars={2}",
+                            usedModel,
+                            sw.ElapsedMilliseconds,
+                            gemJson.Length));
+                        return gemJson;
+                    }
+                    if (!string.IsNullOrEmpty(gemErr)) lastErr = gemErr;
+                }
+            }
+
+            // 3. CLI fallback for auto / API strategies (codex_cli -> claude_cli)
+            string[] fallbackClis = new string[] { CliBridgeProvider.BridgeCodex, CliBridgeProvider.BridgeClaude };
+            for (int i = 0; i < fallbackClis.Length; i++)
+            {
+                if (cancel.IsCancellationRequested)
+                {
+                    errorDetail = "cancelled";
+                    return string.Empty;
+                }
+
+                string bridge = fallbackClis[i];
+                bool isCodex = string.Equals(bridge, CliBridgeProvider.BridgeCodex, StringComparison.OrdinalIgnoreCase);
+                if (isCodex)
+                {
+                    if (!codexCliEnabled || triedCodex) continue;
+                    triedCodex = true;
+                }
+                else
+                {
+                    if (!claudeCliEnabled || triedClaude) continue;
+                    triedClaude = true;
+                }
+
+                int remCli = totalBudgetMs - (int)sw.ElapsedMilliseconds;
+                if (remCli < 2000) break;
+
+                string cliModel;
+                string cliErr;
+                string cliJson = TryRunCliUtilityJson(
+                    bridge,
+                    settings,
+                    systemPrompt,
+                    userPrompt,
+                    remCli,
+                    cancel,
+                    out cliModel,
+                    out cliErr);
+                if (!string.IsNullOrEmpty(cliJson))
+                {
+                    sw.Stop();
+                    usedModel = cliModel;
+                    errorDetail = string.Empty;
+                    TrayLogger.Log(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "UTILITY_ROUTER_OK brain={0} ms={1} chars={2}",
+                        usedModel,
+                        sw.ElapsedMilliseconds,
+                        cliJson.Length));
+                    return cliJson;
+                }
+                if (!string.IsNullOrEmpty(cliErr)) lastErr = cliErr;
+            }
+
+            sw.Stop();
+            errorDetail = cancel.IsCancellationRequested
+                ? "cancelled"
+                : (string.IsNullOrEmpty(lastErr) ? "no_healthy_ai_provider" : SecurityPolicy.ScrubSecretsForLog(lastErr));
+            return string.Empty;
+        }
+
+        private static string TryRunCliUtilityJson(
+            string bridgeName,
+            UserSettings settings,
+            string systemPrompt,
+            string userPrompt,
+            int timeoutMs,
+            CancellationToken cancel,
+            out string usedModel,
+            out string errorDetail)
+        {
+            usedModel = string.Empty;
+            errorDetail = string.Empty;
+
+            string skipErr;
+            if (IsCliBridgeCircuitTrippedAndLogSkip(bridgeName, out skipErr))
+            {
+                errorDetail = skipErr;
+                return string.Empty;
+            }
+
+            CliBridgeStatus st = CliBridgeProvider.GetCachedOrProbeStatus(bridgeName, true);
+            if (st == null || !st.Installed || !st.LoggedIn)
+            {
+                errorDetail = bridgeName + "_not_ready";
+                return string.Empty;
+            }
+
+            string rawModel;
+            string cliErr;
+            string rawText = CliBridgeProvider.TryExecuteUtilityTextTurn(
+                bridgeName,
+                settings,
+                systemPrompt,
+                userPrompt,
+                timeoutMs,
+                cancel,
+                out rawModel,
+                out cliErr);
+            if (string.IsNullOrWhiteSpace(rawText))
+            {
+                errorDetail = string.IsNullOrEmpty(cliErr) ? (bridgeName + "_empty_utility_response") : cliErr;
+                return string.Empty;
+            }
+
+            string normalized = NormalizeUtilityJsonOutput(rawText);
+            if (string.IsNullOrEmpty(normalized))
+            {
+                errorDetail = bridgeName + "_invalid_utility_json";
+                return string.Empty;
+            }
+
+            usedModel = string.IsNullOrEmpty(rawModel) ? bridgeName : rawModel;
+            errorDetail = string.Empty;
+            return normalized;
+        }
+
+        private static string TryRunGeminiUtilityJson(
+            string systemPrompt,
+            string userPrompt,
+            int timeoutMs,
+            CancellationToken cancel,
+            out string usedModel,
+            out string errorDetail)
+        {
+            usedModel = string.Empty;
+            errorDetail = string.Empty;
+
+            string gemModel;
+            string gemErr;
+            string rawText = GeminiClient.GenerateUtilityJsonText(
+                systemPrompt,
+                userPrompt,
+                timeoutMs,
+                cancel,
+                out gemModel,
+                out gemErr);
+            if (string.IsNullOrWhiteSpace(rawText))
+            {
+                errorDetail = string.IsNullOrEmpty(gemErr) ? "gemini_empty_utility_response" : gemErr;
+                return string.Empty;
+            }
+
+            string normalized = NormalizeUtilityJsonOutput(rawText);
+            if (string.IsNullOrEmpty(normalized))
+            {
+                errorDetail = "gemini_invalid_utility_json";
+                return string.Empty;
+            }
+
+            usedModel = string.IsNullOrEmpty(gemModel) ? "gemini:gemini-3-flash-preview" : gemModel;
+            errorDetail = string.Empty;
+            return normalized;
+        }
+
+        private static string TryRunNonGeminiApiUtilityJson(
+            ProviderKeyEntry entry,
+            string provider,
+            string model,
+            string systemPrompt,
+            string userPrompt,
+            int timeoutMs,
+            CancellationToken cancel,
+            out string servedLabel,
+            out string errorDetail)
+        {
+            servedLabel = provider + ":" + model;
+            errorDetail = string.Empty;
+
+            if (provider == ProviderVault.ProviderOpenAi)
+            {
+                return ExecuteOpenAiUtilityJson(entry, model, systemPrompt, userPrompt, timeoutMs, cancel, out servedLabel, out errorDetail);
+            }
+            if (provider == ProviderVault.ProviderAnthropic)
+            {
+                return ExecuteAnthropicUtilityJson(entry, model, systemPrompt, userPrompt, timeoutMs, cancel, out servedLabel, out errorDetail);
+            }
+            if (provider == ProviderVault.ProviderOpenRouter)
+            {
+                return ExecuteOpenRouterUtilityJson(entry, model, systemPrompt, userPrompt, timeoutMs, cancel, out servedLabel, out errorDetail);
+            }
+            if (provider == ProviderVault.ProviderCustom)
+            {
+                return ExecuteCustomUtilityJson(entry, model, systemPrompt, userPrompt, timeoutMs, cancel, out servedLabel, out errorDetail);
+            }
+
+            errorDetail = "unsupported_utility_provider_" + provider;
+            return string.Empty;
+        }
+
+        private static string ExecuteOpenAiUtilityJson(
+            ProviderKeyEntry entry,
+            string model,
+            string systemPrompt,
+            string userPrompt,
+            int timeoutMs,
+            CancellationToken cancel,
+            out string servedLabel,
+            out string errorDetail)
+        {
+            servedLabel = "openai:" + model;
+            errorDetail = string.Empty;
+
+            if (string.IsNullOrWhiteSpace(entry.ApiKey))
+            {
+                errorDetail = "openai_key_empty";
+                return string.Empty;
+            }
+
+            string baseUrl = StripChatCompletionsSuffix(NormalizeBaseUrl(entry.BaseUrl, OpenAiDefaultBaseUrl));
+            bool useResponsesApi = IsOpenAiReasoningResponsesModel(model);
+            string fullUrl = useResponsesApi ? (baseUrl + "/responses") : (baseUrl + "/chat/completions");
+
+            Uri uri;
+            if (!TryBuildUri(fullUrl, out uri) ||
+                !SecurityPolicy.IsAllowedAiEndpointUri(uri, entry.AllowLocalLoopback))
+            {
+                errorDetail = "blocked_openai_uri";
+                return string.Empty;
+            }
+
+            var bodyObj = new Dictionary<string, object>(8, StringComparer.Ordinal);
+            bodyObj["model"] = model;
+
+            if (useResponsesApi)
+            {
+                bodyObj["store"] = false;
+                if (!string.IsNullOrWhiteSpace(systemPrompt))
+                {
+                    bodyObj["instructions"] = systemPrompt;
+                }
+                var contentPart = new Dictionary<string, object>(2, StringComparer.Ordinal);
+                contentPart["type"] = "input_text";
+                contentPart["text"] = userPrompt;
+                var userItem = new Dictionary<string, object>(2, StringComparer.Ordinal);
+                userItem["role"] = "user";
+                userItem["content"] = new List<object> { contentPart };
+                bodyObj["input"] = new List<object> { userItem };
+
+                var fmt = new Dictionary<string, object>(1, StringComparer.Ordinal);
+                fmt["type"] = "json_object";
+                var textCfg = new Dictionary<string, object>(1, StringComparer.Ordinal);
+                textCfg["format"] = fmt;
+                bodyObj["text"] = textCfg;
+                bodyObj["max_output_tokens"] = 4096;
+            }
+            else
+            {
+                bodyObj["messages"] = BuildTextOnlyOpenAiMessages(systemPrompt, userPrompt);
+                var respFmt = new Dictionary<string, object>(1, StringComparer.Ordinal);
+                respFmt["type"] = "json_object";
+                bodyObj["response_format"] = respFmt;
+                bodyObj["temperature"] = 0.1;
+                bodyObj["max_completion_tokens"] = 4096;
+            }
+
+            byte[] payloadBytes = Utf8NoBom.GetBytes(SchemaTranslator.SerializeJson(bodyObj));
+            var headers = new Dictionary<string, string>(1, StringComparer.OrdinalIgnoreCase);
+            headers["Authorization"] = "Bearer " + entry.ApiKey.Trim();
+
+            HttpWireResult wire = SendHttpRequest("POST", uri, headers, payloadBytes, "application/json", entry.AllowLocalLoopback, timeoutMs, cancel);
+            if (wire.TransportOk && wire.StatusCode >= 200 && wire.StatusCode < 300)
+            {
+                Dictionary<string, object> parsed = SchemaTranslator.ParseJsonObject(wire.Body);
+                Dictionary<string, object> canonical = useResponsesApi
+                    ? SchemaTranslator.ConvertOpenAiResponsesToCanonical(parsed)
+                    : SchemaTranslator.ConvertOpenAiChatResponseToCanonical(parsed);
+                string rawText = ExtractCanonicalResponseText(canonical);
+                string normalized = NormalizeUtilityJsonOutput(rawText);
+                if (!string.IsNullOrEmpty(normalized))
+                {
+                    return normalized;
+                }
+                errorDetail = "openai_invalid_utility_json";
+                return string.Empty;
+            }
+
+            HandleHttpFailureCooldown(entry, model, wire);
+            errorDetail = FormatWireError("openai_utility", wire);
+            return string.Empty;
+        }
+
+        private static string ExecuteAnthropicUtilityJson(
+            ProviderKeyEntry entry,
+            string model,
+            string systemPrompt,
+            string userPrompt,
+            int timeoutMs,
+            CancellationToken cancel,
+            out string servedLabel,
+            out string errorDetail)
+        {
+            servedLabel = "anthropic:" + model;
+            errorDetail = string.Empty;
+
+            if (string.IsNullOrWhiteSpace(entry.ApiKey))
+            {
+                errorDetail = "anthropic_key_empty";
+                return string.Empty;
+            }
+
+            string baseUrl = NormalizeBaseUrl(entry.BaseUrl, AnthropicDefaultBaseUrl);
+            string fullUrl = baseUrl.EndsWith("/messages", StringComparison.OrdinalIgnoreCase)
+                ? baseUrl
+                : (baseUrl + "/messages");
+
+            Uri uri;
+            if (!TryBuildUri(fullUrl, out uri) ||
+                !SecurityPolicy.IsAllowedAiEndpointUri(uri, entry.AllowLocalLoopback))
+            {
+                errorDetail = "blocked_anthropic_uri";
+                return string.Empty;
+            }
+
+            var userBlock = new Dictionary<string, object>(2, StringComparer.Ordinal);
+            userBlock["type"] = "text";
+            userBlock["text"] = userPrompt;
+            var userMsg = new Dictionary<string, object>(2, StringComparer.Ordinal);
+            userMsg["role"] = "user";
+            userMsg["content"] = new List<object> { userBlock };
+
+            var bodyObj = new Dictionary<string, object>(6, StringComparer.Ordinal);
+            bodyObj["model"] = model;
+            bodyObj["max_tokens"] = 4096;
+            bodyObj["temperature"] = 0.1;
+
+            List<object> sysBlocks = SchemaTranslator.BuildAnthropicSystemBlocks(systemPrompt);
+            if (sysBlocks != null && sysBlocks.Count > 0)
+            {
+                bodyObj["system"] = sysBlocks;
+            }
+            bodyObj["messages"] = new List<object> { userMsg };
+
+            byte[] payloadBytes = Utf8NoBom.GetBytes(SchemaTranslator.SerializeJson(bodyObj));
+            var headers = new Dictionary<string, string>(2, StringComparer.OrdinalIgnoreCase);
+            headers["x-api-key"] = entry.ApiKey.Trim();
+            headers["anthropic-version"] = AnthropicApiVersion;
+
+            HttpWireResult wire = SendHttpRequest("POST", uri, headers, payloadBytes, "application/json", entry.AllowLocalLoopback, timeoutMs, cancel);
+            if (wire.TransportOk && wire.StatusCode >= 200 && wire.StatusCode < 300)
+            {
+                Dictionary<string, object> parsed = SchemaTranslator.ParseJsonObject(wire.Body);
+                Dictionary<string, object> canonical = SchemaTranslator.ConvertAnthropicResponseToCanonical(parsed);
+                string rawText = ExtractCanonicalResponseText(canonical);
+                string normalized = NormalizeUtilityJsonOutput(rawText);
+                if (!string.IsNullOrEmpty(normalized))
+                {
+                    return normalized;
+                }
+                errorDetail = "anthropic_invalid_utility_json";
+                return string.Empty;
+            }
+
+            HandleHttpFailureCooldown(entry, model, wire);
+            errorDetail = FormatWireError("anthropic_utility", wire);
+            return string.Empty;
+        }
+
+        private static string ExecuteOpenRouterUtilityJson(
+            ProviderKeyEntry entry,
+            string model,
+            string systemPrompt,
+            string userPrompt,
+            int timeoutMs,
+            CancellationToken cancel,
+            out string servedLabel,
+            out string errorDetail)
+        {
+            servedLabel = "openrouter:" + model;
+            errorDetail = string.Empty;
+
+            if (string.IsNullOrWhiteSpace(entry.ApiKey))
+            {
+                errorDetail = "openrouter_key_empty";
+                return string.Empty;
+            }
+
+            string baseUrl = StripChatCompletionsSuffix(NormalizeBaseUrl(entry.BaseUrl, OpenRouterDefaultBaseUrl));
+            Uri uri;
+            if (!TryBuildUri(baseUrl + "/chat/completions", out uri) ||
+                !SecurityPolicy.IsAllowedAiEndpointUri(uri, entry.AllowLocalLoopback))
+            {
+                errorDetail = "blocked_openrouter_uri";
+                return string.Empty;
+            }
+
+            var headers = new Dictionary<string, string>(3, StringComparer.OrdinalIgnoreCase);
+            headers["Authorization"] = "Bearer " + entry.ApiKey.Trim();
+            headers["HTTP-Referer"] = OpenRouterDefaultReferer;
+            headers["X-Title"] = "Skydive";
+
+            var sw = Stopwatch.StartNew();
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                int rem = timeoutMs - (int)sw.ElapsedMilliseconds;
+                if (rem < 1000) break;
+
+                var providerPref = new Dictionary<string, object>(2, StringComparer.Ordinal);
+                providerPref["sort"] = "throughput";
+                providerPref["allow_fallbacks"] = true;
+
+                var bodyObj = new Dictionary<string, object>(8, StringComparer.Ordinal);
+                bodyObj["model"] = model;
+                bodyObj["models"] = BuildOpenRouterModelsChain(model, AiWorkload.TextSummary);
+                bodyObj["provider"] = providerPref;
+                bodyObj["messages"] = BuildTextOnlyOpenAiMessages(systemPrompt, userPrompt);
+                bodyObj["temperature"] = 0.1;
+                bodyObj["max_tokens"] = 4096;
+                if (attempt == 0)
+                {
+                    var respFmt = new Dictionary<string, object>(1, StringComparer.Ordinal);
+                    respFmt["type"] = "json_object";
+                    bodyObj["response_format"] = respFmt;
+                }
+
+                byte[] payloadBytes = Utf8NoBom.GetBytes(SchemaTranslator.SerializeJson(bodyObj));
+                HttpWireResult wire = SendHttpRequest("POST", uri, headers, payloadBytes, "application/json", entry.AllowLocalLoopback, rem, cancel);
+                if (wire.TransportOk && wire.StatusCode >= 200 && wire.StatusCode < 300)
+                {
+                    Dictionary<string, object> parsed = SchemaTranslator.ParseJsonObject(wire.Body);
+                    Dictionary<string, object> canonical = SchemaTranslator.ConvertOpenAiChatResponseToCanonical(parsed);
+                    string rawText = ExtractCanonicalResponseText(canonical);
+                    string normalized = NormalizeUtilityJsonOutput(rawText);
+                    if (!string.IsNullOrEmpty(normalized))
+                    {
+                        string actualModel = ReadString(parsed, "model");
+                        if (!string.IsNullOrEmpty(actualModel))
+                        {
+                            servedLabel = "openrouter:" + actualModel;
+                        }
+                        return normalized;
+                    }
+                    errorDetail = "openrouter_invalid_utility_json";
+                    return string.Empty;
+                }
+
+                if (attempt == 0 && (wire.StatusCode == 400 || wire.StatusCode == 422) && !cancel.IsCancellationRequested)
+                {
+                    continue;
+                }
+
+                HandleHttpFailureCooldown(entry, model, wire);
+                errorDetail = FormatWireError("openrouter_utility", wire);
+                return string.Empty;
+            }
+
+            if (string.IsNullOrEmpty(errorDetail)) errorDetail = "openrouter_utility_failed";
+            return string.Empty;
+        }
+
+        private static string ExecuteCustomUtilityJson(
+            ProviderKeyEntry entry,
+            string model,
+            string systemPrompt,
+            string userPrompt,
+            int timeoutMs,
+            CancellationToken cancel,
+            out string servedLabel,
+            out string errorDetail)
+        {
+            servedLabel = "custom:" + model;
+            errorDetail = string.Empty;
+
+            string baseUrl = NormalizeBaseUrl(entry.BaseUrl, DeepSeekDefaultBaseUrl);
+            string fullUrl = baseUrl.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase)
+                ? baseUrl
+                : (baseUrl + "/chat/completions");
+
+            Uri uri;
+            if (!TryBuildUri(fullUrl, out uri) ||
+                !SecurityPolicy.IsAllowedAiEndpointUri(uri, entry.AllowLocalLoopback))
+            {
+                errorDetail = "blocked_custom_ai_endpoint";
+                return string.Empty;
+            }
+
+            var headers = new Dictionary<string, string>(1, StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(entry.ApiKey))
+            {
+                headers["Authorization"] = "Bearer " + entry.ApiKey.Trim();
+            }
+
+            var sw = Stopwatch.StartNew();
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                int rem = timeoutMs - (int)sw.ElapsedMilliseconds;
+                if (rem < 1000) break;
+
+                var bodyObj = new Dictionary<string, object>(6, StringComparer.Ordinal);
+                bodyObj["model"] = model;
+                bodyObj["messages"] = BuildTextOnlyOpenAiMessages(systemPrompt, userPrompt);
+                if (model.IndexOf("reasoner", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    bodyObj["temperature"] = 0.1;
+                }
+                bodyObj["max_tokens"] = 4096;
+                if (attempt == 0)
+                {
+                    var respFmt = new Dictionary<string, object>(1, StringComparer.Ordinal);
+                    respFmt["type"] = "json_object";
+                    bodyObj["response_format"] = respFmt;
+                }
+
+                byte[] payloadBytes = Utf8NoBom.GetBytes(SchemaTranslator.SerializeJson(bodyObj));
+                HttpWireResult wire = SendHttpRequest("POST", uri, headers, payloadBytes, "application/json", entry.AllowLocalLoopback, rem, cancel);
+                if (wire.TransportOk && wire.StatusCode >= 200 && wire.StatusCode < 300)
+                {
+                    Dictionary<string, object> parsed = SchemaTranslator.ParseJsonObject(wire.Body);
+                    Dictionary<string, object> canonical = SchemaTranslator.ConvertOpenAiChatResponseToCanonical(parsed);
+                    string rawText = ExtractCanonicalResponseText(canonical);
+                    string normalized = NormalizeUtilityJsonOutput(rawText);
+                    if (!string.IsNullOrEmpty(normalized))
+                    {
+                        return normalized;
+                    }
+                    errorDetail = "custom_invalid_utility_json";
+                    return string.Empty;
+                }
+
+                if (attempt == 0 && (wire.StatusCode == 400 || wire.StatusCode == 422) && !cancel.IsCancellationRequested)
+                {
+                    continue;
+                }
+
+                HandleHttpFailureCooldown(entry, model, wire);
+                errorDetail = FormatWireError("custom_utility", wire);
+                return string.Empty;
+            }
+
+            if (string.IsNullOrEmpty(errorDetail)) errorDetail = "custom_utility_failed";
+            return string.Empty;
+        }
+
+        private static List<object> BuildTextOnlyOpenAiMessages(string systemPrompt, string userPrompt)
+        {
+            var messages = new List<object>(2);
+            if (!string.IsNullOrWhiteSpace(systemPrompt))
+            {
+                var sysMsg = new Dictionary<string, object>(2, StringComparer.Ordinal);
+                sysMsg["role"] = "system";
+                sysMsg["content"] = systemPrompt;
+                messages.Add(sysMsg);
+            }
+            var usrMsg = new Dictionary<string, object>(2, StringComparer.Ordinal);
+            usrMsg["role"] = "user";
+            usrMsg["content"] = userPrompt ?? string.Empty;
+            messages.Add(usrMsg);
+            return messages;
+        }
+
+        private static string ExtractCanonicalResponseText(Dictionary<string, object> canonical)
+        {
+            if (canonical == null) return string.Empty;
+            object candsObj;
+            if (!canonical.TryGetValue("candidates", out candsObj) || candsObj == null) return string.Empty;
+            var cands = candsObj as IList;
+            if (cands == null || cands.Count == 0) return string.Empty;
+
+            var first = cands[0] as Dictionary<string, object>;
+            if (first == null) return string.Empty;
+            object contentObj;
+            if (!first.TryGetValue("content", out contentObj) || contentObj == null) return string.Empty;
+            var content = contentObj as Dictionary<string, object>;
+            if (content == null) return string.Empty;
+
+            object partsObj;
+            if (!content.TryGetValue("parts", out partsObj) || partsObj == null) return string.Empty;
+            var parts = partsObj as IList;
+            if (parts == null || parts.Count == 0) return string.Empty;
+
+            var sb = new StringBuilder();
+            for (int i = 0; i < parts.Count; i++)
+            {
+                var part = parts[i] as Dictionary<string, object>;
+                if (part == null) continue;
+                object thoughtObj;
+                if (part.TryGetValue("thought", out thoughtObj) && thoughtObj is bool && (bool)thoughtObj)
+                {
+                    continue;
+                }
+                object textObj;
+                if (part.TryGetValue("text", out textObj) && textObj is string)
+                {
+                    string piece = ((string)textObj).Trim();
+                    if (piece.Length > 0)
+                    {
+                        if (sb.Length > 0) sb.Append('\n');
+                        sb.Append(piece);
+                    }
+                }
+            }
+            return sb.ToString();
+        }
+
+        internal static string NormalizeUtilityJsonOutput(string rawText)
+        {
+            if (string.IsNullOrWhiteSpace(rawText)) return string.Empty;
+            string s = rawText.Trim();
+
+            if (s.StartsWith("```", StringComparison.Ordinal))
+            {
+                int firstNl = s.IndexOf('\n');
+                if (firstNl > 0 && firstNl < s.Length - 1)
+                {
+                    s = s.Substring(firstNl + 1).Trim();
+                }
+                if (s.EndsWith("```", StringComparison.Ordinal))
+                {
+                    s = s.Substring(0, s.Length - 3).Trim();
+                }
+            }
+
+            if (s.StartsWith("{", StringComparison.Ordinal) && s.EndsWith("}", StringComparison.Ordinal))
+            {
+                if (SchemaTranslator.ParseJsonObject(s) != null)
+                {
+                    return s;
+                }
+            }
+
+            string balanced = ExtractBalancedJsonSlice(s, '{', '}');
+            if (!string.IsNullOrEmpty(balanced) && SchemaTranslator.ParseJsonObject(balanced) != null)
+            {
+                return balanced;
+            }
+
+            int startObj = s.IndexOf('{');
+            int endObj = s.LastIndexOf('}');
+            if (startObj >= 0 && endObj > startObj)
+            {
+                string slice = s.Substring(startObj, endObj - startObj + 1).Trim();
+                if (SchemaTranslator.ParseJsonObject(slice) != null)
+                {
+                    return slice;
+                }
+            }
+
+            string balancedArr = ExtractBalancedJsonSlice(s, '[', ']');
+            if (!string.IsNullOrEmpty(balancedArr) &&
+                SchemaTranslator.ParseJsonObject("{\"_a\":" + balancedArr + "}") != null)
+            {
+                return balancedArr;
+            }
+
+            return string.Empty;
+        }
+
+        private static string ExtractBalancedJsonSlice(string text, char openChar, char closeChar)
+        {
+            if (string.IsNullOrEmpty(text)) return string.Empty;
+            int start = text.IndexOf(openChar);
+            if (start < 0) return string.Empty;
+
+            int depth = 0;
+            bool inString = false;
+            bool escaped = false;
+            for (int i = start; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (inString)
+                {
+                    if (escaped)
+                    {
+                        escaped = false;
+                    }
+                    else if (c == '\\')
+                    {
+                        escaped = true;
+                    }
+                    else if (c == '"')
+                    {
+                        inString = false;
+                    }
+                    continue;
+                }
+
+                if (c == '"')
+                {
+                    inString = true;
+                }
+                else if (c == openChar)
+                {
+                    depth++;
+                }
+                else if (c == closeChar)
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        return text.Substring(start, i - start + 1).Trim();
+                    }
+                }
+            }
+            return string.Empty;
+        }
+
+        private static bool HasAnyHealthyNonGeminiApiKey()
+        {
+            try
+            {
+                List<ProviderKeyEntry> keys = ProviderVault.GetAllActiveHealthyKeysOrdered(string.Empty, string.Empty);
+                if (keys == null) return false;
+                for (int i = 0; i < keys.Count; i++)
+                {
+                    ProviderKeyEntry entry = keys[i];
+                    if (entry == null || !entry.Enabled) continue;
+                    string prov = (entry.Provider ?? string.Empty).Trim().ToLowerInvariant();
+                    if (prov == ProviderVault.ProviderGemini) continue;
+                    if (IsNonGeminiEntryHealthy(entry, prov))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public static string TryTranscribeAudioWithOpenAi(
@@ -1421,9 +2883,16 @@ namespace DeskDiveTray
             genCfg["maxOutputTokens"] = workload == AiWorkload.DeepVisionGround ? 2048 : 1024;
             if (model.IndexOf("gemini-3", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                var thinkCfg = new Dictionary<string, object>(1, StringComparer.Ordinal);
-                thinkCfg["thinkingLevel"] = workload == AiWorkload.DeepVisionGround ? "MEDIUM" : "LOW";
-                genCfg["thinkingConfig"] = thinkCfg;
+                string reqThink = workload == AiWorkload.DeepVisionGround ? "MEDIUM" : "LOW";
+                string safeThink = GeminiClient.ResolveActualThinkingLevel(model, reqThink);
+                if (!string.IsNullOrEmpty(safeThink) &&
+                    !string.Equals(safeThink, "none", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(safeThink, "default", StringComparison.OrdinalIgnoreCase))
+                {
+                    var thinkCfg = new Dictionary<string, object>(1, StringComparer.Ordinal);
+                    thinkCfg["thinkingLevel"] = safeThink;
+                    genCfg["thinkingConfig"] = thinkCfg;
+                }
             }
             bodyObj["generationConfig"] = genCfg;
 
@@ -2281,6 +3750,10 @@ namespace DeskDiveTray
                 }
                 return label + ": лимит исчерпан";
             }
+            if (r.IndexOf("timeout", StringComparison.Ordinal) >= 0)
+            {
+                return label + ": таймаут (пауза ~1 мин)";
+            }
             if (!string.IsNullOrWhiteSpace(cleanedRaw))
             {
                 return cleanedRaw;
@@ -2339,6 +3812,11 @@ namespace DeskDiveTray
                     preferredPrefix = fullBridge + ": лимит исчерпан";
                     shortPrefix = shortBridge + ": лимит";
                 }
+            }
+            else if (r.IndexOf("timeout", StringComparison.Ordinal) >= 0)
+            {
+                preferredPrefix = fullBridge + ": таймаут";
+                shortPrefix = shortBridge + ": таймаут";
             }
             else if (!string.IsNullOrWhiteSpace(cleanedRaw))
             {
@@ -2520,7 +3998,7 @@ namespace DeskDiveTray
                 req.Timeout = effectiveTimeout;
                 req.ReadWriteTimeout = effectiveTimeout;
                 req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
-                req.UserAgent = "Skydive/13.0";
+                req.UserAgent = "Skydive/14.0";
 
                 ApplyServicePointTuning(req.ServicePoint);
 
@@ -2914,10 +4392,301 @@ namespace DeskDiveTray
                    strategy == ProviderVault.ProviderCustom;
         }
 
-        private static string NormalizeStrategy(string raw)
+        internal static string NormalizeStrategy(string raw)
         {
             if (string.IsNullOrWhiteSpace(raw)) return "auto";
-            return raw.Trim().ToLowerInvariant();
+            string s = raw.Trim().ToLowerInvariant();
+            if (s == StrategyHybridFastDeep || s == "hybrid" || s == "fast_deep")
+            {
+                return StrategyHybridFastDeep;
+            }
+            return s;
+        }
+
+        private static bool IsActualGeminiModelCooledDown(string actualTrim)
+        {
+            if (string.IsNullOrWhiteSpace(actualTrim)) return false;
+            string m = actualTrim.Trim().ToLowerInvariant();
+            if (m.StartsWith("gemini:", StringComparison.Ordinal))
+            {
+                m = m.Substring("gemini:".Length).Trim();
+            }
+            if (!m.StartsWith("gemini", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            try
+            {
+                List<ProviderKeyEntry> all = ProviderVault.LoadEntries();
+                if (all == null || all.Count == 0) return false;
+
+                bool sawEnabledVaultGemini = false;
+                for (int i = 0; i < all.Count; i++)
+                {
+                    ProviderKeyEntry entry = all[i];
+                    if (entry == null || !entry.Enabled) continue;
+                    if (!string.Equals(entry.Provider, ProviderVault.ProviderGemini, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (string.IsNullOrWhiteSpace(entry.ApiKey)) continue;
+
+                    sawEnabledVaultGemini = true;
+                    if (string.IsNullOrEmpty(entry.Id) || !ProviderVault.IsKeyModelOnCooldown(entry.Id, m))
+                    {
+                        return false;
+                    }
+                }
+                return sawEnabledVaultGemini;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsCliBridgeAvailableForBadge(string bridgeName, bool enabled, bool tripped)
+        {
+            if (!enabled || tripped) return false;
+            CliBridgeStatus st = CliBridgeProvider.GetCachedOrProbeStatus(bridgeName, false);
+            if (st == null || !st.Installed) return false;
+            if (!st.LoggedIn &&
+                !string.IsNullOrEmpty(st.SummaryRu) &&
+                st.SummaryRu.IndexOf("проверка", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private static void ResolveGeminiShortAndFullBadge(string model, out string shortLabel, out string fullLabel)
+        {
+            string m = (model ?? string.Empty).Trim().ToLowerInvariant();
+            if (m.IndexOf("3.1-flash-lite", StringComparison.Ordinal) >= 0)
+            {
+                shortLabel = "3.1 Lite";
+                fullLabel = "Gemini 3.1 Lite";
+            }
+            else if (m.IndexOf("3.5-flash-lite", StringComparison.Ordinal) >= 0)
+            {
+                shortLabel = "3.5 Lite";
+                fullLabel = "Gemini 3.5 Lite";
+            }
+            else if (m.IndexOf("3-flash", StringComparison.Ordinal) >= 0)
+            {
+                shortLabel = "Flash";
+                fullLabel = "Gemini 3 Flash";
+            }
+            else if (m.IndexOf("2.5-flash", StringComparison.Ordinal) >= 0)
+            {
+                shortLabel = "2.5 Flash";
+                fullLabel = "Gemini 2.5 Flash";
+            }
+            else
+            {
+                shortLabel = "Gemini";
+                fullLabel = FormatServedModelBadge(ProviderVault.ProviderGemini + ":" + model, false);
+                if (string.IsNullOrEmpty(fullLabel)) fullLabel = "Gemini";
+            }
+        }
+
+        private static string ResolveHybridFastDeepBadge(
+            string actualTrim,
+            bool claudeEnabled,
+            bool codexEnabled,
+            bool claudeTripped,
+            bool codexTripped)
+        {
+            string fastShort = string.Empty;
+            string fastFull = string.Empty;
+            string fastProvider = string.Empty;
+            ProviderKeyEntry topHealthyApi = null;
+            ProviderKeyEntry topHealthyNonGeminiApi = null;
+
+            List<ProviderKeyEntry> keys = ProviderVault.GetAllActiveHealthyKeysOrdered(string.Empty, string.Empty);
+            if (keys != null)
+            {
+                for (int i = 0; i < keys.Count; i++)
+                {
+                    ProviderKeyEntry entry = keys[i];
+                    if (entry == null || !entry.Enabled) continue;
+                    string prov = (entry.Provider ?? string.Empty).Trim().ToLowerInvariant();
+                    if (prov == ProviderVault.ProviderGemini)
+                    {
+                        if (!IsGeminiEntryHealthyForStandardChain(entry)) continue;
+                        if (topHealthyApi == null) topHealthyApi = entry;
+                    }
+                    else if (IsNonGeminiEntryHealthy(entry, prov))
+                    {
+                        if (topHealthyNonGeminiApi == null) topHealthyNonGeminiApi = entry;
+                        if (topHealthyApi == null) topHealthyApi = entry;
+                    }
+                }
+            }
+
+            if (topHealthyApi != null)
+            {
+                string prov = (topHealthyApi.Provider ?? string.Empty).Trim().ToLowerInvariant();
+                fastProvider = prov;
+                if (prov == ProviderVault.ProviderGemini)
+                {
+                    string gemModel = ResolveTopUncooledGeminiModel(topHealthyApi);
+                    if (!string.IsNullOrWhiteSpace(topHealthyApi.ModelOverride) &&
+                        (string.IsNullOrEmpty(topHealthyApi.Id) ||
+                         !ProviderVault.IsKeyModelOnCooldown(topHealthyApi.Id, topHealthyApi.ModelOverride.Trim())))
+                    {
+                        gemModel = topHealthyApi.ModelOverride.Trim();
+                    }
+                    string actualLower = (actualTrim ?? string.Empty).Trim().ToLowerInvariant();
+                    if (!IsActualGeminiModelCooledDown(actualTrim))
+                    {
+                        if (actualLower.IndexOf("3.1-flash-lite", StringComparison.Ordinal) >= 0)
+                        {
+                            gemModel = "gemini-3.1-flash-lite";
+                        }
+                        else if (actualLower.IndexOf("3.5-flash-lite", StringComparison.Ordinal) >= 0)
+                        {
+                            gemModel = "gemini-3.5-flash-lite";
+                        }
+                    }
+                    ResolveGeminiShortAndFullBadge(gemModel, out fastShort, out fastFull);
+                }
+                else if (prov == ProviderVault.ProviderOpenAi)
+                {
+                    fastShort = "GPT-4.1 Mini";
+                    fastFull = "OpenAI GPT-4.1";
+                }
+                else if (prov == ProviderVault.ProviderAnthropic)
+                {
+                    fastShort = "Haiku API";
+                    fastFull = "Claude API";
+                }
+                else if (prov == ProviderVault.ProviderOpenRouter)
+                {
+                    fastShort = "OpenRouter";
+                    fastFull = "OpenRouter";
+                }
+                else if (prov == ProviderVault.ProviderCustom)
+                {
+                    if (topHealthyApi.AllowLocalLoopback) fastShort = "Локальный ИИ";
+                    else if (!string.IsNullOrEmpty(topHealthyApi.BaseUrl) &&
+                             topHealthyApi.BaseUrl.IndexOf("deepseek", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        fastShort = "DeepSeek";
+                    }
+                    else fastShort = "Custom API";
+                    fastFull = fastShort;
+                }
+            }
+            else if (HasHealthyGeminiApiKeyAvailable())
+            {
+                fastProvider = ProviderVault.ProviderGemini;
+                string gemModel = "gemini-3-flash-preview";
+                string actualLower = (actualTrim ?? string.Empty).Trim().ToLowerInvariant();
+                if (actualLower.IndexOf("3.1-flash-lite", StringComparison.Ordinal) >= 0)
+                {
+                    gemModel = "gemini-3.1-flash-lite";
+                }
+                else if (actualLower.IndexOf("3.5-flash-lite", StringComparison.Ordinal) >= 0)
+                {
+                    gemModel = "gemini-3.5-flash-lite";
+                }
+                ResolveGeminiShortAndFullBadge(gemModel, out fastShort, out fastFull);
+            }
+
+            string deepShort = string.Empty;
+            string deepFull = string.Empty;
+            string deepProvider = string.Empty;
+
+            if (IsCliBridgeAvailableForBadge(CliBridgeProvider.BridgeCodex, codexEnabled, codexTripped))
+            {
+                deepShort = "Codex";
+                deepFull = "Codex";
+                deepProvider = CliBridgeProvider.BridgeCodex;
+            }
+            else if (IsCliBridgeAvailableForBadge(CliBridgeProvider.BridgeClaude, claudeEnabled, claudeTripped))
+            {
+                deepShort = "Claude";
+                deepFull = "Claude";
+                deepProvider = CliBridgeProvider.BridgeClaude;
+            }
+            else if (!string.IsNullOrEmpty(actualTrim) &&
+                     codexEnabled && !codexTripped &&
+                     IsModelFromBridge(actualTrim, CliBridgeProvider.BridgeCodex))
+            {
+                deepShort = "Codex";
+                deepFull = "Codex";
+                deepProvider = CliBridgeProvider.BridgeCodex;
+            }
+            else if (!string.IsNullOrEmpty(actualTrim) &&
+                     claudeEnabled && !claudeTripped &&
+                     IsModelFromBridge(actualTrim, CliBridgeProvider.BridgeClaude))
+            {
+                deepShort = "Claude";
+                deepFull = "Claude";
+                deepProvider = CliBridgeProvider.BridgeClaude;
+            }
+            else if (topHealthyNonGeminiApi != null)
+            {
+                string ngProv = (topHealthyNonGeminiApi.Provider ?? string.Empty).Trim().ToLowerInvariant();
+                deepProvider = ngProv;
+                if (ngProv == ProviderVault.ProviderOpenAi)
+                {
+                    deepShort = "GPT-4.1";
+                    deepFull = "OpenAI GPT-4.1";
+                }
+                else if (ngProv == ProviderVault.ProviderAnthropic)
+                {
+                    deepShort = "Claude API";
+                    deepFull = "Claude Sonnet API";
+                }
+                else if (ngProv == ProviderVault.ProviderOpenRouter)
+                {
+                    deepShort = "OpenRouter";
+                    deepFull = "OpenRouter";
+                }
+                else if (ngProv == ProviderVault.ProviderCustom)
+                {
+                    if (topHealthyNonGeminiApi.AllowLocalLoopback) deepShort = "Локальный ИИ";
+                    else if (!string.IsNullOrEmpty(topHealthyNonGeminiApi.BaseUrl) &&
+                             topHealthyNonGeminiApi.BaseUrl.IndexOf("deepseek", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        deepShort = "DeepSeek";
+                    }
+                    else deepShort = "Custom API";
+                    deepFull = deepShort;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(fastShort) &&
+                !string.IsNullOrEmpty(deepShort) &&
+                !string.Equals(fastProvider, deepProvider, StringComparison.OrdinalIgnoreCase))
+            {
+                return "Гибрид · " + fastShort + " + " + deepShort;
+            }
+
+            if (!string.IsNullOrEmpty(deepFull))
+            {
+                return "Гибрид · " + deepFull;
+            }
+
+            if (!string.IsNullOrEmpty(fastFull))
+            {
+                return "Гибрид · " + fastFull;
+            }
+
+            if (codexTripped && codexEnabled && !claudeEnabled)
+            {
+                return "Codex недоступен";
+            }
+            if (claudeTripped && claudeEnabled && !codexEnabled)
+            {
+                return "Claude недоступен";
+            }
+            if (codexTripped && codexEnabled && claudeTripped && claudeEnabled)
+            {
+                return "CLI недоступны";
+            }
+
+            return "ИИ не настроен";
         }
 
         private static string FormatBadgeForEntry(ProviderKeyEntry entry, bool isReserve)

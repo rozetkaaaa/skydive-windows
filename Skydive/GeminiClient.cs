@@ -3011,102 +3011,122 @@ namespace DeskDiveTray
             string strategy = GetNormalizedProviderStrategy(settings);
             AiWorkload workload = SelectAiWorkload(forceDeepSmart, contents, tools);
             bool explicitNonGemini = IsExplicitNonGeminiStrategy(strategy);
+            bool isHybridStrategy = string.Equals(strategy, ProviderRouter.StrategyHybridFastDeep, StringComparison.OrdinalIgnoreCase);
             bool alreadyTriedNonGeminiRouter = false;
             bool skipExplicitRouterInCore = false;
             int routerTimeoutMs = forceDeepSmart ? 25000 : 16000;
             int priorRouterStatus = 0;
             string priorRouterErr = string.Empty;
 
-            // 1a. Explicit non-Gemini strategy -> 0ms CLI circuit bypass to Gemini ONLY when tripped AND Gemini is the
-            //     top healthy fallback key (S2-1); do NOT set alreadyTriedNonGeminiRouter=true on bypass or
-            //     deferredToFastGemini so Step 3 rescues cleanly via non-Gemini keys or peer CLI if Gemini fails!
+            // 1a. Explicit non-Gemini / hybrid_fast_deep strategy:
+            //     - hybrid_fast_deep + VoiceFastAction + IsGeminiTopHealthyFallbackKey(): 0ms direct handoff to Gemini fast REST
+            //       (leaving alreadyTriedNonGeminiRouter=false so Step 3 rescues via Codex/Claude/other APIs if Gemini hits 429!)
+            //     - hybrid_fast_deep + DeepVisionGround/TextSummary (or non-Gemini fast key): ProviderRouter FIRST -> instant fallback to Gemini REST
+            //     - Explicit CLI strategy: 0ms CLI circuit bypass to Gemini ONLY when tripped AND Gemini is top healthy fallback key (S2-1)
             if (explicitNonGemini)
             {
-                string cbReason;
-                string cbNotice;
-                int cbRemainingSec;
-                bool tripped = IsCliBridgeCircuitOnCooldownSafe(strategy, out cbReason, out cbNotice, out cbRemainingSec);
-                if (tripped && IsGeminiTopHealthyFallbackKeySafe())
+                bool hybridFastGeminiDirect =
+                    isHybridStrategy &&
+                    workload == AiWorkload.VoiceFastAction &&
+                    IsGeminiTopHealthyFallbackKeySafe();
+
+                if (hybridFastGeminiDirect)
                 {
                     skipExplicitRouterInCore = true;
-                    priorRouterErr = "cli_circuit_bypass:" + (cbReason ?? "cooldown");
                     TrayLogger.Log(string.Format(
                         CultureInfo.InvariantCulture,
-                        "PROVIDER_ROUTER CIRCUIT_BYPASS step={0} strategy={1} reason={2} rem_sec={3} target=gemini",
+                        "PROVIDER_ROUTER HYBRID_FAST_GEMINI step={0} workload={1} target=gemini",
                         stepNumber,
-                        strategy,
-                        cbReason ?? "cooldown",
-                        cbRemainingSec));
+                        workload));
                 }
                 else
                 {
-                    _liveBrain.ResetSession();
-                    skipExplicitRouterInCore = true;
-
-                    string routerModel;
-                    long routerMs;
-                    int routerStatus;
-                    string routerErr;
-                    bool deferredToFastGemini;
-                    Dictionary<string, object> routerResp = TryProviderRouterTurnSafe(
-                        settings,
-                        systemPrompt,
-                        contents,
-                        tools,
-                        workload,
-                        false,
-                        routerTimeoutMs,
-                        true,
-                        cancel,
-                        out routerModel,
-                        out routerMs,
-                        out routerStatus,
-                        out routerErr,
-                        out deferredToFastGemini);
-
-                    alreadyTriedNonGeminiRouter = !deferredToFastGemini;
-
-                    if (routerResp != null)
+                    string cbReason;
+                    string cbNotice;
+                    int cbRemainingSec;
+                    bool tripped = IsCliBridgeCircuitOnCooldownSafe(strategy, out cbReason, out cbNotice, out cbRemainingSec);
+                    if (tripped && IsGeminiTopHealthyFallbackKeySafe())
                     {
-                        totalSw.Stop();
-                        usedModel = routerModel;
-                        _lastServedModel = routerModel ?? strategy;
-                        elapsedMs = totalSw.ElapsedMilliseconds;
-                        httpStatus = 200;
-                        errorDetail = string.Empty;
-                        _lastExecutedThinkingLevel = "provider_router";
-                        Interlocked.Exchange(ref _lastSuccessfulApiTick, (long)NativeMethods.GetTickCount64());
+                        skipExplicitRouterInCore = true;
+                        priorRouterErr = "cli_circuit_bypass:" + (cbReason ?? "cooldown");
                         TrayLogger.Log(string.Format(
                             CultureInfo.InvariantCulture,
-                            "PROVIDER_ROUTER OK step={0} strategy={1} workload={2} model={3} think=provider_router {4}ms",
+                            "PROVIDER_ROUTER CIRCUIT_BYPASS step={0} strategy={1} reason={2} rem_sec={3} target=gemini",
                             stepNumber,
                             strategy,
-                            workload,
-                            routerModel ?? strategy,
-                            routerMs));
-                        return routerResp;
+                            cbReason ?? "cooldown",
+                            cbRemainingSec));
                     }
-
-                    if (cancel.IsCancellationRequested)
+                    else
                     {
-                        totalSw.Stop();
-                        elapsedMs = totalSw.ElapsedMilliseconds;
-                        httpStatus = 0;
-                        errorDetail = "cancelled";
-                        return null;
-                    }
+                        _liveBrain.ResetSession();
+                        skipExplicitRouterInCore = true;
 
-                    priorRouterStatus = routerStatus;
-                    priorRouterErr = routerErr;
-                    TrayLogger.Log(string.Format(
-                        CultureInfo.InvariantCulture,
-                        "PROVIDER_ROUTER FALLBACK_GEMINI step={0} strategy={1} http={2} {3}ms deferred={4} err={5}",
-                        stepNumber,
-                        strategy,
-                        routerStatus,
-                        routerMs,
-                        deferredToFastGemini ? "1" : "0",
-                        SanitizeForLog(routerErr, null)));
+                        string routerModel;
+                        long routerMs;
+                        int routerStatus;
+                        string routerErr;
+                        bool deferredToFastGemini;
+                        Dictionary<string, object> routerResp = TryProviderRouterTurnSafe(
+                            settings,
+                            systemPrompt,
+                            contents,
+                            tools,
+                            workload,
+                            false,
+                            routerTimeoutMs,
+                            true,
+                            cancel,
+                            out routerModel,
+                            out routerMs,
+                            out routerStatus,
+                            out routerErr,
+                            out deferredToFastGemini);
+
+                        alreadyTriedNonGeminiRouter = !deferredToFastGemini;
+
+                        if (routerResp != null)
+                        {
+                            totalSw.Stop();
+                            usedModel = routerModel;
+                            _lastServedModel = routerModel ?? strategy;
+                            elapsedMs = totalSw.ElapsedMilliseconds;
+                            httpStatus = 200;
+                            errorDetail = string.Empty;
+                            _lastExecutedThinkingLevel = "provider_router";
+                            Interlocked.Exchange(ref _lastSuccessfulApiTick, (long)NativeMethods.GetTickCount64());
+                            TrayLogger.Log(string.Format(
+                                CultureInfo.InvariantCulture,
+                                "PROVIDER_ROUTER OK step={0} strategy={1} workload={2} model={3} think=provider_router {4}ms",
+                                stepNumber,
+                                strategy,
+                                workload,
+                                routerModel ?? strategy,
+                                routerMs));
+                            return routerResp;
+                        }
+
+                        if (cancel.IsCancellationRequested)
+                        {
+                            totalSw.Stop();
+                            elapsedMs = totalSw.ElapsedMilliseconds;
+                            httpStatus = 0;
+                            errorDetail = "cancelled";
+                            return null;
+                        }
+
+                        priorRouterStatus = routerStatus;
+                        priorRouterErr = routerErr;
+                        TrayLogger.Log(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "PROVIDER_ROUTER FALLBACK_GEMINI step={0} strategy={1} http={2} {3}ms deferred={4} err={5}",
+                            stepNumber,
+                            strategy,
+                            routerStatus,
+                            routerMs,
+                            deferredToFastGemini ? "1" : "0",
+                            SanitizeForLog(routerErr, null)));
+                    }
                 }
             }
             // 1b. Auto strategy + DeepVisionGround when stronger non-free provider is configured -> ProviderRouter FIRST
@@ -3305,6 +3325,7 @@ namespace DeskDiveTray
 
                 if (fbResp != null)
                 {
+                    int prevFailedHttp = httpStatus;
                     totalSw.Stop();
                     usedModel = fbModel;
                     _lastServedModel = fbModel ?? "provider";
@@ -3318,7 +3339,7 @@ namespace DeskDiveTray
                         "PROVIDER_FAILOVER_OK step={0} from=gemini to={1} think=provider_router prev_http={2} {3}ms",
                         stepNumber,
                         fbModel ?? "provider",
-                        httpStatus,
+                        prevFailedHttp,
                         fbMs));
                     return fbResp;
                 }
@@ -3418,68 +3439,84 @@ namespace DeskDiveTray
             bool directBypassedOrDeferred = false;
             if (!skipExplicitProviderRouter && IsExplicitNonGeminiStrategy(activeStrategy))
             {
-                string cbReason;
-                string cbNotice;
-                int cbRemainingSec;
-                bool tripped = IsCliBridgeCircuitOnCooldownSafe(activeStrategy, out cbReason, out cbNotice, out cbRemainingSec);
-                bool bypassToGemini = tripped && IsGeminiTopHealthyFallbackKeySafe();
-                if (bypassToGemini)
+                AiWorkload directWorkload = SelectAiWorkload(preferDeepModel, contents, tools);
+                bool directHybridFastGemini =
+                    string.Equals(activeStrategy, ProviderRouter.StrategyHybridFastDeep, StringComparison.OrdinalIgnoreCase) &&
+                    directWorkload == AiWorkload.VoiceFastAction &&
+                    IsGeminiTopHealthyFallbackKeySafe();
+
+                if (directHybridFastGemini)
                 {
                     directBypassedOrDeferred = true;
                     TrayLogger.Log(string.Format(
                         CultureInfo.InvariantCulture,
-                        "PROVIDER_ROUTER CIRCUIT_BYPASS direct strategy={0} reason={1} rem_sec={2} target=gemini",
-                        activeStrategy,
-                        cbReason ?? "cooldown",
-                        cbRemainingSec));
+                        "PROVIDER_ROUTER HYBRID_FAST_GEMINI direct workload={0} target=gemini",
+                        directWorkload));
                 }
                 else
                 {
-                    AiWorkload directWorkload = SelectAiWorkload(preferDeepModel, contents, tools);
-                    int directRouterTimeout = preferDeepModel ? 25000 : 18000;
-                    string directRouterModel;
-                    long directRouterMs;
-                    int directRouterStatus;
-                    string directRouterErr;
-                    bool directDeferred;
-                    Dictionary<string, object> directResp = TryProviderRouterTurnSafe(
-                        activeSettings,
-                        systemPrompt,
-                        contents,
-                        tools,
-                        directWorkload,
-                        false,
-                        directRouterTimeout,
-                        true,
-                        cancel,
-                        out directRouterModel,
-                        out directRouterMs,
-                        out directRouterStatus,
-                        out directRouterErr,
-                        out directDeferred);
-                    if (directResp != null)
+                    string cbReason;
+                    string cbNotice;
+                    int cbRemainingSec;
+                    bool tripped = IsCliBridgeCircuitOnCooldownSafe(activeStrategy, out cbReason, out cbNotice, out cbRemainingSec);
+                    bool bypassToGemini = tripped && IsGeminiTopHealthyFallbackKeySafe();
+                    if (bypassToGemini)
                     {
-                        totalSw.Stop();
-                        usedModel = directRouterModel;
-                        _lastServedModel = directRouterModel ?? activeStrategy;
-                        elapsedMs = totalSw.ElapsedMilliseconds;
-                        statusCode = 200;
-                        errorText = string.Empty;
-                        _lastExecutedThinkingLevel = "provider_router";
-                        Interlocked.Exchange(ref _lastSuccessfulApiTick, (long)NativeMethods.GetTickCount64());
-                        return directResp;
+                        directBypassedOrDeferred = true;
+                        TrayLogger.Log(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "PROVIDER_ROUTER CIRCUIT_BYPASS direct strategy={0} reason={1} rem_sec={2} target=gemini",
+                            activeStrategy,
+                            cbReason ?? "cooldown",
+                            cbRemainingSec));
                     }
-                    if (cancel.IsCancellationRequested)
+                    else
                     {
-                        totalSw.Stop();
-                        elapsedMs = totalSw.ElapsedMilliseconds;
-                        statusCode = 0;
-                        errorText = "cancelled";
-                        return null;
+                        int directRouterTimeout = preferDeepModel ? 25000 : 18000;
+                        string directRouterModel;
+                        long directRouterMs;
+                        int directRouterStatus;
+                        string directRouterErr;
+                        bool directDeferred;
+                        Dictionary<string, object> directResp = TryProviderRouterTurnSafe(
+                            activeSettings,
+                            systemPrompt,
+                            contents,
+                            tools,
+                            directWorkload,
+                            false,
+                            directRouterTimeout,
+                            true,
+                            cancel,
+                            out directRouterModel,
+                            out directRouterMs,
+                            out directRouterStatus,
+                            out directRouterErr,
+                            out directDeferred);
+                        if (directResp != null)
+                        {
+                            totalSw.Stop();
+                            usedModel = directRouterModel;
+                            _lastServedModel = directRouterModel ?? activeStrategy;
+                            elapsedMs = totalSw.ElapsedMilliseconds;
+                            statusCode = 200;
+                            errorText = string.Empty;
+                            _lastExecutedThinkingLevel = "provider_router";
+                            Interlocked.Exchange(ref _lastSuccessfulApiTick, (long)NativeMethods.GetTickCount64());
+                            return directResp;
+                        }
+                        if (cancel.IsCancellationRequested)
+                        {
+                            totalSw.Stop();
+                            elapsedMs = totalSw.ElapsedMilliseconds;
+                            statusCode = 0;
+                            errorText = "cancelled";
+                            return null;
+                        }
+                        directBypassedOrDeferred = directDeferred;
+                        directRouterFallbackStatus = directRouterStatus;
+                        directRouterFallbackErr = directRouterErr;
                     }
-                    directBypassedOrDeferred = directDeferred;
-                    directRouterFallbackStatus = directRouterStatus;
-                    directRouterFallbackErr = directRouterErr;
                 }
             }
 
@@ -4886,7 +4923,380 @@ namespace DeskDiveTray
             return retryParsed;
         }
 
+        internal const int UtilityPerAttemptTimeoutCapMs = 12000;
+
+        internal static int ComputeUtilityAttemptTimeoutMs(int remainingMs)
+        {
+            if (remainingMs <= 0) return 0;
+            return Math.Min(UtilityPerAttemptTimeoutCapMs, remainingMs);
+        }
+
+        internal static string ResolveUtilityThinkingLevel(string model)
+        {
+            if (string.IsNullOrEmpty(model) || !SupportsThinkingLevel(model))
+            {
+                return string.Empty;
+            }
+            if (IsLiteModel(model))
+            {
+                return "MINIMAL";
+            }
+            return "LOW";
+        }
+
+        // Skydive v14 clean text-only JSON utility completion over healthy Gemini REST vault keys
+        // (uses responseMimeType: "application/json", zero-overshoot APM HTTP, per-attempt 12s cap, MINIMAL thinking on flash-lite, key+model rotation, zero prompt logging).
+        public static string GenerateUtilityJsonText(
+            string systemPrompt,
+            string userPrompt,
+            int timeoutMs,
+            CancellationToken cancel,
+            out string usedModel,
+            out string errorDetail)
+        {
+            usedModel = string.Empty;
+            errorDetail = string.Empty;
+
+            if (cancel.IsCancellationRequested)
+            {
+                errorDetail = "cancelled";
+                return string.Empty;
+            }
+            if (string.IsNullOrWhiteSpace(userPrompt))
+            {
+                errorDetail = "empty_prompt";
+                return string.Empty;
+            }
+
+            int totalTimeoutMs = timeoutMs > 0 ? timeoutMs : 15000;
+            var sw = Stopwatch.StartNew();
+
+            string fallbackKey = null;
+            try
+            {
+                fallbackKey = ProviderVault.GetPrimaryGeminiKey();
+            }
+            catch { }
+            if (string.IsNullOrEmpty(fallbackKey))
+            {
+                fallbackKey = LoadApiKey();
+            }
+
+            string[] models = new string[]
+            {
+                "gemini-3-flash-preview",
+                "gemini-3.1-flash-lite",
+                "gemini-3.5-flash-lite"
+            };
+
+            bool sawAnyKey = false;
+            string lastErr = string.Empty;
+
+            for (int m = 0; m < models.Length; m++)
+            {
+                if (cancel.IsCancellationRequested)
+                {
+                    errorDetail = "cancelled";
+                    return string.Empty;
+                }
+
+                int remModelMs = totalTimeoutMs - (int)sw.ElapsedMilliseconds;
+                if (remModelMs < 1000) break;
+
+                string model = models[m];
+                List<GeminiKeyCandidate> keys = ResolveHealthyGeminiKeysForModel(model, fallbackKey);
+                if (keys == null || keys.Count == 0)
+                {
+                    continue;
+                }
+                sawAnyKey = true;
+
+                string initialThink = ResolveUtilityThinkingLevel(model);
+                byte[] bodyBytes = BuildUtilityJsonRequestBytes(systemPrompt, userPrompt, initialThink, 4096);
+                byte[] noThinkBodyBytes = null;
+
+                for (int k = 0; k < keys.Count; k++)
+                {
+                    if (cancel.IsCancellationRequested)
+                    {
+                        errorDetail = "cancelled";
+                        return string.Empty;
+                    }
+
+                    int remKeyMs = totalTimeoutMs - (int)sw.ElapsedMilliseconds;
+                    if (remKeyMs < 1000) break;
+                    int attemptTimeoutMs = ComputeUtilityAttemptTimeoutMs(remKeyMs);
+
+                    GeminiKeyCandidate cand = keys[k];
+                    int statusCode;
+                    WebExceptionStatus webStatus;
+                    string errSnippet;
+                    long attemptMs;
+                    int retryAfterSec;
+                    bool isDailyQuotaExhausted;
+                    bool requestAttempted;
+
+                    Dictionary<string, object> parsed = SendUtilityHttpPostWithStaleRetry(
+                        model,
+                        cand.ApiKey,
+                        bodyBytes,
+                        attemptTimeoutMs,
+                        cancel,
+                        out statusCode,
+                        out webStatus,
+                        out errSnippet,
+                        out attemptMs,
+                        out retryAfterSec,
+                        out isDailyQuotaExhausted,
+                        out requestAttempted);
+
+                    // Retry once without thinkingConfig if Gemini rejects thinkingConfig with HTTP 400
+                    if (parsed == null &&
+                        !cancel.IsCancellationRequested &&
+                        statusCode == 400 &&
+                        !string.IsNullOrEmpty(initialThink) &&
+                        !string.IsNullOrEmpty(errSnippet) &&
+                        errSnippet.IndexOf("thinking", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        int remRetryMs = totalTimeoutMs - (int)sw.ElapsedMilliseconds;
+                        if (remRetryMs >= 1000)
+                        {
+                            int retryTimeoutMs = ComputeUtilityAttemptTimeoutMs(remRetryMs);
+                            if (noThinkBodyBytes == null)
+                            {
+                                noThinkBodyBytes = BuildUtilityJsonRequestBytes(systemPrompt, userPrompt, string.Empty, 4096);
+                            }
+                            parsed = SendUtilityHttpPostWithStaleRetry(
+                                model,
+                                cand.ApiKey,
+                                noThinkBodyBytes,
+                                retryTimeoutMs,
+                                cancel,
+                                out statusCode,
+                                out webStatus,
+                                out errSnippet,
+                                out attemptMs,
+                                out retryAfterSec,
+                                out isDailyQuotaExhausted,
+                                out requestAttempted);
+                        }
+                    }
+
+                    if (parsed != null)
+                    {
+                        string text = ExtractAllText(ExtractModelContent(parsed));
+                        if (!string.IsNullOrWhiteSpace(text))
+                        {
+                            string cleaned = text.Trim();
+                            sw.Stop();
+                            usedModel = "gemini:" + model;
+                            errorDetail = string.Empty;
+                            TrayLogger.Log(string.Format(
+                                CultureInfo.InvariantCulture,
+                                "UTILITY_GEMINI_OK model={0} think={1} ms={2} chars={3}",
+                                model,
+                                string.IsNullOrEmpty(initialThink) ? "none" : initialThink,
+                                sw.ElapsedMilliseconds,
+                                cleaned.Length));
+                            return cleaned;
+                        }
+                        lastErr = "gemini_empty_utility_response";
+                        continue;
+                    }
+
+                    if (cancel.IsCancellationRequested)
+                    {
+                        errorDetail = "cancelled";
+                        return string.Empty;
+                    }
+
+                    string safeErr = SanitizeForLog(errSnippet, cand.ApiKey);
+                    TrayLogger.Log(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "UTILITY_GEMINI_ERR model={0} http={1} ms={2} err={3}",
+                        model,
+                        statusCode,
+                        attemptMs,
+                        safeErr));
+
+                    if (statusCode == 429 || statusCode == 401 || statusCode == 403)
+                    {
+                        if (!string.IsNullOrEmpty(cand.EntryId))
+                        {
+                            var outcome = new HttpCallOutcome();
+                            outcome.StatusCode = statusCode;
+                            outcome.RetryAfterSec = retryAfterSec;
+                            outcome.IsDailyQuotaExhausted = isDailyQuotaExhausted;
+                            MarkVaultCooldownForHttpOutcome(cand.EntryId, model, outcome);
+                        }
+                        lastErr = safeErr;
+                        continue;
+                    }
+
+                    lastErr = safeErr;
+                    break;
+                }
+            }
+
+            sw.Stop();
+            if (cancel.IsCancellationRequested)
+            {
+                errorDetail = "cancelled";
+            }
+            else if (!sawAnyKey)
+            {
+                errorDetail = "missing_gemini_api_key";
+            }
+            else
+            {
+                errorDetail = string.IsNullOrEmpty(lastErr) ? "gemini_utility_failed" : lastErr;
+            }
+            return string.Empty;
+        }
+
+        private static byte[] BuildUtilityJsonRequestBytes(
+            string systemPrompt,
+            string userPrompt,
+            string thinkingLevel,
+            int maxOutputTokens)
+        {
+            int estCap = 2048 +
+                (systemPrompt != null ? systemPrompt.Length * 2 : 0) +
+                (userPrompt != null ? userPrompt.Length * 2 : 0);
+            using (var w = new Utf8JsonWriter(estCap))
+            {
+                w.WriteByte((byte)'{');
+                if (!string.IsNullOrWhiteSpace(systemPrompt))
+                {
+                    w.WriteRawAscii("\"systemInstruction\":{\"parts\":[{\"text\":");
+                    w.WriteString(systemPrompt);
+                    w.WriteRawAscii("}]},");
+                }
+                w.WriteRawAscii("\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":");
+                w.WriteString(userPrompt ?? string.Empty);
+                w.WriteRawAscii("}]}],\"generationConfig\":{\"temperature\":0.1,\"maxOutputTokens\":");
+                w.WriteInt(maxOutputTokens);
+                w.WriteRawAscii(",\"responseMimeType\":\"application/json\"");
+                if (!string.IsNullOrEmpty(thinkingLevel))
+                {
+                    w.WriteRawAscii(",\"thinkingConfig\":{\"thinkingLevel\":");
+                    w.WriteString(thinkingLevel);
+                    w.WriteByte((byte)'}');
+                }
+                w.WriteRawAscii("}}");
+                return w.ToArray();
+            }
+        }
+
+        private static Dictionary<string, object> SendUtilityHttpPostWithStaleRetry(
+            string model,
+            string apiKey,
+            byte[] bodyBytes,
+            int timeoutMs,
+            CancellationToken cancel,
+            out int statusCode,
+            out WebExceptionStatus webStatus,
+            out string errSnippet,
+            out long attemptMs,
+            out int retryAfterSec,
+            out bool isDailyQuotaExhausted,
+            out bool requestAttempted)
+        {
+            Dictionary<string, object> parsed = ExecuteSingleHttpPostCore(
+                model,
+                apiKey,
+                bodyBytes,
+                timeoutMs,
+                false,
+                cancel,
+                out statusCode,
+                out webStatus,
+                out errSnippet,
+                out attemptMs,
+                out retryAfterSec,
+                out isDailyQuotaExhausted,
+                out requestAttempted);
+
+            if (parsed != null || cancel.IsCancellationRequested)
+            {
+                return parsed;
+            }
+
+            int remainingBudgetMs = timeoutMs - (int)attemptMs;
+            bool isStaleSocketDrop =
+                statusCode == 0 &&
+                attemptMs < StaleSocketRetryMaxMs &&
+                remainingBudgetMs >= StaleSocketRetryMinRemainingMs &&
+                (webStatus == WebExceptionStatus.KeepAliveFailure ||
+                 webStatus == WebExceptionStatus.ConnectionClosed ||
+                 webStatus == WebExceptionStatus.SendFailure ||
+                 webStatus == WebExceptionStatus.ReceiveFailure);
+
+            if (!isStaleSocketDrop)
+            {
+                return null;
+            }
+
+            long firstMs = attemptMs;
+            long retryMs;
+            bool retryAttempted;
+            Dictionary<string, object> retryParsed = ExecuteSingleHttpPostCore(
+                model,
+                apiKey,
+                bodyBytes,
+                remainingBudgetMs,
+                true,
+                cancel,
+                out statusCode,
+                out webStatus,
+                out errSnippet,
+                out retryMs,
+                out retryAfterSec,
+                out isDailyQuotaExhausted,
+                out retryAttempted);
+
+            attemptMs = firstMs + retryMs;
+            requestAttempted = requestAttempted || retryAttempted;
+            return retryParsed;
+        }
+
         private Dictionary<string, object> ExecuteSingleHttpPost(
+            string model,
+            string apiKey,
+            byte[] bodyBytes,
+            int timeoutMs,
+            bool forceFreshConnection,
+            CancellationToken cancel,
+            out int statusCode,
+            out WebExceptionStatus webStatus,
+            out string errSnippet,
+            out long attemptMs,
+            out int retryAfterSec,
+            out bool isDailyQuotaExhausted,
+            out bool requestAttempted)
+        {
+            if (!cancel.IsCancellationRequested && IsValidModelName(model))
+            {
+                // Record every real POST attempt BEFORE hitting the wire (tracks cancelled in-flight RPM too!)
+                RecordModelSend(model);
+            }
+            return ExecuteSingleHttpPostCore(
+                model,
+                apiKey,
+                bodyBytes,
+                timeoutMs,
+                forceFreshConnection,
+                cancel,
+                out statusCode,
+                out webStatus,
+                out errSnippet,
+                out attemptMs,
+                out retryAfterSec,
+                out isDailyQuotaExhausted,
+                out requestAttempted);
+        }
+
+        private static Dictionary<string, object> ExecuteSingleHttpPostCore(
             string model,
             string apiKey,
             byte[] bodyBytes,
@@ -4929,8 +5339,6 @@ namespace DeskDiveTray
                 return null;
             }
 
-            // Record every real POST attempt BEFORE hitting the wire (tracks cancelled in-flight RPM too!)
-            RecordModelSend(model);
             TrayLogger.IncrementApiCalls();
             requestAttempted = true;
             Interlocked.Increment(ref _inFlightApiCount);
@@ -6251,11 +6659,7 @@ namespace DeskDiveTray
 
         private static string GetNormalizedProviderStrategy(UserSettings settings)
         {
-            if (settings == null || string.IsNullOrWhiteSpace(settings.ActiveProviderStrategy))
-            {
-                return "auto";
-            }
-            return settings.ActiveProviderStrategy.Trim().ToLowerInvariant();
+            return ProviderRouter.NormalizeStrategy(settings != null ? settings.ActiveProviderStrategy : "auto");
         }
 
         private static bool IsExplicitNonGeminiStrategy(string strategy)
