@@ -16,16 +16,23 @@ const RELEASE = Object.freeze({
   releaseNotesEn: "Skydive v15.0.0: Persistent Long-Horizon Mission Engine (MissionPlanner subgoal state machine, 15m HITL 2FA/password checkpoint pause & resume with HUD progress pill), non-interrupting conditional voice hints, native interruptible wait_for_ui (15-50ms voice preempt & automatic pure-sleep Start-Sleep interception), <1ms deterministic AI-chat queue/busy/draft analytics with Verify-Before-Done anti-hallucination gate, and Step-N mid-task Codex-to-Gemini failover continuity with Jaccard duplicate-prompt shield.",
   assets: Object.freeze({
     "DeskDiveTray.exe": Object.freeze({
-      sha256: "f9dc643ab1dd56062c7b9be8f87c94d67d4546be7c7120f74d476de139973aa6$32316288") || 0,
+      sha256: "f9dc643ab1dd56062c7b9be8f87c94d67d4546be7c7120f74d476de139973aa6",
+      sizeBytes: Number("2316288") || 0,
       contentType: "application/vnd.microsoft.portable-executable",
     }),
-    $17dd3fcea32bb52ca778c1dc4adef760e282f6486ccba2326c7ed270011e748a6$3372") || 0,
+    "DeskDiveTray.exe.config": Object.freeze({
+      sha256: "7dd3fcea32bb52ca778c1dc4adef760e282f6486ccba2326c7ed270011e748a6",
+      sizeBytes: Number("372") || 0,
       contentType: "application/xml; charset=utf-8",
     }),
-    $1094d542d9faddf783e2e459c6155efb523d9ad928ba1e08f734d3b8816bcb1b7$3863514") || 0,
+    "Skydive-v15.0.0-win-x64.zip": Object.freeze({
+      sha256: "094d542d9faddf783e2e459c6155efb523d9ad928ba1e08f734d3b8816bcb1b7",
+      sizeBytes: Number("863514") || 0,
       contentType: "application/zip",
     }),
-    $106074be24ba6e8cff58df052fac82057bc43f518fb1893899c3f1a681015d491$3267") || 0,
+    "SHA256SUMS.txt": Object.freeze({
+      sha256: "06074be24ba6e8cff58df052fac82057bc43f518fb1893899c3f1a681015d491",
+      sizeBytes: Number("267") || 0,
       contentType: "text/plain; charset=utf-8",
     }),
   }),
