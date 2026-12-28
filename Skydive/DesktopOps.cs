@@ -159,6 +159,43 @@ namespace DeskDiveTray
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool FindClose(IntPtr hFindFile);
 
+        private const uint Th32csSnapProcess = 0x00000002u;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct PROCESSENTRY32W
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
+
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport("kernel32.dll", EntryPoint = "Process32FirstW", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport("kernel32.dll", EntryPoint = "Process32NextW", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport("kernel32.dll", EntryPoint = "CloseHandle", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseToolhelpHandle(IntPtr hObject);
+
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO lpmi);
@@ -5830,17 +5867,850 @@ namespace DeskDiveTray
             }
         }
 
+        // ==================== Interruptible UI Wait & Pure-Sleep Detection (v15) ====================
+
+        private const int WaitDefaultTimeoutSec = 8;
+        private const int WaitMinTimeoutSec = 1;
+        private const int WaitMaxTimeoutSec = 25;
+        private const int WaitPollIntervalMs = 50;
+        private const int WaitMadIntervalMs = 450;
+        private const int WaitOcrIntervalMs = 1350;
+        private const int WaitOcrHardBudgetMs = 1100;
+        private const int WaitOcrMaxChars = 2400;
+        private const double WaitScreenChangeMadThreshold = 0.85;
+        private const int PureSleepMaxClampedSec = 60;
+        private const int ShellRedirectMaxWaitSec = 15;
+
+        private static readonly string[] PureSleepStatementSplitters = new string[] { "&&", ";", "\n" };
+
+        private static readonly Regex TrailingNullSinkRegex = new Regex(
+            @"(?:\s*\|\s*Out-Null|\s*2>&1|\s*[12*]?>\s*(?:\$null|nul))\s*$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
+            RegexTimeout);
+
+        private static readonly Regex PureStartSleepRegex = new Regex(
+            @"^(?:Microsoft\.PowerShell\.Utility\\)?(?:Start-Sleep|sleep)\s+(?:-(?:s|sec|second|seconds)(?:\s+|:)(?<sec>\d+(?:\.\d+)?)|-(?:m|ms|millisecond|milliseconds)(?:\s+|:)(?<ms>\d+)|(?<pos>\d+(?:\.\d+)?))$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
+            RegexTimeout);
+
+        private static readonly Regex PureTimeoutRegex = new Regex(
+            @"^timeout(?:\.exe)?\s+(?:(?:/nobreak\s+)?/t\s+(?<sec>\d+)(?:\s+/nobreak)?|(?<sec2>\d+)(?:\s+/nobreak)?)$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
+            RegexTimeout);
+
+        private static readonly Regex PureThreadSleepRegex = new Regex(
+            @"^\[(?:System\.Threading\.Thread|Threading\.Thread|Thread)\]::Sleep\(\s*(?<ms>\d+)\s*\)$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
+            RegexTimeout);
+
+        private static readonly Regex PurePingLocalhostRegex = new Regex(
+            @"^ping(?:\.exe)?\s+(?:(?:-4\s+|-6\s+)?-n\s+(?<cnt1>\d+)(?:\s+-w\s+\d+)?\s+(?:127\.0\.0\.1|localhost|::1)|(?:127\.0\.0\.1|localhost|::1)\s+(?:-4\s+|-6\s+)?-n\s+(?<cnt2>\d+)(?:\s+-w\s+\d+)?)$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
+            RegexTimeout);
+
+        private static readonly Regex ContainsSleepDirectiveRegex = new Regex(
+            @"(?:\bStart-Sleep\b|(?:^|[;&\r\n|])\s*sleep\s+(?:\d|-[sm])|\btimeout(?:\.exe)?\s+(?:/nobreak\s+)?/t\b|Thread\]::Sleep\s*\(|\bping(?:\.exe)?\s+(?:(?:-4\s+|-6\s+)?-n\s+\d+(?:\s+-w\s+\d+)?\s+(?:127\.0\.0\.1|localhost|::1)|(?:127\.0\.0\.1|localhost|::1)\s+(?:-4\s+|-6\s+)?-n\s+\d+))",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
+            RegexTimeout);
+
+        private sealed class QuickOcrResultBox
+        {
+            public volatile string Text;
+        }
+
+        private sealed class InterruptibleOcrGate
+        {
+            private readonly ManualResetEventSlim _ev = new ManualResetEventSlim(false);
+            private readonly CancellationTokenSource _cts;
+            private int _refs = 2;
+            private int _workerReleased = 0;
+            private int _callerReleased = 0;
+
+            public InterruptibleOcrGate(CancellationToken outerCancel)
+            {
+                _cts = CancellationTokenSource.CreateLinkedTokenSource(outerCancel);
+            }
+
+            public CancellationToken Token
+            {
+                get { return _cts.Token; }
+            }
+
+            public void CancelWork()
+            {
+                try { _cts.Cancel(); } catch { }
+            }
+
+            public void SignalAndReleaseWorker()
+            {
+                if (Interlocked.Exchange(ref _workerReleased, 1) != 0) return;
+                try { _ev.Set(); } catch { }
+                ReleaseOne();
+            }
+
+            public bool Wait(
+                int timeoutMs,
+                Func<bool> hasSteeringCallback,
+                CancellationToken cancel,
+                out bool wokeBySteering,
+                out bool cancelled)
+            {
+                wokeBySteering = false;
+                cancelled = false;
+
+                if (cancel.IsCancellationRequested)
+                {
+                    cancelled = true;
+                    CancelWork();
+                    return false;
+                }
+                if (SafeCheckSteering(hasSteeringCallback))
+                {
+                    wokeBySteering = true;
+                    CancelWork();
+                    return false;
+                }
+                if (timeoutMs <= 0)
+                {
+                    try { return _ev.IsSet; }
+                    catch { return false; }
+                }
+
+                Stopwatch waitSw = Stopwatch.StartNew();
+                while (true)
+                {
+                    if (cancel.IsCancellationRequested)
+                    {
+                        cancelled = true;
+                        CancelWork();
+                        return false;
+                    }
+                    if (SafeCheckSteering(hasSteeringCallback))
+                    {
+                        wokeBySteering = true;
+                        CancelWork();
+                        return false;
+                    }
+
+                    long remainingMs = (long)timeoutMs - waitSw.ElapsedMilliseconds;
+                    if (remainingMs <= 0L)
+                    {
+                        try { return _ev.IsSet; }
+                        catch { return false; }
+                    }
+
+                    int chunkMs = remainingMs < (long)WaitPollIntervalMs ? (int)remainingMs : WaitPollIntervalMs;
+                    try
+                    {
+                        if (_ev.Wait(chunkMs, cancel))
+                        {
+                            return true;
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        cancelled = true;
+                        CancelWork();
+                        return false;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        cancelled = cancel.IsCancellationRequested;
+                        return false;
+                    }
+                }
+            }
+
+            public void ReleaseCaller()
+            {
+                if (Interlocked.Exchange(ref _callerReleased, 1) != 0) return;
+                ReleaseOne();
+            }
+
+            private void ReleaseOne()
+            {
+                if (Interlocked.Decrement(ref _refs) == 0)
+                {
+                    try { _ev.Dispose(); } catch { }
+                    try { _cts.Dispose(); } catch { }
+                }
+            }
+        }
+
+        private static bool ContainsSleepDirective(string command)
+        {
+            if (string.IsNullOrWhiteSpace(command)) return false;
+            try
+            {
+                return ContainsSleepDirectiveRegex.IsMatch(command);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool TryExtractPureSleepDelaySeconds(string shellCommand, out int sleepSeconds)
+        {
+            sleepSeconds = 0;
+            if (string.IsNullOrWhiteSpace(shellCommand)) return false;
+
+            string trimmedAll = shellCommand.Trim();
+            if (trimmedAll.Length == 0 || trimmedAll.Length > 512) return false;
+
+            // Reject PowerShell backtick obfuscation and invalid leading/trailing/empty && chaining
+            if (trimmedAll.IndexOf('`') >= 0) return false;
+            if (trimmedAll.StartsWith("&&", StringComparison.Ordinal) ||
+                trimmedAll.EndsWith("&&", StringComparison.Ordinal) ||
+                trimmedAll.IndexOf("&&&&", StringComparison.Ordinal) >= 0)
+            {
+                return false;
+            }
+
+            try
+            {
+                string normalized = trimmedAll.Replace("\r\n", "\n").Replace("\r", "\n");
+                string[] parts = normalized.Split(PureSleepStatementSplitters, StringSplitOptions.None);
+                double totalMs = 0.0;
+                int matchedSegments = 0;
+
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    string stmt = parts[i].Trim();
+                    if (stmt.Length == 0) continue;
+
+                    string core = StripTrailingNullSinks(stmt);
+                    if (core.Length == 0) return false;
+
+                    double segMs;
+                    if (!TryParseSinglePureSleepMs(core, out segMs) || segMs <= 0.0)
+                    {
+                        return false;
+                    }
+
+                    totalMs += segMs;
+                    if (totalMs > (double)PureSleepMaxClampedSec * 1000.0)
+                    {
+                        totalMs = (double)PureSleepMaxClampedSec * 1000.0;
+                    }
+                    matchedSegments++;
+                }
+
+                if (matchedSegments == 0 || totalMs <= 0.0) return false;
+
+                int totalSec = (int)Math.Ceiling(totalMs / 1000.0);
+                if (totalSec < 1) totalSec = 1;
+                if (totalSec > PureSleepMaxClampedSec) totalSec = PureSleepMaxClampedSec;
+                sleepSeconds = totalSec;
+                return true;
+            }
+            catch
+            {
+                sleepSeconds = 0;
+                return false;
+            }
+        }
+
+        private static string StripTrailingNullSinks(string stmt)
+        {
+            string cur = stmt != null ? stmt.Trim() : "";
+            for (int iter = 0; iter < 4 && cur.Length > 0; iter++)
+            {
+                Match m = TrailingNullSinkRegex.Match(cur);
+                if (!m.Success) break;
+                // Do not match append redirection (">>") as a null sink
+                if (m.Index > 0 && cur[m.Index] == '>' && cur[m.Index - 1] == '>') break;
+                cur = cur.Substring(0, m.Index).Trim();
+            }
+            return cur;
+        }
+
+        private static bool TryParseSinglePureSleepMs(string core, out double segmentMs)
+        {
+            segmentMs = 0.0;
+            if (string.IsNullOrEmpty(core)) return false;
+
+            Match mStart = PureStartSleepRegex.Match(core);
+            if (mStart.Success)
+            {
+                Group gSec = mStart.Groups["sec"];
+                if (!gSec.Success) gSec = mStart.Groups["pos"];
+                if (gSec.Success)
+                {
+                    double secs;
+                    if (!double.TryParse(gSec.Value, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out secs) ||
+                        double.IsNaN(secs) || double.IsInfinity(secs) || secs <= 0.0)
+                    {
+                        return false;
+                    }
+                    if (secs > (double)PureSleepMaxClampedSec) secs = (double)PureSleepMaxClampedSec;
+                    segmentMs = secs * 1000.0;
+                    return true;
+                }
+
+                Group gMs = mStart.Groups["ms"];
+                if (gMs.Success)
+                {
+                    double msVal;
+                    if (!double.TryParse(gMs.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out msVal) ||
+                        double.IsNaN(msVal) || double.IsInfinity(msVal) || msVal <= 0.0)
+                    {
+                        return false;
+                    }
+                    if (msVal > (double)PureSleepMaxClampedSec * 1000.0) msVal = (double)PureSleepMaxClampedSec * 1000.0;
+                    segmentMs = msVal;
+                    return true;
+                }
+
+                return false;
+            }
+
+            Match mTimeout = PureTimeoutRegex.Match(core);
+            if (mTimeout.Success)
+            {
+                Group gSec = mTimeout.Groups["sec"];
+                if (!gSec.Success) gSec = mTimeout.Groups["sec2"];
+                double secs;
+                if (!gSec.Success ||
+                    !double.TryParse(gSec.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out secs) ||
+                    double.IsNaN(secs) || double.IsInfinity(secs) || secs <= 0.0)
+                {
+                    return false;
+                }
+                if (secs > (double)PureSleepMaxClampedSec) secs = (double)PureSleepMaxClampedSec;
+                segmentMs = secs * 1000.0;
+                return true;
+            }
+
+            Match mThread = PureThreadSleepRegex.Match(core);
+            if (mThread.Success)
+            {
+                double msVal;
+                if (!double.TryParse(mThread.Groups["ms"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out msVal) ||
+                    double.IsNaN(msVal) || double.IsInfinity(msVal) || msVal <= 0.0)
+                {
+                    return false;
+                }
+                if (msVal > (double)PureSleepMaxClampedSec * 1000.0) msVal = (double)PureSleepMaxClampedSec * 1000.0;
+                segmentMs = msVal;
+                return true;
+            }
+
+            Match mPing = PurePingLocalhostRegex.Match(core);
+            if (mPing.Success)
+            {
+                Group gCnt = mPing.Groups["cnt1"];
+                if (!gCnt.Success) gCnt = mPing.Groups["cnt2"];
+                double cnt;
+                if (!gCnt.Success ||
+                    !double.TryParse(gCnt.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out cnt) ||
+                    double.IsNaN(cnt) || double.IsInfinity(cnt) || cnt <= 0.0)
+                {
+                    return false;
+                }
+                double pingSecs = cnt > 1.0 ? (cnt - 1.0) : 1.0;
+                if (pingSecs > (double)PureSleepMaxClampedSec) pingSecs = (double)PureSleepMaxClampedSec;
+                segmentMs = pingSecs * 1000.0;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool SafeCheckSteering(Func<bool> hasSteeringCallback)
+        {
+            if (hasSteeringCallback == null) return false;
+            try
+            {
+                return hasSteeringCallback();
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string SafeGetForegroundProcessAndTitle()
+        {
+            try
+            {
+                return ScreenAndUia.GetForegroundProcessAndTitle() ?? "";
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static double SafeComputeGrayThumbMad(byte[] thumbA, byte[] thumbB)
+        {
+            if (thumbA == null || thumbB == null || thumbA.Length == 0 || thumbA.Length != thumbB.Length)
+            {
+                return 0.0;
+            }
+            try
+            {
+                double mad = ScreenAndUia.ComputeGrayThumbMad(thumbA, thumbB);
+                if (double.IsNaN(mad) || double.IsInfinity(mad) || mad < 0.0) return 0.0;
+                return mad;
+            }
+            catch
+            {
+                return 0.0;
+            }
+        }
+
+        private static void LogWaitForUiDone(
+            string normCond,
+            bool conditionMet,
+            bool wokeBySteering,
+            long elapsedMs,
+            double maxMad)
+        {
+            TrayLogger.Log(string.Format(
+                CultureInfo.InvariantCulture,
+                "WAIT_FOR_UI_DONE cond={0} met={1} steered={2} elapsed_ms={3} max_mad={4:0.00}",
+                normCond,
+                conditionMet,
+                wokeBySteering,
+                elapsedMs,
+                maxMad));
+        }
+
+        private static bool TryRunInterruptibleQuickOcr(
+            int maxChars,
+            int ocrHardBudgetMs,
+            Func<bool> hasSteeringCallback,
+            CancellationToken cancel,
+            out string ocrText,
+            out bool wokeBySteering,
+            out bool cancelled)
+        {
+            ocrText = "";
+            wokeBySteering = false;
+            cancelled = false;
+
+            if (cancel.IsCancellationRequested)
+            {
+                cancelled = true;
+                return false;
+            }
+            if (SafeCheckSteering(hasSteeringCallback))
+            {
+                wokeBySteering = true;
+                return false;
+            }
+
+            int effectiveBudgetMs = ocrHardBudgetMs;
+            if (effectiveBudgetMs < 120) effectiveBudgetMs = 120;
+            if (effectiveBudgetMs > WaitOcrHardBudgetMs) effectiveBudgetMs = WaitOcrHardBudgetMs;
+
+            var box = new QuickOcrResultBox();
+            InterruptibleOcrGate gate = null;
+            bool workerQueued = false;
+            try
+            {
+                gate = new InterruptibleOcrGate(cancel);
+                CancellationToken ocrToken = gate.Token;
+                InterruptibleOcrGate localGate = gate;
+
+                ThreadPool.QueueUserWorkItem(delegate(object state)
+                {
+                    try
+                    {
+                        box.Text = ScreenAndUia.CaptureForegroundQuickOcrSummary(maxChars, ocrToken) ?? "";
+                    }
+                    catch
+                    {
+                        box.Text = "";
+                    }
+                    finally
+                    {
+                        localGate.SignalAndReleaseWorker();
+                    }
+                });
+                workerQueued = true;
+
+                bool completed = gate.Wait(
+                    effectiveBudgetMs,
+                    hasSteeringCallback,
+                    cancel,
+                    out wokeBySteering,
+                    out cancelled);
+
+                if (cancelled || wokeBySteering)
+                {
+                    gate.CancelWork();
+                    return false;
+                }
+
+                if (completed)
+                {
+                    ocrText = box.Text ?? "";
+                    return true;
+                }
+
+                gate.CancelWork();
+                ocrText = box.Text ?? "";
+                return !string.IsNullOrEmpty(ocrText);
+            }
+            catch
+            {
+                ocrText = "";
+                return false;
+            }
+            finally
+            {
+                if (gate != null)
+                {
+                    if (!workerQueued) gate.SignalAndReleaseWorker();
+                    gate.ReleaseCaller();
+                }
+            }
+        }
+
+        public static string WaitForUiChange(
+            int timeoutSec,
+            string expectCondition,
+            string expectText,
+            Func<bool> hasSteeringCallback,
+            CancellationToken cancel,
+            out bool wokeBySteering,
+            out bool conditionMet,
+            out long elapsedMs)
+        {
+            wokeBySteering = false;
+            conditionMet = false;
+            elapsedMs = 0L;
+
+            int clampedSec = timeoutSec <= 0 ? WaitDefaultTimeoutSec : timeoutSec;
+            if (clampedSec < WaitMinTimeoutSec) clampedSec = WaitMinTimeoutSec;
+            if (clampedSec > WaitMaxTimeoutSec) clampedSec = WaitMaxTimeoutSec;
+
+            string needle = expectText != null ? expectText.Trim() : "";
+            string rawCond = expectCondition != null ? expectCondition.Trim().ToLowerInvariant() : "";
+            string normCond;
+            if (rawCond == "queue_cleared" || rawCond == "stop_gone")
+            {
+                normCond = rawCond;
+            }
+            else if (rawCond == "text_appeared" && needle.Length > 0)
+            {
+                normCond = "text_appeared";
+            }
+            else
+            {
+                normCond = "screen_change";
+            }
+
+            Stopwatch sw = Stopwatch.StartNew();
+            double maxMad = 0.0;
+
+            if (cancel.IsCancellationRequested)
+            {
+                elapsedMs = sw.ElapsedMilliseconds;
+                LogWaitForUiDone(normCond, false, false, elapsedMs, maxMad);
+                return "wait_cancelled: elapsed_ms=" + elapsedMs;
+            }
+            if (SafeCheckSteering(hasSteeringCallback))
+            {
+                wokeBySteering = true;
+                elapsedMs = sw.ElapsedMilliseconds;
+                LogWaitForUiDone(normCond, false, true, elapsedMs, maxMad);
+                return "wait_preempted_by_user_steering: elapsed_ms=" + elapsedMs;
+            }
+
+            string baseFg = SafeGetForegroundProcessAndTitle();
+            byte[] baseThumb = CaptureReadingScrollThumb64x48();
+
+            if (cancel.IsCancellationRequested)
+            {
+                elapsedMs = sw.ElapsedMilliseconds;
+                LogWaitForUiDone(normCond, false, false, elapsedMs, maxMad);
+                return "wait_cancelled: elapsed_ms=" + elapsedMs;
+            }
+            if (SafeCheckSteering(hasSteeringCallback))
+            {
+                wokeBySteering = true;
+                elapsedMs = sw.ElapsedMilliseconds;
+                LogWaitForUiDone(normCond, false, true, elapsedMs, maxMad);
+                return "wait_preempted_by_user_steering: elapsed_ms=" + elapsedMs;
+            }
+
+            long timeoutMs = (long)clampedSec * 1000L;
+            long effectiveOcrIntervalMs = timeoutMs < (long)WaitOcrIntervalMs
+                ? Math.Max(450L, timeoutMs / 2L)
+                : (long)WaitOcrIntervalMs;
+            long lastMadCheckMs = 0L;
+            long lastOcrCheckMs = 0L;
+            bool needOcrCondition = normCond != "screen_change";
+            string extraDetail = "";
+            string lastSignalSummary = "";
+
+            while (true)
+            {
+                if (cancel.IsCancellationRequested)
+                {
+                    elapsedMs = sw.ElapsedMilliseconds;
+                    LogWaitForUiDone(normCond, false, false, elapsedMs, maxMad);
+                    return "wait_cancelled: elapsed_ms=" + elapsedMs;
+                }
+                if (SafeCheckSteering(hasSteeringCallback))
+                {
+                    wokeBySteering = true;
+                    elapsedMs = sw.ElapsedMilliseconds;
+                    LogWaitForUiDone(normCond, false, true, elapsedMs, maxMad);
+                    return "wait_preempted_by_user_steering: elapsed_ms=" + elapsedMs;
+                }
+
+                long nowMs = sw.ElapsedMilliseconds;
+                if (nowMs >= timeoutMs)
+                {
+                    break;
+                }
+
+                bool triggerOcrNow = false;
+                string curFg = baseFg;
+                byte[] curThumb = null;
+                double currentMad = 0.0;
+                bool fgChanged = false;
+
+                if (nowMs - lastMadCheckMs >= (long)WaitMadIntervalMs)
+                {
+                    lastMadCheckMs = nowMs;
+                    curFg = SafeGetForegroundProcessAndTitle();
+                    fgChanged = !string.IsNullOrEmpty(curFg) &&
+                        !string.IsNullOrEmpty(baseFg) &&
+                        !string.Equals(curFg, baseFg, StringComparison.Ordinal);
+
+                    curThumb = CaptureReadingScrollThumb64x48();
+                    if (baseThumb != null && curThumb != null && baseThumb.Length == curThumb.Length)
+                    {
+                        currentMad = SafeComputeGrayThumbMad(baseThumb, curThumb);
+                        if (currentMad > maxMad) maxMad = currentMad;
+                    }
+                    else if (baseThumb == null && curThumb != null)
+                    {
+                        baseThumb = curThumb;
+                    }
+
+                    if (!needOcrCondition)
+                    {
+                        if (fgChanged || currentMad >= WaitScreenChangeMadThreshold)
+                        {
+                            conditionMet = true;
+                            extraDetail = fgChanged
+                                ? (" fg=" + SecurityPolicy.SanitizeWindowDescForLog(curFg))
+                                : string.Format(CultureInfo.InvariantCulture, " mad={0:0.00}", currentMad);
+                            break;
+                        }
+                    }
+                    else if ((currentMad >= WaitScreenChangeMadThreshold || fgChanged) &&
+                             (nowMs - lastOcrCheckMs >= 400L))
+                    {
+                        triggerOcrNow = true;
+                    }
+                }
+
+                if (needOcrCondition && !triggerOcrNow && (nowMs - lastOcrCheckMs >= effectiveOcrIntervalMs))
+                {
+                    triggerOcrNow = true;
+                }
+
+                if (triggerOcrNow)
+                {
+                    long remainingBeforeOcrMs = timeoutMs - sw.ElapsedMilliseconds;
+                    if (remainingBeforeOcrMs < 120L)
+                    {
+                        triggerOcrNow = false;
+                    }
+                }
+
+                if (triggerOcrNow)
+                {
+                    long remainingForOcrMs = timeoutMs - sw.ElapsedMilliseconds;
+                    int dynamicOcrBudgetMs = Math.Min(
+                        WaitOcrHardBudgetMs,
+                        Math.Max(120, (int)Math.Min((long)int.MaxValue, remainingForOcrMs)));
+
+                    string ocrText;
+                    bool ocrSteered;
+                    bool ocrCancelled;
+                    TryRunInterruptibleQuickOcr(
+                        WaitOcrMaxChars,
+                        dynamicOcrBudgetMs,
+                        hasSteeringCallback,
+                        cancel,
+                        out ocrText,
+                        out ocrSteered,
+                        out ocrCancelled);
+
+                    if (ocrCancelled)
+                    {
+                        elapsedMs = sw.ElapsedMilliseconds;
+                        LogWaitForUiDone(normCond, false, false, elapsedMs, maxMad);
+                        return "wait_cancelled: elapsed_ms=" + elapsedMs;
+                    }
+                    if (ocrSteered)
+                    {
+                        wokeBySteering = true;
+                        elapsedMs = sw.ElapsedMilliseconds;
+                        LogWaitForUiDone(normCond, false, true, elapsedMs, maxMad);
+                        return "wait_preempted_by_user_steering: elapsed_ms=" + elapsedMs;
+                    }
+
+                    lastOcrCheckMs = sw.ElapsedMilliseconds;
+                    string fgForSignals = !string.IsNullOrEmpty(curFg) ? curFg : SafeGetForegroundProcessAndTitle();
+
+                    UiStateSignals signals = null;
+                    try
+                    {
+                        signals = ScreenAndUia.AnalyzeUiStateSignals(
+                            fgForSignals ?? "",
+                            ocrText ?? "",
+                            new List<UiMark>());
+                    }
+                    catch
+                    {
+                        signals = null;
+                    }
+
+                    if (signals != null && !string.IsNullOrEmpty(signals.SummaryLine))
+                    {
+                        lastSignalSummary = SecurityPolicy.ScrubSecretsForLog(signals.SummaryLine);
+                    }
+
+                    bool metNow = false;
+                    if (normCond == "queue_cleared")
+                    {
+                        if (signals != null && !string.IsNullOrWhiteSpace(ocrText) && !signals.HasQueuedMessages)
+                        {
+                            metNow = true;
+                        }
+                    }
+                    else if (normCond == "stop_gone")
+                    {
+                        if (signals != null && !string.IsNullOrWhiteSpace(ocrText) && !signals.IsAgentBusyGenerating)
+                        {
+                            metNow = true;
+                        }
+                    }
+                    else if (normCond == "text_appeared")
+                    {
+                        if ((!string.IsNullOrEmpty(ocrText) &&
+                             ocrText.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                            (!string.IsNullOrEmpty(fgForSignals) &&
+                             fgForSignals.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0))
+                        {
+                            metNow = true;
+                        }
+                    }
+
+                    if (metNow)
+                    {
+                        conditionMet = true;
+                        extraDetail = " ocr_verified=True";
+                        break;
+                    }
+
+                    // Advance baseline after visual change so subsequent MAD detects incremental progress
+                    if (currentMad >= WaitScreenChangeMadThreshold && curThumb != null)
+                    {
+                        baseThumb = curThumb;
+                    }
+                    if (fgChanged && !string.IsNullOrEmpty(curFg))
+                    {
+                        baseFg = curFg;
+                    }
+                }
+
+                long remainingMs = timeoutMs - sw.ElapsedMilliseconds;
+                if (remainingMs <= 0L)
+                {
+                    break;
+                }
+                int sleepMs = remainingMs < (long)WaitPollIntervalMs ? (int)remainingMs : WaitPollIntervalMs;
+                if (SleepCancellable(sleepMs, cancel))
+                {
+                    elapsedMs = sw.ElapsedMilliseconds;
+                    LogWaitForUiDone(normCond, false, false, elapsedMs, maxMad);
+                    return "wait_cancelled: elapsed_ms=" + elapsedMs;
+                }
+            }
+
+            elapsedMs = sw.ElapsedMilliseconds;
+            LogWaitForUiDone(normCond, conditionMet, wokeBySteering, elapsedMs, maxMad);
+
+            string signalSuffix = string.IsNullOrEmpty(lastSignalSummary) ? "" : (" signals=" + lastSignalSummary);
+            if (conditionMet)
+            {
+                return string.Format(
+                    CultureInfo.InvariantCulture,
+                    "wait_for_ui_ok: cond={0} elapsed_ms={1} max_mad={2:0.00}{3}{4}",
+                    normCond,
+                    elapsedMs,
+                    maxMad,
+                    extraDetail,
+                    signalSuffix);
+            }
+
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "wait_for_ui_timeout: cond={0} elapsed_ms={1} max_mad={2:0.00}{3}",
+                normCond,
+                elapsedMs,
+                maxMad,
+                signalSuffix);
+        }
+
         // ==================== Hardened Cancelable RunShell ====================
 
         public static string RunShell(string command)
         {
-            return RunShell(command, CancellationToken.None);
+            return RunShell(command, CancellationToken.None, null);
         }
 
         public static string RunShell(string command, CancellationToken cancel)
         {
+            return RunShell(command, cancel, null);
+        }
+
+        public static string RunShell(
+            string command,
+            CancellationToken cancel,
+            Func<bool> hasSteeringCallback)
+        {
             if (string.IsNullOrEmpty(command)) return "error: empty command";
             if (cancel.IsCancellationRequested) return "shell_cancelled";
+
+            // Pure sleep allowlist runs BEFORE SecurityPolicy.CheckShellCommandPolicy so pure wait
+            // commands never spawn powershell.exe and never pay cold RegexOptions.Compiled JIT cost.
+            int pureSleepSec;
+            if (TryExtractPureSleepDelaySeconds(command, out pureSleepSec) && pureSleepSec >= 2)
+            {
+                int waitSec = pureSleepSec > ShellRedirectMaxWaitSec ? ShellRedirectMaxWaitSec : pureSleepSec;
+                bool wokeBySteering;
+                bool conditionMet;
+                long waitElapsedMs;
+                string waitRes = WaitForUiChange(
+                    waitSec,
+                    "screen_change",
+                    null,
+                    hasSteeringCallback,
+                    cancel,
+                    out wokeBySteering,
+                    out conditionMet,
+                    out waitElapsedMs);
+                TrayLogger.Log(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "SHELL_SLEEP_REDIRECTED_TO_WAIT_FOR_UI requested_s={0} clamped_s={1} steered={2} met={3} elapsed_ms={4}",
+                    pureSleepSec,
+                    waitSec,
+                    wokeBySteering,
+                    conditionMet,
+                    waitElapsedMs));
+                return "shell_sleep_redirected_to_wait_for_ui: " + waitRes;
+            }
 
             bool needsConfirm;
             string denyReason;
@@ -5870,6 +6740,13 @@ namespace DeskDiveTray
             }
 
             if (cancel.IsCancellationRequested) return "shell_cancelled";
+
+            bool preemptOnSteering = hasSteeringCallback != null && ContainsSleepDirective(command);
+            if (preemptOnSteering && SafeCheckSteering(hasSteeringCallback))
+            {
+                TrayLogger.Log("SHELL_PREEMPTED_BY_USER_STEERING elapsed_ms=0");
+                return "shell_preempted_by_user_steering";
+            }
 
             try
             {
@@ -5940,6 +6817,8 @@ namespace DeskDiveTray
 
                         bool exited = false;
                         bool cancelled = false;
+                        bool steered = false;
+                        int waitSliceMs = preemptOnSteering ? WaitPollIntervalMs : 100;
                         var sw = Stopwatch.StartNew();
 
                         while (true)
@@ -5949,7 +6828,12 @@ namespace DeskDiveTray
                                 cancelled = true;
                                 break;
                             }
-                            if (p.WaitForExit(100))
+                            if (preemptOnSteering && SafeCheckSteering(hasSteeringCallback))
+                            {
+                                steered = true;
+                                break;
+                            }
+                            if (p.WaitForExit(waitSliceMs))
                             {
                                 exited = true;
                                 break;
@@ -5965,7 +6849,13 @@ namespace DeskDiveTray
                             KillProcessTree(p);
                             try { p.CancelOutputRead(); } catch { }
                             try { p.CancelErrorRead(); } catch { }
-                            return cancelled ? "shell_cancelled" : "error: shell_timeout";
+                            if (cancelled) return "shell_cancelled";
+                            if (steered)
+                            {
+                                TrayLogger.Log("SHELL_PREEMPTED_BY_USER_STEERING elapsed_ms=" + sw.ElapsedMilliseconds);
+                                return "shell_preempted_by_user_steering";
+                            }
+                            return "error: shell_timeout";
                         }
 
                         outGate.Wait(400);
@@ -6106,27 +6996,91 @@ namespace DeskDiveTray
             if (p == null) return;
             int pid = 0;
             try { pid = p.Id; } catch { }
-            if (pid > 0)
+
+            if (pid > 0 && (uint)pid != CurrentPid)
             {
-                try
-                {
-                    var tk = new ProcessStartInfo();
-                    tk.FileName = Path.Combine(Environment.SystemDirectory, "taskkill.exe");
-                    tk.Arguments = "/PID " + pid + " /T /F";
-                    tk.UseShellExecute = false;
-                    tk.CreateNoWindow = true;
-                    using (Process killer = Process.Start(tk))
-                    {
-                        if (killer != null) killer.WaitForExit(2500);
-                    }
-                }
-                catch { }
+                KillDescendantProcessesNative((uint)pid);
             }
+
             try
             {
                 if (!p.HasExited) p.Kill();
             }
             catch { }
+        }
+
+        private static void KillDescendantProcessesNative(uint rootPid)
+        {
+            IntPtr snap = IntPtr.Zero;
+            try
+            {
+                snap = CreateToolhelp32Snapshot(Th32csSnapProcess, 0u);
+                if (snap == IntPtr.Zero || snap == InvalidFindHandle) return;
+
+                var childrenByParent = new Dictionary<uint, List<uint>>(64);
+                PROCESSENTRY32W pe = new PROCESSENTRY32W();
+                pe.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+
+                if (Process32FirstW(snap, ref pe))
+                {
+                    do
+                    {
+                        uint procId = pe.th32ProcessID;
+                        uint parentId = pe.th32ParentProcessID;
+                        if (procId != 0u && procId != 4u && procId != parentId)
+                        {
+                            List<uint> list;
+                            if (!childrenByParent.TryGetValue(parentId, out list))
+                            {
+                                list = new List<uint>(4);
+                                childrenByParent[parentId] = list;
+                            }
+                            list.Add(procId);
+                        }
+                    }
+                    while (Process32NextW(snap, ref pe));
+                }
+
+                var descendants = new List<uint>(8);
+                var visited = new HashSet<uint>();
+                var queue = new Queue<uint>();
+                visited.Add(rootPid);
+                queue.Enqueue(rootPid);
+
+                while (queue.Count > 0)
+                {
+                    uint cur = queue.Dequeue();
+                    List<uint> kids;
+                    if (!childrenByParent.TryGetValue(cur, out kids)) continue;
+                    for (int i = 0; i < kids.Count; i++)
+                    {
+                        uint kid = kids[i];
+                        if (kid == CurrentPid || !visited.Add(kid)) continue;
+                        descendants.Add(kid);
+                        queue.Enqueue(kid);
+                    }
+                }
+
+                for (int i = descendants.Count - 1; i >= 0; i--)
+                {
+                    try
+                    {
+                        using (Process child = Process.GetProcessById((int)descendants[i]))
+                        {
+                            if (!child.HasExited) child.Kill();
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (snap != IntPtr.Zero && snap != InvalidFindHandle)
+                {
+                    try { CloseToolhelpHandle(snap); } catch { }
+                }
+            }
         }
 
         // ==================== Native Power Tools: BrowserControl, FileOps, SystemControl ====================

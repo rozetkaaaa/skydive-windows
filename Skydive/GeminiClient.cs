@@ -799,6 +799,11 @@ namespace DeskDiveTray
         private const string PrunedScreenPlaceholder = "[экран и UIA предыдущего шага скрыты]";
         private const string UserCmdStartMarker = "=== КОМАНДА ПОЛЬЗОВАТЕЛЯ ===";
         private const string UserCmdEndMarker = "=== КОНЕЦ КОМАНДЫ ПОЛЬЗОВАТЕЛЯ ===";
+        private const string MissionStateStartMarker = "[MISSION_STATE]";
+        private const string MissionStateEndMarker = "[/MISSION_STATE]";
+        private const string UiStateSignalsMarker = "[UI_STATE_SIGNALS]";
+        private const string UiStateSignalsPrefix = "[UI_STATE_SIGNALS] ";
+        private const string UiStateSignalsSanitizedPrefix = "(UI_STATE_SIGNALS) ";
 
         // v9 Dedicated Cloud STT primary (656ms noisy RU, 451ms silence, separate RPM quota) -> 3.5-transcribe -> 3.5-flash-lite fallback
         private static readonly string[] AsrModels = new string[]
@@ -827,7 +832,7 @@ namespace DeskDiveTray
         {
             new ModelSpec("gemini-3-flash-preview", "MEDIUM", 14000, 2048, 6500),
             new ModelSpec("gemini-3.5-flash-lite", "MEDIUM", 10000, 1536, 0),
-            new ModelSpec("gemini-3.1-flash-lite", "LOW", 8000, 1024, 0)
+            new ModelSpec("gemini-3.1-flash-lite", "MEDIUM", 10000, 1536, 0)
         };
 
         private static readonly string[] VerboseContextMarkers = new string[]
@@ -1041,6 +1046,10 @@ namespace DeskDiveTray
         {
             get { return DeepSmartChain[0].Model; }
         }
+
+        // C-R1-05 / S-R1-02: Optional per-task Step-N failover handover builder invoked immediately when
+        // ProviderRouter fails over from a CLI bridge (codex_cli/claude_cli) to Gemini REST within the same step.
+        public Func<string, string, string> MidStepFailoverHandoverBuilder;
 
         // Async DNS + TCP + TLS pre-warm against generativelanguage.googleapis.com (1 socket default, idle-only).
         public void PreWarmConnectionAsync()
@@ -3017,6 +3026,8 @@ namespace DeskDiveTray
             int routerTimeoutMs = forceDeepSmart ? 25000 : 16000;
             int priorRouterStatus = 0;
             string priorRouterErr = string.Empty;
+            string failedCliForHandover = null;
+            ProviderRouter.LastFailedCliBridgeFamily = null;
 
             // 1a. Explicit non-Gemini / hybrid_fast_deep strategy:
             //     - hybrid_fast_deep + VoiceFastAction + IsGeminiTopHealthyFallbackKey(): 0ms direct handoff to Gemini fast REST
@@ -3049,6 +3060,11 @@ namespace DeskDiveTray
                     {
                         skipExplicitRouterInCore = true;
                         priorRouterErr = "cli_circuit_bypass:" + (cbReason ?? "cooldown");
+                        if (string.Equals(strategy, CliBridgeProvider.BridgeCodex, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(strategy, CliBridgeProvider.BridgeClaude, StringComparison.OrdinalIgnoreCase))
+                        {
+                            failedCliForHandover = strategy;
+                        }
                         TrayLogger.Log(string.Format(
                             CultureInfo.InvariantCulture,
                             "PROVIDER_ROUTER CIRCUIT_BYPASS step={0} strategy={1} reason={2} rem_sec={3} target=gemini",
@@ -3115,6 +3131,7 @@ namespace DeskDiveTray
                             return null;
                         }
 
+                        failedCliForHandover = ProviderRouter.LastFailedCliBridgeFamily;
                         priorRouterStatus = routerStatus;
                         priorRouterErr = routerErr;
                         TrayLogger.Log(string.Format(
@@ -3189,6 +3206,7 @@ namespace DeskDiveTray
                         return null;
                     }
 
+                    failedCliForHandover = ProviderRouter.LastFailedCliBridgeFamily;
                     priorRouterStatus = routerStatus;
                     priorRouterErr = routerErr;
                     TrayLogger.Log(string.Format(
@@ -3207,6 +3225,8 @@ namespace DeskDiveTray
 
             if (hasAnyGeminiKey)
             {
+                List<object> effectiveRestContents = TryApplyMidStepFailoverHandover(contents, failedCliForHandover);
+
                 if (_enableLiveBrainWs && preferLiveWs && !forceDeepSmart)
                 {
                     string liveModel;
@@ -3215,7 +3235,7 @@ namespace DeskDiveTray
                     Dictionary<string, object> liveResp = _liveBrain.TryGenerateTurn(
                         key,
                         systemPrompt,
-                        contents,
+                        effectiveRestContents,
                         tools,
                         LiveBrainTurnTimeoutMs,
                         cancel,
@@ -3270,7 +3290,7 @@ namespace DeskDiveTray
                 long restMs;
                 Dictionary<string, object> restResp = GenerateContentCore(
                     systemPrompt,
-                    contents,
+                    effectiveRestContents,
                     tools,
                     forceDeepSmart,
                     thinkingOverride,
@@ -3437,8 +3457,10 @@ namespace DeskDiveTray
             int directRouterFallbackStatus = 0;
             string directRouterFallbackErr = string.Empty;
             bool directBypassedOrDeferred = false;
+            string directFailedCliForHandover = null;
             if (!skipExplicitProviderRouter && IsExplicitNonGeminiStrategy(activeStrategy))
             {
+                ProviderRouter.LastFailedCliBridgeFamily = null;
                 AiWorkload directWorkload = SelectAiWorkload(preferDeepModel, contents, tools);
                 bool directHybridFastGemini =
                     string.Equals(activeStrategy, ProviderRouter.StrategyHybridFastDeep, StringComparison.OrdinalIgnoreCase) &&
@@ -3463,6 +3485,11 @@ namespace DeskDiveTray
                     if (bypassToGemini)
                     {
                         directBypassedOrDeferred = true;
+                        if (string.Equals(activeStrategy, CliBridgeProvider.BridgeCodex, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(activeStrategy, CliBridgeProvider.BridgeClaude, StringComparison.OrdinalIgnoreCase))
+                        {
+                            directFailedCliForHandover = activeStrategy;
+                        }
                         TrayLogger.Log(string.Format(
                             CultureInfo.InvariantCulture,
                             "PROVIDER_ROUTER CIRCUIT_BYPASS direct strategy={0} reason={1} rem_sec={2} target=gemini",
@@ -3513,11 +3540,17 @@ namespace DeskDiveTray
                             errorText = "cancelled";
                             return null;
                         }
+                        directFailedCliForHandover = ProviderRouter.LastFailedCliBridgeFamily;
                         directBypassedOrDeferred = directDeferred;
                         directRouterFallbackStatus = directRouterStatus;
                         directRouterFallbackErr = directRouterErr;
                     }
                 }
+            }
+
+            if (!string.IsNullOrEmpty(directFailedCliForHandover))
+            {
+                contents = TryApplyMidStepFailoverHandover(contents, directFailedCliForHandover);
             }
 
             string key = EnsureApiKey();
@@ -6019,10 +6052,21 @@ namespace DeskDiveTray
                 }
             }
 
+            bool isDeepSpec = string.Equals(spec.ThinkingLevel, "MEDIUM", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(spec.ThinkingLevel, "HIGH", StringComparison.OrdinalIgnoreCase);
+
             string target = !string.IsNullOrEmpty(normalizedOverride) ? normalizedOverride : spec.ThinkingLevel;
             if (string.IsNullOrEmpty(target)) return string.Empty;
 
-            // Cap degraded last-resort gemini-3.1-flash-lite to at most LOW (prevents timeouts/degeneration)
+            // Skydive v15: When forceDeepSmart / DeepSmartChain is active (spec.ThinkingLevel == "MEDIUM"),
+            // keep "MEDIUM" thinking even when primary gemini-3-flash-preview is in cooldown and fallback
+            // hits gemini-3.5-flash-lite or gemini-3.1-flash-lite (never silently drop deep tasks to MINIMAL/LOW).
+            if (isDeepSpec)
+            {
+                return "MEDIUM";
+            }
+
+            // Cap degraded last-resort gemini-3.1-flash-lite to at most LOW on fast chains (prevents timeouts/degeneration)
             if (spec.Model.IndexOf("3.1-flash-lite", StringComparison.OrdinalIgnoreCase) >= 0 &&
                 !string.Equals(target, "MINIMAL", StringComparison.OrdinalIgnoreCase) &&
                 !string.Equals(target, "LOW", StringComparison.OrdinalIgnoreCase))
@@ -6044,23 +6088,13 @@ namespace DeskDiveTray
                 return "MEDIUM";
             }
 
-            // RC-6: Cap gemini-3-flash-preview to MEDIUM max on DeepSmart and LOW max on SmartFast/TurboLite
+            // RC-6: Cap gemini-3-flash-preview to LOW max on SmartFast/TurboLite
             if (IsFlashPreviewModel(spec.Model))
             {
-                if (string.Equals(spec.ThinkingLevel, "MEDIUM", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(target, "MEDIUM", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(target, "HIGH", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (string.Equals(target, "HIGH", StringComparison.OrdinalIgnoreCase))
-                    {
-                        return "MEDIUM";
-                    }
-                }
-                else
-                {
-                    if (string.Equals(target, "MEDIUM", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(target, "HIGH", StringComparison.OrdinalIgnoreCase))
-                    {
-                        return "LOW";
-                    }
+                    return "LOW";
                 }
             }
 
@@ -6454,6 +6488,11 @@ namespace DeskDiveTray
 
         public static string ResolveActualThinkingLevel(string model, string requestedThinking)
         {
+            return ResolveActualThinkingLevel(model, requestedThinking, false);
+        }
+
+        public static string ResolveActualThinkingLevel(string model, string requestedThinking, bool forceDeepSmart)
+        {
             if (string.IsNullOrEmpty(model) || !SupportsThinkingLevel(model))
             {
                 return "none";
@@ -6461,7 +6500,11 @@ namespace DeskDiveTray
             string target = NormalizeThinkingLevel(requestedThinking);
             if (string.IsNullOrEmpty(target))
             {
-                return "default";
+                return forceDeepSmart ? "MEDIUM" : "default";
+            }
+            if (forceDeepSmart)
+            {
+                return "MEDIUM";
             }
             if (model.IndexOf("3.1-flash-lite", StringComparison.OrdinalIgnoreCase) >= 0 &&
                 !string.Equals(target, "MINIMAL", StringComparison.OrdinalIgnoreCase) &&
@@ -7547,15 +7590,116 @@ namespace DeskDiveTray
                    string.Equals(key, "thought_signature", StringComparison.OrdinalIgnoreCase);
         }
 
+        internal List<object> TryApplyMidStepFailoverHandover(List<object> contents, string failedCliFamily)
+        {
+            if (string.IsNullOrEmpty(failedCliFamily))
+            {
+                return contents;
+            }
+            Func<string, string, string> builder = MidStepFailoverHandoverBuilder;
+            if (builder == null)
+            {
+                return contents;
+            }
+
+            string handoverText = null;
+            try
+            {
+                handoverText = builder(failedCliFamily, "gemini_rest");
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("MID_TASK_FAILOVER_HANDOVER_BUILDER_ERR " + ex.Message);
+            }
+
+            if (string.IsNullOrWhiteSpace(handoverText))
+            {
+                return contents;
+            }
+
+            TrayLogger.Log(string.Format(
+                CultureInfo.InvariantCulture,
+                "MID_TASK_FAILOVER_STEP_N_HANDOVER_INJECTED from={0} to=gemini_rest",
+                failedCliFamily));
+            return AppendStepNFailoverHandoverToContents(contents, handoverText);
+        }
+
+        internal static List<object> AppendStepNFailoverHandoverToContents(List<object> contents, string handoverText)
+        {
+            if (string.IsNullOrWhiteSpace(handoverText))
+            {
+                return contents;
+            }
+
+            string trimmedHandover = handoverText.Trim();
+            var copy = new List<object>(contents != null ? contents.Count + 1 : 1);
+            if (contents != null)
+            {
+                for (int i = 0; i < contents.Count; i++)
+                {
+                    copy.Add(contents[i]);
+                }
+            }
+
+            for (int i = copy.Count - 1; i >= 0; i--)
+            {
+                var msg = copy[i] as Dictionary<string, object>;
+                if (msg == null) continue;
+
+                object roleObj;
+                string role = (msg.TryGetValue("role", out roleObj) && roleObj != null)
+                    ? roleObj.ToString()
+                    : string.Empty;
+                if (!string.Equals(role, "user", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var newParts = new List<object>();
+                object partsObj;
+                if (msg.TryGetValue("parts", out partsObj) && partsObj != null)
+                {
+                    var existingList = partsObj as IList;
+                    if (existingList != null)
+                    {
+                        for (int j = 0; j < existingList.Count; j++)
+                        {
+                            newParts.Add(existingList[j]);
+                        }
+                    }
+                }
+                newParts.Add(MakeTextPart(trimmedHandover));
+
+                var clonedMsg = new Dictionary<string, object>(msg.Count, StringComparer.Ordinal);
+                foreach (KeyValuePair<string, object> kv in msg)
+                {
+                    clonedMsg[kv.Key] = kv.Value;
+                }
+                clonedMsg["parts"] = newParts;
+                copy[i] = clonedMsg;
+                return copy;
+            }
+
+            copy.Add(MakeMessage("user", new List<object> { MakeTextPart(trimmedHandover) }));
+            return copy;
+        }
+
         // Strips old JPEG inlineData AND compacts old untrusted screen/UIA/OCR parts from prior user turns:
         // - Separate v7/v8 screen parts starting with "<UNTRUSTED_DATA_" OR "[[BEGIN_UNTRUSTED_DATA " are replaced wholly
         //   (while strictly preserving any trailing trusted "=== КОМАНДА ПОЛЬЗОВАТЕЛЯ ===" block!)
         // - Legacy single-part prompts use safe CompactVerboseScreenText that NEVER truncates unclosed tags
         //   and strictly preserves the LAST user command block.
+        // - v15 / SEC-R1-01: Protects the latest trusted [MISSION_STATE] (strictly outside untrusted blocks) and
+        //   Part-1 screen_context [UI_STATE_SIGNALS] (ALWAYS re-wrapped inside SecurityPolicy.WrapUntrustedData
+        //   "screen_context_signals", NEVER unwrapped into trusted context and NEVER scanned from Part 2).
         public static void PruneOldTurnContext(List<object> contents, int keepLatestUserTurns)
         {
             if (contents == null || contents.Count == 0) return;
             int keep = keepLatestUserTurns < 0 ? 0 : keepLatestUserTurns;
+            int latestMissionTurnIdx;
+            int latestUiSignalsTurnIdx;
+            FindLatestProtectedMarkerTurns(contents, out latestMissionTurnIdx, out latestUiSignalsTurnIdx);
+
             int seenUserTurns = 0;
 
             for (int i = contents.Count - 1; i >= 0; i--)
@@ -7594,6 +7738,11 @@ namespace DeskDiveTray
                     msg["parts"] = list;
                 }
 
+                bool protectMissionInMsg = (i == latestMissionTurnIdx);
+                bool protectUiSignalsInMsg = (i == latestUiSignalsTurnIdx);
+                bool preservedMissionInMsg = false;
+                bool preservedUiSignalsInMsg = false;
+
                 bool modified = false;
                 for (int j = list.Count - 1; j >= 0; j--)
                 {
@@ -7618,21 +7767,55 @@ namespace DeskDiveTray
                     {
                         string orig = (string)txtObj;
                         string trimmedStart = orig.TrimStart();
-                        // v7/v8 isolated untrusted screen part: replace ENTIRE untrusted part with 0 tag scanning,
-                        // defensively preserving any trailing trusted user command block outside the untrusted block.
+                        bool wantMissionHere = protectMissionInMsg && !preservedMissionInMsg;
+                        bool wantUiSignalsHere = protectUiSignalsInMsg && !preservedUiSignalsInMsg;
+
+                        // v7/v8 isolated untrusted part: replace ENTIRE untrusted part with 0 tag scanning.
+                        // SEC-R1-01: ONLY Part 1 (screen_context) may carry preserved [UI_STATE_SIGNALS],
+                        // and any preserved single line is ALWAYS re-wrapped inside WrapUntrustedData("screen_context_signals", ...).
                         if (trimmedStart.StartsWith(UntrustedDataPrefix, StringComparison.OrdinalIgnoreCase) ||
                             trimmedStart.StartsWith(FlatUntrustedDataPrefix, StringComparison.OrdinalIgnoreCase))
                         {
                             int trustedCmdStart;
                             string requiredCmd = ExtractLastTrustedUserCommandBlock(orig, out trustedCmdStart);
-                            pd["text"] = !string.IsNullOrEmpty(requiredCmd)
-                                ? (PrunedScreenPlaceholder + "\n" + requiredCmd)
-                                : PrunedScreenPlaceholder;
+                            string preservedMission = wantMissionHere ? ExtractLastTrustedMissionStateBlock(orig) : null;
+                            string preservedUi = (wantUiSignalsHere && IsUntrustedScreenContextPart(orig))
+                                ? ExtractLatestUiStateSignalsBlock(orig)
+                                : null;
+
+                            if (!string.IsNullOrEmpty(preservedMission))
+                            {
+                                preservedMissionInMsg = true;
+                            }
+
+                            string baseReplacement = PrunedScreenPlaceholder;
+                            if (!string.IsNullOrEmpty(preservedUi))
+                            {
+                                preservedUiSignalsInMsg = true;
+                                string preserveNonce = ExtractFlatNonceOrGenerate(orig);
+                                baseReplacement = SecurityPolicy.WrapUntrustedData(
+                                    "screen_context_signals",
+                                    preservedUi,
+                                    preserveNonce,
+                                    400);
+                            }
+
+                            pd["text"] = EnforceTrustedMissionAndCmdBlocks(
+                                baseReplacement,
+                                preservedMission,
+                                requiredCmd);
                             modified = true;
                             continue;
                         }
 
-                        string compacted = CompactVerboseScreenText(orig);
+                        // Part 2 / non-isolated parts: NEVER scan or clear Part 1's [UI_STATE_SIGNALS],
+                        // and NEVER extract or append unwrapped [UI_STATE_SIGNALS] into trusted text!
+                        if (wantMissionHere && !string.IsNullOrEmpty(ExtractLastTrustedMissionStateBlock(orig)))
+                        {
+                            preservedMissionInMsg = true;
+                        }
+
+                        string compacted = CompactVerboseScreenText(orig, wantMissionHere);
                         if (!string.Equals(compacted, orig, StringComparison.Ordinal))
                         {
                             pd["text"] = compacted;
@@ -7648,7 +7831,82 @@ namespace DeskDiveTray
             }
         }
 
-        private static string CompactVerboseScreenText(string text)
+        private static void FindLatestProtectedMarkerTurns(
+            List<object> contents,
+            out int latestMissionTurnIdx,
+            out int latestUiSignalsTurnIdx)
+        {
+            latestMissionTurnIdx = -1;
+            latestUiSignalsTurnIdx = -1;
+            if (contents == null || contents.Count == 0)
+            {
+                return;
+            }
+
+            for (int i = contents.Count - 1; i >= 0; i--)
+            {
+                if (latestMissionTurnIdx >= 0 && latestUiSignalsTurnIdx >= 0)
+                {
+                    break;
+                }
+
+                var msg = contents[i] as Dictionary<string, object>;
+                if (msg == null) continue;
+
+                object roleObj;
+                string role = (msg.TryGetValue("role", out roleObj) && roleObj != null)
+                    ? roleObj.ToString()
+                    : string.Empty;
+                if (!string.Equals(role, "user", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                object partsObj;
+                if (!msg.TryGetValue("parts", out partsObj) || partsObj == null)
+                {
+                    continue;
+                }
+
+                var partsList = partsObj as IList;
+                if (partsList == null) continue;
+
+                for (int j = partsList.Count - 1; j >= 0; j--)
+                {
+                    var pd = partsList[j] as Dictionary<string, object>;
+                    if (pd == null || pd.ContainsKey("functionResponse")) continue;
+
+                    object txtObj;
+                    if (!pd.TryGetValue("text", out txtObj)) continue;
+                    string txt = txtObj as string;
+                    if (string.IsNullOrEmpty(txt)) continue;
+
+                    if (latestMissionTurnIdx < 0 &&
+                        txt.IndexOf(MissionStateStartMarker, StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        !string.IsNullOrEmpty(ExtractLastTrustedMissionStateBlock(txt)))
+                    {
+                        latestMissionTurnIdx = i;
+                    }
+
+                    // SEC-R1-01: ONLY scan Part 1 (untrusted screen_context parts), NEVER Part 2 (session_history/PERSONAL_KB)!
+                    if (latestUiSignalsTurnIdx < 0 &&
+                        IsUntrustedScreenContextPart(txt) &&
+                        !string.IsNullOrEmpty(ExtractLatestUiStateSignalsBlock(txt)))
+                    {
+                        latestUiSignalsTurnIdx = i;
+                    }
+
+                    if (latestMissionTurnIdx >= 0 && latestUiSignalsTurnIdx >= 0)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        private static string CompactVerboseScreenText(
+            string text,
+            bool preserveMissionState)
         {
             if (string.IsNullOrEmpty(text))
             {
@@ -7657,19 +7915,21 @@ namespace DeskDiveTray
 
             bool hasLegacyTag = text.IndexOf(LegacyScreenOpenTag, StringComparison.OrdinalIgnoreCase) >= 0;
             bool hasFlatBlock = text.IndexOf(FlatUntrustedDataPrefix, StringComparison.OrdinalIgnoreCase) >= 0;
-            if (!hasLegacyTag && !hasFlatBlock && text.Length < 180)
+            bool hasV7Block = text.IndexOf(UntrustedDataPrefix, StringComparison.OrdinalIgnoreCase) >= 0;
+            if (!hasLegacyTag && !hasFlatBlock && !hasV7Block && text.Length < 180)
             {
                 return text;
             }
 
-            // Capture the LAST trusted user command block (outside untrusted screen/history wrappers)
-            // to enforce the hard survival invariant without ever rescuing attacker fakes inside screen data.
+            // Capture the LAST trusted user command block and trusted [MISSION_STATE] strictly OUTSIDE
+            // untrusted screen/history/KB wrappers. NEVER extract or append [UI_STATE_SIGNALS] here!
             int trustedCmdStart;
             string requiredCmdBlock = ExtractLastTrustedUserCommandBlock(text, out trustedCmdStart);
+            string requiredMissionBlock = preserveMissionState ? ExtractLastTrustedMissionStateBlock(text) : null;
 
             string current = text;
 
-            // 1a. Strip paired v8 [[BEGIN_UNTRUSTED_DATA ...]] ... [[END_UNTRUSTED_DATA ...]] blocks before trusted command
+            // 1a. Strip exact nonce-paired v8 [[BEGIN_UNTRUSTED_DATA ...]] ... [[END_UNTRUSTED_DATA ...]] blocks before trusted command
             int flatSafety = 0;
             while (flatSafety < 8)
             {
@@ -7679,22 +7939,12 @@ namespace DeskDiveTray
 
                 int searchLimit;
                 ExtractLastTrustedUserCommandBlock(current, out searchLimit);
-                int closePrefixIdx = FindLastClosingTagBefore(
-                    current,
-                    FlatUntrustedDataClosePrefix,
-                    openIdx + FlatUntrustedDataPrefix.Length,
-                    searchLimit);
-                if (closePrefixIdx < 0)
-                {
-                    break;
-                }
-                int closeEnd = current.IndexOf("]]", closePrefixIdx + FlatUntrustedDataClosePrefix.Length, StringComparison.Ordinal);
-                if (closeEnd < 0 || (searchLimit >= 0 && closeEnd >= searchLimit))
+                int afterClose;
+                if (!TryFindMatchingFlatCloseEnd(current, openIdx, searchLimit, out afterClose))
                 {
                     break;
                 }
 
-                int afterClose = closeEnd + 2;
                 string before = current.Substring(0, openIdx).TrimEnd();
                 string after = current.Substring(afterClose).TrimStart();
                 if (before.Length > 0 && after.Length > 0)
@@ -7715,7 +7965,43 @@ namespace DeskDiveTray
                 }
             }
 
-            // 1b. Strip ONLY paired <UNTRUSTED_SCREEN_DATA>...</UNTRUSTED_SCREEN_DATA> blocks
+            // 1b. Strip exact nonce-paired v7 <UNTRUSTED_DATA_X>...</UNTRUSTED_DATA_X> blocks before trusted command
+            int v7Safety = 0;
+            while (v7Safety < 8)
+            {
+                v7Safety++;
+                int openIdx = current.IndexOf(UntrustedDataPrefix, StringComparison.OrdinalIgnoreCase);
+                if (openIdx < 0) break;
+
+                int searchLimit;
+                ExtractLastTrustedUserCommandBlock(current, out searchLimit);
+                int afterClose;
+                if (!TryFindMatchingV7CloseEnd(current, openIdx, searchLimit, out afterClose))
+                {
+                    break;
+                }
+
+                string before = current.Substring(0, openIdx).TrimEnd();
+                string after = current.Substring(afterClose).TrimStart();
+                if (before.Length > 0 && after.Length > 0)
+                {
+                    current = before + "\n" + PrunedScreenPlaceholder + "\n" + after;
+                }
+                else if (after.Length > 0)
+                {
+                    current = PrunedScreenPlaceholder + "\n" + after;
+                }
+                else if (before.Length > 0)
+                {
+                    current = before + "\n" + PrunedScreenPlaceholder;
+                }
+                else
+                {
+                    current = PrunedScreenPlaceholder;
+                }
+            }
+
+            // 1c. Strip ONLY paired <UNTRUSTED_SCREEN_DATA>...</UNTRUSTED_SCREEN_DATA> blocks
             //     using the LAST closing tag before the trusted user command block (prevents breakout amplification).
             //     NEVER truncate when closeIdx < 0 (fixes P0 multi-step command amnesia!).
             int safety = 0;
@@ -7760,11 +8046,11 @@ namespace DeskDiveTray
 
             if (trustedCmdStart < 0 && !string.Equals(current, text, StringComparison.Ordinal) && current.Length < 420)
             {
-                return current;
+                return EnforceTrustedMissionAndCmdBlocks(current, requiredMissionBlock, null);
             }
             if (!string.Equals(current, text, StringComparison.Ordinal) && current.Length < 420)
             {
-                return EnforceUserCommandInvariant(current, requiredCmdBlock);
+                return EnforceTrustedMissionAndCmdBlocks(current, requiredMissionBlock, requiredCmdBlock);
             }
 
             // 2. Also handle legacy/unwrapped verbose window/taskbar/UIA blocks
@@ -7779,7 +8065,7 @@ namespace DeskDiveTray
             }
             if (!hasVerboseMarker)
             {
-                return EnforceUserCommandInvariant(current, requiredCmdBlock);
+                return EnforceTrustedMissionAndCmdBlocks(current, requiredMissionBlock, requiredCmdBlock);
             }
 
             // Preserve the LAST user command block if present (Turn 0)
@@ -7795,7 +8081,10 @@ namespace DeskDiveTray
             if (cmdIdx >= 0)
             {
                 string preservedCmd = current.Substring(cmdIdx).Trim();
-                return EnforceUserCommandInvariant("[исходный экран, окна и UIA скрыты]\n" + preservedCmd, requiredCmdBlock);
+                return EnforceTrustedMissionAndCmdBlocks(
+                    "[исходный экран, окна и UIA скрыты]\n" + preservedCmd,
+                    requiredMissionBlock,
+                    requiredCmdBlock);
             }
 
             // Follow-up turn without user command: keep short header line + any loop/no-change warning lines
@@ -7825,7 +8114,662 @@ namespace DeskDiveTray
                 }
             }
 
-            return EnforceUserCommandInvariant(sb.ToString(), requiredCmdBlock);
+            return EnforceTrustedMissionAndCmdBlocks(sb.ToString(), requiredMissionBlock, requiredCmdBlock);
+        }
+
+        private static bool IsUntrustedScreenContextPart(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return false;
+            }
+            string trimmedStart = text.TrimStart();
+            if (trimmedStart.StartsWith(UntrustedDataPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (!trimmedStart.StartsWith(FlatUntrustedDataPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            int lineEnd = trimmedStart.IndexOfAny(new char[] { '\r', '\n' });
+            int headerLimit = lineEnd >= 0 ? lineEnd : trimmedStart.Length;
+            int closeBracket = trimmedStart.IndexOf("]]", FlatUntrustedDataPrefix.Length, Math.Max(0, headerLimit - FlatUntrustedDataPrefix.Length), StringComparison.Ordinal);
+            if (closeBracket < 0)
+            {
+                return false;
+            }
+
+            string header = trimmedStart.Substring(0, closeBracket + 2);
+            int srcIdx = header.IndexOf("source=", StringComparison.OrdinalIgnoreCase);
+            if (srcIdx < 0)
+            {
+                // Standalone v8 untrusted part without explicit source label
+                return true;
+            }
+
+            int valStart = srcIdx + 7;
+            int valEnd = valStart;
+            while (valEnd < closeBracket && !char.IsWhiteSpace(header[valEnd]))
+            {
+                valEnd++;
+            }
+            string sourceName = header.Substring(valStart, valEnd - valStart).Trim();
+            return string.Equals(sourceName, "screen_context", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(sourceName, "screen_context_signals", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsScreenContextSignalsPart(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return false;
+            }
+            string trimmedStart = text.TrimStart();
+            if (!trimmedStart.StartsWith(FlatUntrustedDataPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            int lineEnd = trimmedStart.IndexOfAny(new char[] { '\r', '\n' });
+            int headerLimit = lineEnd >= 0 ? lineEnd : trimmedStart.Length;
+            int closeBracket = trimmedStart.IndexOf("]]", FlatUntrustedDataPrefix.Length, Math.Max(0, headerLimit - FlatUntrustedDataPrefix.Length), StringComparison.Ordinal);
+            if (closeBracket < 0)
+            {
+                return false;
+            }
+            string header = trimmedStart.Substring(0, closeBracket + 2);
+            return header.IndexOf("source=screen_context_signals]]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   header.IndexOf("source=screen_context_signals ", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static string ExtractFlatNonceOrGenerate(string source)
+        {
+            if (!string.IsNullOrEmpty(source))
+            {
+                int start = source.IndexOf(FlatUntrustedDataPrefix, StringComparison.OrdinalIgnoreCase);
+                if (start >= 0)
+                {
+                    int headerEnd = source.IndexOf("]]", start + FlatUntrustedDataPrefix.Length, StringComparison.Ordinal);
+                    if (headerEnd > start)
+                    {
+                        int searchStart = start + FlatUntrustedDataPrefix.Length;
+                        int nonceKey = source.IndexOf("nonce=", searchStart, headerEnd - searchStart, StringComparison.OrdinalIgnoreCase);
+                        if (nonceKey >= 0)
+                        {
+                            int valStart = nonceKey + 6;
+                            int valEnd = valStart;
+                            while (valEnd < headerEnd && !char.IsWhiteSpace(source[valEnd]))
+                            {
+                                valEnd++;
+                            }
+                            if (valEnd > valStart)
+                            {
+                                string candidate = source.Substring(valStart, valEnd - valStart).Trim();
+                                if (candidate.Length >= 6 && candidate.Length <= 40)
+                                {
+                                    return candidate;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return SecurityPolicy.GeneratePromptNonce();
+        }
+
+        // SEC-R2-01: Exact nonce-paired untrusted span detection across flat v8/v15 blocks,
+        // v7 <UNTRUSTED_DATA_X> blocks, and un-nonced legacy <UNTRUSTED_SCREEN_DATA> blocks
+        // (immune to forged inner closing tags such as [[END_UNTRUSTED_DATA nonce=FAKE1234]] or </UNTRUSTED_SCREEN_DATA>).
+        private static bool IsIndexInsideUntrustedWrapper(string source, int index)
+        {
+            if (string.IsNullOrEmpty(source) || index <= 0)
+            {
+                return false;
+            }
+            if (index > source.Length)
+            {
+                index = source.Length;
+            }
+
+            if (IsIndexInsideFlatUntrustedSpan(source, index))
+            {
+                return true;
+            }
+            if (IsIndexInsideV7UntrustedSpan(source, index))
+            {
+                return true;
+            }
+            if (IsIndexInsideLegacyUntrustedSpan(source, index))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static bool IsValidUntrustedNonceToken(string token)
+        {
+            if (string.IsNullOrEmpty(token) || token.Length > 64)
+            {
+                return false;
+            }
+            for (int i = 0; i < token.Length; i++)
+            {
+                char c = token[i];
+                bool ok = (c >= '0' && c <= '9') ||
+                          (c >= 'a' && c <= 'z') ||
+                          (c >= 'A' && c <= 'Z') ||
+                          c == '_' || c == '-';
+                if (!ok)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static string TryExtractNonceFromBracketHeader(string source, int attrStart, int closeBracketIdx)
+        {
+            if (string.IsNullOrEmpty(source) || attrStart < 0 || closeBracketIdx <= attrStart || closeBracketIdx > source.Length)
+            {
+                return null;
+            }
+
+            int pos = attrStart;
+            while (pos < closeBracketIdx)
+            {
+                int keyIdx = source.IndexOf("nonce=", pos, closeBracketIdx - pos, StringComparison.OrdinalIgnoreCase);
+                if (keyIdx < 0)
+                {
+                    return null;
+                }
+
+                // Require nonce= to be at attrStart or immediately preceded by whitespace (reject fake_nonce= / source=nonce=).
+                bool boundaryOk = (keyIdx == attrStart) || char.IsWhiteSpace(source[keyIdx - 1]);
+                if (boundaryOk)
+                {
+                    int valStart = keyIdx + 6;
+                    int valEnd = valStart;
+                    while (valEnd < closeBracketIdx && !char.IsWhiteSpace(source[valEnd]))
+                    {
+                        valEnd++;
+                    }
+                    if (valEnd > valStart)
+                    {
+                        string tok = source.Substring(valStart, valEnd - valStart);
+                        if (IsValidUntrustedNonceToken(tok))
+                        {
+                            return tok;
+                        }
+                    }
+                }
+
+                pos = keyIdx + 6;
+            }
+            return null;
+        }
+
+        private static int FindNextFlatBeginWithNonce(string source, int startIdx, int exclusiveLimit, string expectedNonce)
+        {
+            if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(expectedNonce))
+            {
+                return exclusiveLimit;
+            }
+            int limit = (exclusiveLimit < 0 || exclusiveLimit > source.Length) ? source.Length : exclusiveLimit;
+            int pos = startIdx;
+            while (pos >= 0 && pos <= limit - FlatUntrustedDataPrefix.Length)
+            {
+                int openIdx = source.IndexOf(FlatUntrustedDataPrefix, pos, limit - pos, StringComparison.OrdinalIgnoreCase);
+                if (openIdx < 0) break;
+                int closeBracket = source.IndexOf("]]", openIdx + FlatUntrustedDataPrefix.Length, limit - (openIdx + FlatUntrustedDataPrefix.Length), StringComparison.Ordinal);
+                if (closeBracket < 0) break;
+
+                string foundNonce = TryExtractNonceFromBracketHeader(source, openIdx + FlatUntrustedDataPrefix.Length, closeBracket);
+                if (!string.IsNullOrEmpty(foundNonce) &&
+                    string.Equals(foundNonce, expectedNonce, StringComparison.OrdinalIgnoreCase))
+                {
+                    return openIdx;
+                }
+                pos = closeBracket + 2;
+            }
+            return limit;
+        }
+
+        private static int FindLastFlatEndWithNonceBefore(string source, int minStartIdx, int exclusiveLimit, string expectedNonce)
+        {
+            if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(expectedNonce))
+            {
+                return -1;
+            }
+            int limit = (exclusiveLimit < 0 || exclusiveLimit > source.Length) ? source.Length : exclusiveLimit;
+            int lastAfterClose = -1;
+            int pos = minStartIdx;
+            while (pos >= 0 && pos <= limit - FlatUntrustedDataClosePrefix.Length)
+            {
+                int closeIdx = source.IndexOf(FlatUntrustedDataClosePrefix, pos, limit - pos, StringComparison.OrdinalIgnoreCase);
+                if (closeIdx < 0) break;
+                int attrStart = closeIdx + FlatUntrustedDataClosePrefix.Length;
+                int closeBracket = source.IndexOf("]]", attrStart, limit - attrStart, StringComparison.Ordinal);
+                if (closeBracket < 0) break;
+
+                string foundNonce = TryExtractNonceFromBracketHeader(source, attrStart, closeBracket);
+                if (!string.IsNullOrEmpty(foundNonce) &&
+                    string.Equals(foundNonce, expectedNonce, StringComparison.OrdinalIgnoreCase))
+                {
+                    lastAfterClose = closeBracket + 2;
+                }
+                pos = closeBracket + 2;
+            }
+            return lastAfterClose;
+        }
+
+        private static bool TryFindMatchingFlatCloseEnd(string source, int openIdx, int exclusiveLimit, out int afterClose)
+        {
+            afterClose = -1;
+            if (string.IsNullOrEmpty(source) || openIdx < 0 || openIdx >= source.Length)
+            {
+                return false;
+            }
+            int limit = (exclusiveLimit < 0 || exclusiveLimit > source.Length) ? source.Length : exclusiveLimit;
+            int attrStart = openIdx + FlatUntrustedDataPrefix.Length;
+            if (attrStart >= limit)
+            {
+                return false;
+            }
+            int openEnd = source.IndexOf("]]", attrStart, limit - attrStart, StringComparison.Ordinal);
+            if (openEnd < 0)
+            {
+                return false;
+            }
+
+            string openNonce = TryExtractNonceFromBracketHeader(source, attrStart, openEnd);
+            if (!string.IsNullOrEmpty(openNonce))
+            {
+                int nextSameBegin = FindNextFlatBeginWithNonce(source, openEnd + 2, limit, openNonce);
+                int matchedAfter = FindLastFlatEndWithNonceBefore(source, openEnd + 2, nextSameBegin, openNonce);
+                if (matchedAfter > openEnd + 2)
+                {
+                    afterClose = matchedAfter;
+                    return true;
+                }
+                return false;
+            }
+
+            // Fallback for un-nonced flat blocks: match the LAST [[END_UNTRUSTED_DATA ...]] before limit
+            int closePrefixIdx = FindLastClosingTagBefore(source, FlatUntrustedDataClosePrefix, openEnd + 2, limit);
+            if (closePrefixIdx < 0)
+            {
+                return false;
+            }
+            int closeEnd = source.IndexOf("]]", closePrefixIdx + FlatUntrustedDataClosePrefix.Length, limit - (closePrefixIdx + FlatUntrustedDataClosePrefix.Length), StringComparison.Ordinal);
+            if (closeEnd < 0)
+            {
+                return false;
+            }
+            afterClose = closeEnd + 2;
+            return true;
+        }
+
+        private static bool IsIndexInsideFlatUntrustedSpan(string source, int index)
+        {
+            int pos = 0;
+            while (pos >= 0 && pos < index)
+            {
+                int openIdx = source.IndexOf(FlatUntrustedDataPrefix, pos, index - pos, StringComparison.OrdinalIgnoreCase);
+                if (openIdx < 0)
+                {
+                    break;
+                }
+                int attrStart = openIdx + FlatUntrustedDataPrefix.Length;
+                int openEnd = source.IndexOf("]]", attrStart, StringComparison.Ordinal);
+                if (openEnd < 0)
+                {
+                    // Unclosed opening header before index -> fail-closed
+                    return true;
+                }
+
+                int spanEnd;
+                string openNonce = TryExtractNonceFromBracketHeader(source, attrStart, openEnd);
+                if (!string.IsNullOrEmpty(openNonce))
+                {
+                    int nextSameBegin = FindNextFlatBeginWithNonce(source, openEnd + 2, source.Length, openNonce);
+                    int matchedAfter = FindLastFlatEndWithNonceBefore(source, openEnd + 2, nextSameBegin, openNonce);
+                    spanEnd = (matchedAfter > openEnd + 2) ? matchedAfter : source.Length;
+                }
+                else
+                {
+                    int lastClosePrefix = FindLastClosingTagBefore(source, FlatUntrustedDataClosePrefix, openEnd + 2, source.Length);
+                    if (lastClosePrefix >= 0)
+                    {
+                        int closeBracket = source.IndexOf("]]", lastClosePrefix + FlatUntrustedDataClosePrefix.Length, StringComparison.Ordinal);
+                        spanEnd = (closeBracket >= 0) ? (closeBracket + 2) : source.Length;
+                    }
+                    else
+                    {
+                        spanEnd = source.Length;
+                    }
+                }
+
+                if (index >= openIdx && index < spanEnd)
+                {
+                    return true;
+                }
+                pos = spanEnd;
+            }
+            return false;
+        }
+
+        private static bool TryFindMatchingV7CloseEnd(string source, int openIdx, int exclusiveLimit, out int afterClose)
+        {
+            afterClose = -1;
+            if (string.IsNullOrEmpty(source) || openIdx < 0 || openIdx >= source.Length)
+            {
+                return false;
+            }
+            int limit = (exclusiveLimit < 0 || exclusiveLimit > source.Length) ? source.Length : exclusiveLimit;
+            int tokStart = openIdx + UntrustedDataPrefix.Length;
+            if (tokStart >= limit)
+            {
+                return false;
+            }
+            int gtIdx = source.IndexOf('>', tokStart, limit - tokStart);
+            if (gtIdx < 0)
+            {
+                return false;
+            }
+            string tok = source.Substring(tokStart, gtIdx - tokStart);
+            if (!IsValidUntrustedNonceToken(tok))
+            {
+                return false;
+            }
+
+            string exactOpen = UntrustedDataPrefix + tok + ">";
+            string exactClose = "</UNTRUSTED_DATA_" + tok + ">";
+            int nextSameOpen = source.IndexOf(exactOpen, gtIdx + 1, limit - (gtIdx + 1), StringComparison.OrdinalIgnoreCase);
+            int searchEnd = (nextSameOpen >= 0) ? nextSameOpen : limit;
+            int lastClose = FindLastClosingTagBefore(source, exactClose, gtIdx + 1, searchEnd);
+            if (lastClose < 0)
+            {
+                return false;
+            }
+            afterClose = lastClose + exactClose.Length;
+            return true;
+        }
+
+        private static bool IsIndexInsideV7UntrustedSpan(string source, int index)
+        {
+            int pos = 0;
+            while (pos >= 0 && pos < index)
+            {
+                int openIdx = source.IndexOf(UntrustedDataPrefix, pos, index - pos, StringComparison.OrdinalIgnoreCase);
+                if (openIdx < 0)
+                {
+                    break;
+                }
+                int tokStart = openIdx + UntrustedDataPrefix.Length;
+                int gtIdx = source.IndexOf('>', tokStart);
+                if (gtIdx < 0)
+                {
+                    return true;
+                }
+
+                string tok = source.Substring(tokStart, gtIdx - tokStart);
+                if (!IsValidUntrustedNonceToken(tok))
+                {
+                    pos = gtIdx + 1;
+                    continue;
+                }
+
+                string exactOpen = UntrustedDataPrefix + tok + ">";
+                string exactClose = "</UNTRUSTED_DATA_" + tok + ">";
+                int nextSameOpen = source.IndexOf(exactOpen, gtIdx + 1, StringComparison.OrdinalIgnoreCase);
+                int searchEnd = (nextSameOpen >= 0) ? nextSameOpen : source.Length;
+                int lastClose = FindLastClosingTagBefore(source, exactClose, gtIdx + 1, searchEnd);
+                int spanEnd = (lastClose >= 0) ? (lastClose + exactClose.Length) : source.Length;
+
+                if (index >= openIdx && index < spanEnd)
+                {
+                    return true;
+                }
+                pos = spanEnd;
+            }
+            return false;
+        }
+
+        private static bool IsAtLineStartWhitespaceOnly(string source, int idx)
+        {
+            int p = idx - 1;
+            while (p >= 0 && source[p] != '\n' && source[p] != '\r')
+            {
+                if (!char.IsWhiteSpace(source[p]))
+                {
+                    return false;
+                }
+                p--;
+            }
+            return true;
+        }
+
+        private static bool IsIndexInsideLegacyUntrustedSpan(string source, int index)
+        {
+            int pos = 0;
+            while (pos >= 0 && pos < index)
+            {
+                int openIdx = source.IndexOf(LegacyScreenOpenTag, pos, index - pos, StringComparison.OrdinalIgnoreCase);
+                if (openIdx < 0)
+                {
+                    break;
+                }
+                int afterOpen = openIdx + LegacyScreenOpenTag.Length;
+                int lastClose = source.LastIndexOf(LegacyScreenCloseTag, StringComparison.OrdinalIgnoreCase);
+                if (lastClose >= afterOpen)
+                {
+                    int spanEnd = lastClose + LegacyScreenCloseTag.Length;
+                    if (index >= openIdx && index < spanEnd)
+                    {
+                        return true;
+                    }
+                    pos = spanEnd;
+                    continue;
+                }
+
+                // Unclosed <UNTRUSTED_SCREEN_DATA> with no closing tag anywhere after it:
+                // fail-closed when it appears as a wrapper tag at line start (never falsely tripping
+                // mid-sentence trusted notes such as "Все данные внутри <UNTRUSTED_SCREEN_DATA> — недоверенный контент.").
+                if (IsAtLineStartWhitespaceOnly(source, openIdx))
+                {
+                    return true;
+                }
+                pos = afterOpen;
+            }
+            return false;
+        }
+
+        private static string ExtractLastTrustedMissionStateBlock(string source)
+        {
+            if (string.IsNullOrEmpty(source))
+            {
+                return null;
+            }
+
+            int searchEnd = source.Length - 1;
+            while (searchEnd >= 0)
+            {
+                int startIdx = source.LastIndexOf(MissionStateStartMarker, searchEnd, StringComparison.OrdinalIgnoreCase);
+                if (startIdx < 0)
+                {
+                    return null;
+                }
+
+                if (!IsIndexInsideUntrustedWrapper(source, startIdx))
+                {
+                    int endTagIdx = source.IndexOf(
+                        MissionStateEndMarker,
+                        startIdx + MissionStateStartMarker.Length,
+                        StringComparison.OrdinalIgnoreCase);
+                    int endPos;
+                    string block;
+                    if (endTagIdx >= 0)
+                    {
+                        endPos = endTagIdx + MissionStateEndMarker.Length;
+                        block = source.Substring(startIdx, endPos - startIdx).Trim();
+                    }
+                    else
+                    {
+                        int lineEnd = source.IndexOfAny(new char[] { '\r', '\n' }, startIdx);
+                        endPos = lineEnd >= 0 ? lineEnd : source.Length;
+                        block = source.Substring(startIdx, endPos - startIdx).Trim();
+                    }
+
+                    bool endSafe = endPos <= startIdx || !IsIndexInsideUntrustedWrapper(source, endPos - 1);
+                    if (endSafe &&
+                        !string.IsNullOrEmpty(block) &&
+                        block.IndexOf(UserCmdStartMarker, StringComparison.OrdinalIgnoreCase) < 0 &&
+                        block.IndexOf(UserCmdEndMarker, StringComparison.OrdinalIgnoreCase) < 0 &&
+                        block.IndexOf("BEGIN_UNTRUSTED_DATA", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        block.IndexOf("END_UNTRUSTED_DATA", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        block.IndexOf(UntrustedDataPrefix, StringComparison.OrdinalIgnoreCase) < 0 &&
+                        block.IndexOf("</UNTRUSTED_DATA_", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        block.IndexOf(LegacyScreenOpenTag, StringComparison.OrdinalIgnoreCase) < 0 &&
+                        block.IndexOf(LegacyScreenCloseTag, StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        if (block.Length > 1200)
+                        {
+                            block = block.Substring(0, 1200).TrimEnd();
+                        }
+                        return block;
+                    }
+                }
+
+                searchEnd = startIdx - 1;
+            }
+
+            return null;
+        }
+
+        private static string ExtractLatestUiStateSignalsBlock(string source)
+        {
+            if (string.IsNullOrEmpty(source) || !IsUntrustedScreenContextPart(source))
+            {
+                return null;
+            }
+
+            string found = FindSingleSanitizedUiSignalLineByPrefix(source, UiStateSignalsPrefix);
+            if (!string.IsNullOrEmpty(found))
+            {
+                return found;
+            }
+
+            // Idempotency across repeated PruneOldTurnContext calls on already-wrapped screen_context_signals parts
+            // where SecurityPolicy.SanitizeUntrustedText neutralized [UI_STATE_SIGNALS] -> (UI_STATE_SIGNALS).
+            if (IsScreenContextSignalsPart(source))
+            {
+                string sanitizedFound = FindSingleSanitizedUiSignalLineByPrefix(source, UiStateSignalsSanitizedPrefix);
+                if (!string.IsNullOrEmpty(sanitizedFound))
+                {
+                    return UiStateSignalsMarker + sanitizedFound.Substring(UiStateSignalsSanitizedPrefix.Length - 1);
+                }
+            }
+
+            return null;
+        }
+
+        private static string FindSingleSanitizedUiSignalLineByPrefix(string source, string prefix)
+        {
+            if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(prefix))
+            {
+                return null;
+            }
+            if (source.IndexOf(prefix, StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                return null;
+            }
+
+            int searchEnd = source.Length - 1;
+            while (searchEnd >= 0)
+            {
+                int idx = source.LastIndexOf(prefix, searchEnd, StringComparison.OrdinalIgnoreCase);
+                if (idx < 0)
+                {
+                    return null;
+                }
+
+                int lineStart = idx;
+                while (lineStart > 0 && source[lineStart - 1] != '\n' && source[lineStart - 1] != '\r')
+                {
+                    lineStart--;
+                }
+                bool onlyWhitespaceBefore = true;
+                for (int k = lineStart; k < idx; k++)
+                {
+                    if (!char.IsWhiteSpace(source[k]))
+                    {
+                        onlyWhitespaceBefore = false;
+                        break;
+                    }
+                }
+
+                if (onlyWhitespaceBefore)
+                {
+                    // SEC-R1-01: Stop strictly at \r/\n (single line only, never multi-line span).
+                    int lineEnd = source.IndexOfAny(new char[] { '\r', '\n' }, idx);
+                    string candidate = (lineEnd >= 0
+                        ? source.Substring(idx, lineEnd - idx)
+                        : source.Substring(idx)).Trim();
+
+                    if (!string.IsNullOrEmpty(candidate) &&
+                        candidate.IndexOf(MissionStateStartMarker, StringComparison.OrdinalIgnoreCase) < 0 &&
+                        candidate.IndexOf(MissionStateEndMarker, StringComparison.OrdinalIgnoreCase) < 0 &&
+                        candidate.IndexOf("[/UI_STATE_SIGNALS]", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        candidate.IndexOf("[FAILOVER_HANDOVER]", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        candidate.IndexOf("[/FAILOVER_HANDOVER]", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        candidate.IndexOf("END_UNTRUSTED_DATA", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        candidate.IndexOf("BEGIN_UNTRUSTED_DATA", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        candidate.IndexOf("</UNTRUSTED_DATA_", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        candidate.IndexOf("<UNTRUSTED_DATA_", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        candidate.IndexOf(LegacyScreenOpenTag, StringComparison.OrdinalIgnoreCase) < 0 &&
+                        candidate.IndexOf(LegacyScreenCloseTag, StringComparison.OrdinalIgnoreCase) < 0 &&
+                        candidate.IndexOf(UserCmdStartMarker, StringComparison.OrdinalIgnoreCase) < 0 &&
+                        candidate.IndexOf(UserCmdEndMarker, StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        if (candidate.Length > 280)
+                        {
+                            candidate = candidate.Substring(0, 280).TrimEnd();
+                        }
+                        return candidate;
+                    }
+                }
+
+                searchEnd = idx - 1;
+            }
+
+            return null;
+        }
+
+        private static string EnforceBlockInvariant(string result, string requiredBlock)
+        {
+            if (string.IsNullOrEmpty(requiredBlock))
+            {
+                return result;
+            }
+            if (result != null && result.IndexOf(requiredBlock, StringComparison.Ordinal) >= 0)
+            {
+                return result;
+            }
+            if (string.IsNullOrEmpty(result))
+            {
+                return requiredBlock;
+            }
+            return result.TrimEnd() + "\n" + requiredBlock;
+        }
+
+        private static string EnforceTrustedMissionAndCmdBlocks(
+            string result,
+            string requiredMissionBlock,
+            string requiredCmdBlock)
+        {
+            string current = EnforceBlockInvariant(result, requiredMissionBlock);
+            return EnforceUserCommandInvariant(current, requiredCmdBlock);
         }
 
         private static int FindLastClosingTagBefore(string s, string closeTag, int minStartIdx, int exclusiveLimit)
@@ -7852,7 +8796,16 @@ namespace DeskDiveTray
             if (string.IsNullOrEmpty(source)) return null;
 
             int lastStart = source.LastIndexOf(UserCmdStartMarker, StringComparison.OrdinalIgnoreCase);
+            if (lastStart < 0)
+            {
+                lastStart = source.LastIndexOf("КОМАНДА ПОЛЬЗОВАТЕЛЯ:", StringComparison.OrdinalIgnoreCase);
+            }
             if (lastStart < 0) return null;
+
+            if (IsIndexInsideUntrustedWrapper(source, lastStart))
+            {
+                return null;
+            }
 
             int endIdx = source.IndexOf(UserCmdEndMarker, lastStart, StringComparison.OrdinalIgnoreCase);
             int afterBlock = endIdx >= 0 ? (endIdx + UserCmdEndMarker.Length) : source.Length;

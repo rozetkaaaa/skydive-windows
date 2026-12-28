@@ -120,6 +120,35 @@ namespace DeskDiveTray
             @"===\s*КОНЕЦ",
             RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        // SEC-R1-02: Trusted v15 prompt/control delimiters that untrusted data must never forge
+        private static readonly string[] TrustedV15Delimiters = new string[]
+        {
+            "[MISSION_STATE]",
+            "[/MISSION_STATE]",
+            "[UI_STATE_SIGNALS]",
+            "[/UI_STATE_SIGNALS]",
+            "[КОРРЕКТИРОВКА ПОЛЬЗОВАТЕЛЯ В РЕАЛЬНОМ ВРЕМЕНИ]",
+            "[/КОРРЕКТИРОВКА ПОЛЬЗОВАТЕЛЯ В РЕАЛЬНОМ ВРЕМЕНИ]",
+            "[РАБОЧАЯ ПАМЯТЬ ЗАДАЧИ]",
+            "[/РАБОЧАЯ ПАМЯТЬ ЗАДАЧИ]",
+            "[FAILOVER_HANDOVER]",
+            "[/FAILOVER_HANDOVER]"
+        };
+
+        private static readonly string[] TrustedV15DelimiterReplacements = new string[]
+        {
+            "(MISSION_STATE)",
+            "(/MISSION_STATE)",
+            "(UI_STATE_SIGNALS)",
+            "(/UI_STATE_SIGNALS)",
+            "(КОРРЕКТИРОВКА ПОЛЬЗОВАТЕЛЯ В РЕАЛЬНОМ ВРЕМЕНИ)",
+            "(/КОРРЕКТИРОВКА ПОЛЬЗОВАТЕЛЯ В РЕАЛЬНОМ ВРЕМЕНИ)",
+            "(РАБОЧАЯ ПАМЯТЬ ЗАДАЧИ)",
+            "(/РАБОЧАЯ ПАМЯТЬ ЗАДАЧИ)",
+            "(FAILOVER_HANDOVER)",
+            "(/FAILOVER_HANDOVER)"
+        };
+
         // Allowed public HTTP/HTTPS ports for WebFetch
         private static readonly HashSet<int> AllowedPublicWebPorts = new HashSet<int>(new int[] { 80, 443, 8080, 8443 });
 
@@ -802,6 +831,26 @@ namespace DeskDiveTray
                 s = UserCmdEndMarkerRegex.Replace(s, "[КОНЕЦ]");
             }
 
+            if (s.IndexOf('[') >= 0)
+            {
+                for (int pass = 0; pass < 4; pass++)
+                {
+                    bool changed = false;
+                    for (int d = 0; d < TrustedV15Delimiters.Length; d++)
+                    {
+                        if (s.IndexOf(TrustedV15Delimiters[d], StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            s = ReplaceOrdinalIgnoreCase(s, TrustedV15Delimiters[d], TrustedV15DelimiterReplacements[d]);
+                            changed = true;
+                        }
+                    }
+                    if (!changed)
+                    {
+                        break;
+                    }
+                }
+            }
+
             if (maxLen > 0 && s.Length > maxLen)
             {
                 int cut = maxLen;
@@ -824,7 +873,30 @@ namespace DeskDiveTray
             }
 
             string safeLabel = SanitizeLabelToken(label);
-            string sanitized = SanitizeUntrustedText(data, safeNonce, maxLen);
+            string sanitized;
+            const string uiSignalsPrefix = "[UI_STATE_SIGNALS]";
+            if (string.Equals(safeLabel, "screen_context_signals", StringComparison.Ordinal) &&
+                !string.IsNullOrEmpty(data))
+            {
+                string trimmedData = data.TrimStart();
+                if (trimmedData.StartsWith(uiSignalsPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    string remainder = trimmedData.Substring(uiSignalsPrefix.Length).TrimStart();
+                    int payloadBudget = maxLen > 0 ? Math.Max(1, maxLen - uiSignalsPrefix.Length - 1) : 0;
+                    string safePayload = SanitizeUntrustedText(remainder, safeNonce, payloadBudget);
+                    sanitized = safePayload.Length > 0
+                        ? (uiSignalsPrefix + " " + safePayload)
+                        : uiSignalsPrefix;
+                }
+                else
+                {
+                    sanitized = SanitizeUntrustedText(data, safeNonce, maxLen);
+                }
+            }
+            else
+            {
+                sanitized = SanitizeUntrustedText(data, safeNonce, maxLen);
+            }
 
             var sb = new StringBuilder(sanitized.Length + safeNonce.Length * 2 + safeLabel.Length + 80);
             sb.Append("[[BEGIN_UNTRUSTED_DATA nonce=").Append(safeNonce);

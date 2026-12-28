@@ -388,6 +388,8 @@ namespace DeskDiveTray
         private static readonly double[] BarQaProfile = new double[] { 0.62, 1.00, 0.82, 0.50 };
         private static readonly IEasingFunction EaseOutCubic = CreateCubicEase(EasingMode.EaseOut);
         private static readonly IEasingFunction EaseInCubic = CreateCubicEase(EasingMode.EaseIn);
+        private static readonly System.Windows.Media.FontFamily MissionGlyphFont =
+            new System.Windows.Media.FontFamily("Segoe UI Symbol, Segoe UI Variable Text, Segoe UI");
 
         private static Style _cachedScrollBarStyle;
         private static ControlTemplate _cachedDarkContextMenuTemplate;
@@ -438,9 +440,11 @@ namespace DeskDiveTray
         private MinimalButton _helpBtn;
         private MinimalButton _settingsBtn;
         private MinimalButton _hideBtn;
+        private Grid _footerStatusHost;
         private TextBlock _footerStatus;
         private Border _expandedCalmHintBadge;
         private TextBlock _expandedCalmHintText;
+        private StackPanel _footerBadgesPanel;
         private TextBlock _hotkeyBadge;
         private TextBlock _typeHotkeyBadge;
 
@@ -519,6 +523,16 @@ namespace DeskDiveTray
         private MinimalButton _updatePillBtn;
         private TextBlock _updatePillText;
         private Action _onUpdateInstallClicked;
+
+        // Lazily-built Studio Forge Obsidian Mission Progress Pill (auto-collapsed when empty)
+        private bool _missionProgressBuilt;
+        private bool _missionProgressVisible;
+        private bool _missionProgressAwaitingUser;
+        private string _missionProgressDisplayText = "";
+        private Border _missionProgressOuterRim;
+        private Border _missionProgressBadge;
+        private TextBlock _missionProgressGlyph;
+        private TextBlock _missionProgressText;
 
         private readonly DispatcherTimer _answerHideTimer;
         private readonly DispatcherTimer _copyFeedbackTimer;
@@ -607,6 +621,7 @@ namespace DeskDiveTray
         // Answer Card state
         private string _currentAnswerText = "";
         private string _currentUserTranscript = "";
+        private AnswerCardSeverity _currentAnswerSeverity = AnswerCardSeverity.Normal;
         private bool _answerVisible;
         private bool _answerHovered;
         private bool _answerHiding;
@@ -1429,14 +1444,14 @@ namespace DeskDiveTray
             footerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             footerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var footerStatusHost = new Grid
+            _footerStatusHost = new Grid
             {
                 HorizontalAlignment = HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 10, 0)
             };
-            footerStatusHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            footerStatusHost.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            _footerStatusHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            _footerStatusHost.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             _footerStatus = new TextBlock
             {
@@ -1474,17 +1489,17 @@ namespace DeskDiveTray
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 TextWrapping = TextWrapping.NoWrap,
-                MaxWidth = 185
+                MaxWidth = 295
             };
             _expandedCalmHintBadge.Child = _expandedCalmHintText;
             Grid.SetColumn(_footerStatus, 0);
             Grid.SetColumn(_expandedCalmHintBadge, 1);
-            footerStatusHost.Children.Add(_footerStatus);
-            footerStatusHost.Children.Add(_expandedCalmHintBadge);
-            Grid.SetColumn(footerStatusHost, 0);
-            footerRow.Children.Add(footerStatusHost);
+            _footerStatusHost.Children.Add(_footerStatus);
+            _footerStatusHost.Children.Add(_expandedCalmHintBadge);
+            Grid.SetColumn(_footerStatusHost, 0);
+            footerRow.Children.Add(_footerStatusHost);
 
-            var badgesPanel = new StackPanel
+            _footerBadgesPanel = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center
@@ -1559,10 +1574,10 @@ namespace DeskDiveTray
             typeBadgeRow.Children.Add(_typeHotkeyBadge);
             typeBadgeBorder.Child = typeBadgeRow;
 
-            badgesPanel.Children.Add(voiceBadgeBorder);
-            badgesPanel.Children.Add(typeBadgeBorder);
-            Grid.SetColumn(badgesPanel, 1);
-            footerRow.Children.Add(badgesPanel);
+            _footerBadgesPanel.Children.Add(voiceBadgeBorder);
+            _footerBadgesPanel.Children.Add(typeBadgeBorder);
+            Grid.SetColumn(_footerBadgesPanel, 1);
+            footerRow.Children.Add(_footerBadgesPanel);
 
             innerRows.Children.Add(mainRow);
             innerRows.Children.Add(footerDivider);
@@ -3315,7 +3330,7 @@ namespace DeskDiveTray
                 clean = "";
             }
 
-            string shortText = TruncateCompactLabel(clean, 22);
+            string shortText = TruncateCompactLabel(clean, 42);
             _steeringPulseText = shortText.Length > 0 ? ("Учёл: " + shortText) : "Учёл правку";
             _steeringPulseActive = true;
 
@@ -3506,9 +3521,13 @@ namespace DeskDiveTray
 
         private void ApplySecondaryBadgeVisual()
         {
-            bool showInlinePartial = _livePartialActive &&
+            bool hasLivePartial = _livePartialActive && !string.IsNullOrEmpty(_livePartialText);
+            bool showInlinePartial = hasLivePartial &&
                 (_currentState == CapsuleState.Listening || _currentState == CapsuleState.Standby);
-            bool showBusyPartialBadge = _livePartialActive && !showInlinePartial && !_steeringPulseActive;
+            bool showBusyPartialBadge = hasLivePartial && !showInlinePartial && !_steeringPulseActive;
+            bool hideFooterBadges =
+                (_currentState == CapsuleState.Working || _currentState == CapsuleState.Retrying) &&
+                (_steeringPulseActive || hasLivePartial);
 
             bool badgeVisible = false;
             string badgeText = "";
@@ -3524,10 +3543,10 @@ namespace DeskDiveTray
                 borderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder);
                 inkBrush = StudioTokens.Brush(StudioTokens.DialogCyanDot);
             }
-            else if (showBusyPartialBadge && !string.IsNullOrEmpty(_livePartialText))
+            else if (showBusyPartialBadge)
             {
                 badgeVisible = true;
-                badgeText = "«" + TruncateCompactLabelTail(_livePartialText, 22) + "»";
+                badgeText = "«" + TruncateCompactLabelTail(_livePartialText, 36) + "»";
                 bgBrush = StudioTokens.Brush(StudioTokens.SkySurface);
                 borderBrush = StudioTokens.Brush(StudioTokens.SkyBorder);
                 inkBrush = StudioTokens.Brush(StudioTokens.SkyBright);
@@ -3557,14 +3576,25 @@ namespace DeskDiveTray
             {
                 _compactShell.MaxWidth = badgeVisible ? 520.0 : (showInlinePartial ? 420.0 : 360.0);
             }
-            if (_expandedBuilt && _expandedCalmHintBadge != null && _expandedCalmHintText != null)
+            if (_expandedBuilt)
             {
-                _expandedCalmHintBadge.Background = bgBrush;
-                _expandedCalmHintBadge.BorderBrush = borderBrush;
-                _expandedCalmHintText.Foreground = inkBrush;
-                _expandedCalmHintText.Text = badgeText;
-                _expandedCalmHintBadge.Margin = badgeVisible ? new Thickness(8, 0, 0, 0) : new Thickness(0);
-                _expandedCalmHintBadge.Visibility = badgeVisible ? Visibility.Visible : Visibility.Collapsed;
+                if (_footerBadgesPanel != null)
+                {
+                    _footerBadgesPanel.Visibility = hideFooterBadges ? Visibility.Collapsed : Visibility.Visible;
+                }
+                if (_footerStatusHost != null)
+                {
+                    _footerStatusHost.Margin = hideFooterBadges ? new Thickness(0) : new Thickness(0, 0, 10, 0);
+                }
+                if (_expandedCalmHintBadge != null && _expandedCalmHintText != null)
+                {
+                    _expandedCalmHintBadge.Background = bgBrush;
+                    _expandedCalmHintBadge.BorderBrush = borderBrush;
+                    _expandedCalmHintText.Foreground = inkBrush;
+                    _expandedCalmHintText.Text = badgeText;
+                    _expandedCalmHintBadge.Margin = badgeVisible ? new Thickness(8, 0, 0, 0) : new Thickness(0);
+                    _expandedCalmHintBadge.Visibility = badgeVisible ? Visibility.Visible : Visibility.Collapsed;
+                }
             }
         }
 
@@ -4302,6 +4332,7 @@ namespace DeskDiveTray
                    !_modePopoverVisible &&
                    !_quickGuideVisible &&
                    !_updatePillVisible &&
+                   !_missionProgressVisible &&
                    (_currentState == CapsuleState.Listening || _currentState == CapsuleState.Standby);
         }
 
@@ -4851,8 +4882,12 @@ namespace DeskDiveTray
             {
                 _updatePillOuterRim.Margin = updatePillMargin;
             }
+            if (_missionProgressBuilt && _missionProgressOuterRim != null)
+            {
+                _missionProgressOuterRim.Margin = updatePillMargin;
+            }
 
-            var desired = new List<UIElement>(6);
+            var desired = new List<UIElement>(7);
             if (bottom)
             {
                 if (_answerBuilt && _answerOuterRim != null) desired.Add(_answerOuterRim);
@@ -4860,11 +4895,13 @@ namespace DeskDiveTray
                 if (_quickGuideBuilt && _quickGuideOuterRim != null) desired.Add(_quickGuideOuterRim);
                 if (_modePopoverBuilt && _modePopoverOuterRim != null) desired.Add(_modePopoverOuterRim);
                 if (_updatePillBuilt && _updatePillOuterRim != null) desired.Add(_updatePillOuterRim);
+                if (_missionProgressBuilt && _missionProgressOuterRim != null) desired.Add(_missionProgressOuterRim);
                 desired.Add(_capsuleHost);
             }
             else
             {
                 desired.Add(_capsuleHost);
+                if (_missionProgressBuilt && _missionProgressOuterRim != null) desired.Add(_missionProgressOuterRim);
                 if (_updatePillBuilt && _updatePillOuterRim != null) desired.Add(_updatePillOuterRim);
                 if (_modePopoverBuilt && _modePopoverOuterRim != null) desired.Add(_modePopoverOuterRim);
                 if (_quickGuideBuilt && _quickGuideOuterRim != null) desired.Add(_quickGuideOuterRim);
@@ -5073,7 +5110,247 @@ namespace DeskDiveTray
             double popoverH = _modePopoverVisible ? 260.0 : 0.0;
             double guideH = _quickGuideVisible ? 290.0 : 0.0;
             double updatePillH = _updatePillVisible ? 38.0 : 0.0;
-            return shellH + cardH + confirmH + popoverH + guideH + updatePillH + pad;
+            double missionPillH = _missionProgressVisible ? 34.0 : 0.0;
+            return shellH + cardH + confirmH + popoverH + guideH + updatePillH + missionPillH + pad;
+        }
+
+        // =========================================================================
+        // LAZY STUDIO FORGE OBSIDIAN MISSION PROGRESS PILL (ZERO OVERLAP, AUTO-HIDE)
+        // =========================================================================
+        private void EnsureMissionProgressBuilt()
+        {
+            if (_missionProgressBuilt) return;
+
+            _missionProgressOuterRim = new Border
+            {
+                Margin = IsBottomAnchored() ? new Thickness(0, 0, 0, 6) : new Thickness(0, 6, 0, 0),
+                CornerRadius = new CornerRadius(15.5),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AmbientRimOuter),
+                BorderThickness = new Thickness(1.5),
+                Background = null,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                SnapsToDevicePixels = true,
+                UseLayoutRounding = true,
+                Visibility = Visibility.Collapsed
+            };
+
+            _missionProgressBadge = new Border
+            {
+                Height = 28,
+                MinWidth = 112,
+                MaxWidth = 492,
+                CornerRadius = new CornerRadius(14),
+                Background = StudioTokens.Brush(StudioTokens.EmeraldSurface),
+                BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder),
+                BorderThickness = new Thickness(1),
+                SnapsToDevicePixels = true,
+                UseLayoutRounding = true
+            };
+            AutomationProperties.SetName(_missionProgressBadge, "Прогресс миссии");
+
+            var shellStack = new Grid();
+            var topSpec = new Border
+            {
+                Height = 1,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(14, 0, 14, 0),
+                Background = StudioTokens.TopSpecularBrush,
+                IsHitTestVisible = false
+            };
+
+            var contentRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(11, 0, 12, 0)
+            };
+
+            _missionProgressGlyph = new TextBlock
+            {
+                Text = "\u25C6",
+                FontFamily = MissionGlyphFont,
+                FontSize = 11.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 7, 0),
+                IsHitTestVisible = false
+            };
+
+            _missionProgressText = new TextBlock
+            {
+                Text = "",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                TextWrapping = TextWrapping.NoWrap,
+                MaxWidth = 446,
+                IsHitTestVisible = false
+            };
+
+            contentRow.Children.Add(_missionProgressGlyph);
+            contentRow.Children.Add(_missionProgressText);
+
+            shellStack.Children.Add(contentRow);
+            shellStack.Children.Add(topSpec);
+            _missionProgressBadge.Child = shellStack;
+            _missionProgressOuterRim.Child = _missionProgressBadge;
+
+            _missionProgressBuilt = true;
+            UpdateDualSurfaceOrder();
+        }
+
+        public void SetMissionProgress(string badgeText, bool awaitingUser)
+        {
+            if (!_qaRenderMode && Dispatcher != null && !Dispatcher.CheckAccess())
+            {
+                string capBadge = badgeText;
+                bool capAwait = awaitingUser;
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate { SetMissionProgress(capBadge, capAwait); }));
+                }
+                catch { }
+                return;
+            }
+
+            if (_isClosed) return;
+
+            string cleanFull = SanitizeInlineLiveText(badgeText, 120, false);
+            cleanFull = StripLeadingMissionGlyph(cleanFull);
+            bool wasAwaiting = _missionProgressAwaitingUser;
+
+            if (string.IsNullOrWhiteSpace(cleanFull))
+            {
+                _missionProgressVisible = false;
+                _missionProgressAwaitingUser = false;
+                _missionProgressDisplayText = "";
+                if (_missionProgressBuilt)
+                {
+                    if (_missionProgressText != null) _missionProgressText.Text = "";
+                    if (_missionProgressBadge != null) _missionProgressBadge.ToolTip = null;
+                    if (_missionProgressOuterRim != null) _missionProgressOuterRim.Visibility = Visibility.Collapsed;
+                }
+
+                if (_qaRenderMode)
+                {
+                    RefreshQaRootLayout();
+                    return;
+                }
+
+                if (wasAwaiting)
+                {
+                    ResumeAnswerAutoHideIfEligible();
+                }
+
+                ApplyWindowExStyles();
+                UpdateAltBypassTimer();
+                return;
+            }
+
+            EnsureMissionProgressBuilt();
+
+            string displayBody = TruncateCompactLabel(cleanFull, 46);
+            string glyph = awaitingUser ? "\u23F8" : "\u25C6";
+
+            _missionProgressAwaitingUser = awaitingUser;
+            _missionProgressDisplayText = glyph + " " + displayBody;
+            _missionProgressVisible = true;
+
+            _missionProgressGlyph.Text = glyph;
+            _missionProgressText.Text = displayBody;
+            _missionProgressBadge.ToolTip = awaitingUser
+                ? ("Ожидает вашего действия: " + cleanFull)
+                : ("Активная миссия: " + cleanFull);
+
+            if (awaitingUser)
+            {
+                _missionProgressBadge.Background = StudioTokens.Brush(StudioTokens.AmberSurface);
+                _missionProgressBadge.BorderBrush = StudioTokens.Brush(StudioTokens.AmberBorder);
+                _missionProgressGlyph.Foreground = StudioTokens.Brush(StudioTokens.AmberBright);
+                _missionProgressText.Foreground = StudioTokens.Brush(StudioTokens.AmberBright);
+            }
+            else
+            {
+                _missionProgressBadge.Background = StudioTokens.Brush(StudioTokens.EmeraldSurface);
+                _missionProgressBadge.BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder);
+                _missionProgressGlyph.Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright);
+                _missionProgressText.Foreground = StudioTokens.Brush(StudioTokens.InkPrimary);
+            }
+
+            UpdateDualSurfaceOrder();
+            _missionProgressOuterRim.Visibility = Visibility.Visible;
+
+            if (_qaRenderMode)
+            {
+                RefreshQaRootLayout();
+                return;
+            }
+
+            if (awaitingUser)
+            {
+                if (_answerHideTimer != null && _answerVisible && _currentAnswerSeverity == AnswerCardSeverity.Warning)
+                {
+                    _answerHideTimer.Stop();
+                }
+            }
+            else if (wasAwaiting)
+            {
+                ResumeAnswerAutoHideIfEligible();
+            }
+
+            ApplyWindowExStyles();
+            UpdateAltBypassTimer();
+        }
+
+        public string GetMissionProgressTextForQa()
+        {
+            if (!_missionProgressVisible)
+            {
+                return "";
+            }
+            return _missionProgressDisplayText ?? "";
+        }
+
+        public bool IsMissionProgressVisibleForQa()
+        {
+            return _missionProgressVisible &&
+                   _missionProgressBuilt &&
+                   _missionProgressOuterRim != null &&
+                   _missionProgressOuterRim.Visibility == Visibility.Visible;
+        }
+
+        private void RefreshQaRootLayout()
+        {
+            if (_qaRoot != null)
+            {
+                _qaRoot.InvalidateMeasure();
+                _qaRoot.InvalidateVisual();
+                if (VisualTreeHelper.GetParent(_qaRoot) != null)
+                {
+                    _qaRoot.UpdateLayout();
+                }
+            }
+        }
+
+        private static string StripLeadingMissionGlyph(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            int i = 0;
+            while (i < text.Length)
+            {
+                char c = text[i];
+                if (c == '\u25C6' || c == '\u23F8' || c == '\uFE0E' || c == '\uFE0F' || char.IsWhiteSpace(c))
+                {
+                    i++;
+                    continue;
+                }
+                break;
+            }
+            return i > 0 ? text.Substring(i).Trim() : text;
         }
 
         // =========================================================================
@@ -5428,7 +5705,7 @@ namespace DeskDiveTray
             UpdateResetPositionButtonsVisibility();
             UpdateDualSurfaceOrder();
             if (newBottomAnchored != wasBottomAnchored &&
-                (_answerVisible || _confirmVisible || _modePopoverVisible || _quickGuideVisible))
+                (_answerVisible || _confirmVisible || _modePopoverVisible || _quickGuideVisible || _updatePillVisible || _missionProgressVisible))
             {
                 RepositionToAnchor();
             }
@@ -6267,7 +6544,7 @@ namespace DeskDiveTray
             {
                 _answerHideTimer.Stop();
                 _answerHovered = _answerOuterRim.IsMouseOver;
-                if (!_answerHovered && !_answerPinned && _answerAutoHideSeconds > 0.0)
+                if (!_answerHovered && !_answerPinned && !ShouldSuppressAnswerAutoHide(severity) && _answerAutoHideSeconds > 0.0)
                 {
                     double hideSec = (severity == AnswerCardSeverity.Error)
                         ? Math.Max(_answerAutoHideSeconds, 20.0)
@@ -6491,6 +6768,7 @@ namespace DeskDiveTray
         {
             _currentAnswerText = cleanAnswer;
             _currentUserTranscript = (userTranscript ?? "").Trim();
+            _currentAnswerSeverity = severity;
 
             _answerTextBox.Text = cleanAnswer;
             _answerTextBox.ScrollToHome();
@@ -6596,6 +6874,25 @@ namespace DeskDiveTray
             }
         }
 
+        private bool ShouldSuppressAnswerAutoHide(AnswerCardSeverity severity)
+        {
+            return _missionProgressAwaitingUser && severity == AnswerCardSeverity.Warning;
+        }
+
+        private void ResumeAnswerAutoHideIfEligible()
+        {
+            if (_qaRenderMode || _answerHideTimer == null || _answerHideTimer.IsEnabled)
+            {
+                return;
+            }
+            if (_answerVisible && !_answerHiding && !_answerPinned && !_answerHovered &&
+                !ShouldSuppressAnswerAutoHide(_currentAnswerSeverity) && _answerAutoHideSeconds > 0.0)
+            {
+                _answerHideTimer.Interval = TimeSpan.FromSeconds(AnswerResumeHideSeconds);
+                _answerHideTimer.Start();
+            }
+        }
+
         private void CollapseAnswerImmediate()
         {
             _answerHiding = false;
@@ -6603,6 +6900,7 @@ namespace DeskDiveTray
             _answerHovered = false;
             _answerPinned = false;
             _hasUnreadNewerAnswer = false;
+            _currentAnswerSeverity = AnswerCardSeverity.Normal;
             if (_answerBuilt && _answerOuterRim != null)
             {
                 _answerOuterRim.BeginAnimation(OpacityProperty, null);
@@ -6620,7 +6918,7 @@ namespace DeskDiveTray
         private void OnAnswerHideTimerTick(object sender, EventArgs e)
         {
             if (_answerHideTimer != null) _answerHideTimer.Stop();
-            if (_answerHovered || _answerPinned) return;
+            if (_answerHovered || _answerPinned || ShouldSuppressAnswerAutoHide(_currentAnswerSeverity)) return;
             HideAnswer();
         }
 
@@ -6644,7 +6942,7 @@ namespace DeskDiveTray
         private void OnAnswerCardMouseLeave(object sender, MouseEventArgs e)
         {
             _answerHovered = false;
-            if (_answerVisible && !_answerHiding && !_answerPinned && _answerAutoHideSeconds > 0.0 && _answerHideTimer != null)
+            if (_answerVisible && !_answerHiding && !_answerPinned && !ShouldSuppressAnswerAutoHide(_currentAnswerSeverity) && _answerAutoHideSeconds > 0.0 && _answerHideTimer != null)
             {
                 _answerHideTimer.Stop();
                 _answerHideTimer.Interval = TimeSpan.FromSeconds(AnswerResumeHideSeconds);
@@ -6680,7 +6978,7 @@ namespace DeskDiveTray
             ApplyPinVisual(_answerPinned);
             if (_answerHideTimer != null)
             {
-                if (_answerPinned)
+                if (_answerPinned || ShouldSuppressAnswerAutoHide(_currentAnswerSeverity))
                 {
                     _answerHideTimer.Stop();
                 }

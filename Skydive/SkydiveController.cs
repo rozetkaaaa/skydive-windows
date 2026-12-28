@@ -435,6 +435,7 @@ namespace DeskDiveTray
             }
 
             try { ProviderVault.RegisterAllSecretsForScrubbing(); } catch { }
+            try { PersonalKnowledgeBase.RegisterAllVaultSecretsForScrubbing(); } catch { }
 
             _soundCuesEnabled = _settings.SoundCuesEnabled;
             _listeningMode = _settings.ListeningMode;
@@ -445,6 +446,7 @@ namespace DeskDiveTray
             _client.EnableLiveBrainWs = _settings.EnableLiveBrainWs;
             _client.ActiveSettings = CloneSettingsSnapshot();
             _engine = new SkydiveEngine(_client);
+            _engine.OnMissionProgressChanged += OnEngineMissionProgressChanged;
 
             bool hasGeminiKey = HasGeminiApiKeyAvailable();
             bool hasAnyAiBrain = HasAnyAiBrainConfigured();
@@ -1065,6 +1067,7 @@ namespace DeskDiveTray
             var clearHistoryItem = new WinForms.ToolStripMenuItem("Очистить память диалога", null, delegate
             {
                 _engine.ClearHistory();
+                ClearActiveMissionAndHud();
                 try { _client.ResetLiveBrainSession(); } catch { }
                 try { ScreenOverlayHost.ClearAll(); } catch { }
                 CloseConversationWindow();
@@ -2441,6 +2444,7 @@ namespace DeskDiveTray
             }
             if (canCancelTask)
             {
+                try { _engine.ClearActiveMission(); } catch { }
                 CancelWorkTokenOnly();
             }
             try { ScreenOverlayHost.HideReadingHud(); } catch { }
@@ -2467,6 +2471,7 @@ namespace DeskDiveTray
                 if (canCancelTask)
                 {
                     _activeCommandText = "";
+                    _capsule.SetMissionProgress("", false);
                 }
                 _capsule.SetLivePartialTranscript("");
                 _capsule.SetRecognizingPulse(false);
@@ -2564,6 +2569,10 @@ namespace DeskDiveTray
                     {
                         try { DesktopOps.ControlReadingScroll("stop"); } catch { }
                     }
+                    if (isTaskActive)
+                    {
+                        try { _engine.ClearActiveMission(); } catch { }
+                    }
                     CancelWorkTokenOnly();
                     try { ScreenOverlayHost.HideReadingHud(); } catch { }
                     _recorder.FastBargeInMode = false;
@@ -2572,6 +2581,10 @@ namespace DeskDiveTray
                     {
                         if (_exiting || _disposed) return;
                         _activeCommandText = "";
+                        if (isTaskActive)
+                        {
+                            _capsule.SetMissionProgress("", false);
+                        }
                         _capsule.SetRecognizingPulse(false);
                         if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
                         {
@@ -2628,6 +2641,7 @@ namespace DeskDiveTray
                     {
                         try { DesktopOps.ControlReadingScroll("stop"); } catch { }
                     }
+                    try { _engine.ClearActiveMission(); } catch { }
                     CancelWorkTokenOnly();
                     try { ScreenOverlayHost.HideReadingHud(); } catch { }
                     _recorder.FastBargeInMode = false;
@@ -2641,6 +2655,7 @@ namespace DeskDiveTray
                     {
                         if (_exiting || _disposed) return;
                         _activeCommandText = "";
+                        _capsule.SetMissionProgress("", false);
                         _capsule.SetLivePartialTranscript("");
                         _capsule.SetRecognizingPulse(false);
                         ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
@@ -2651,15 +2666,16 @@ namespace DeskDiveTray
                 }
 
                 bool isSteeringPhrase = !hasCompoundStopAndCmd && VoicePolicy.LooksLikeMidTaskSteering(cleanHeard);
+                bool isConditionalHint = !hasCompoundStopAndCmd && VoicePolicy.IsConditionalOrStatusSteeringHint(cleanHeard);
                 bool isDictationOrContinuation = stillSameActiveTask &&
                                                  !hasCompoundStopAndCmd &&
                                                  VoicePolicy.IsDictationOrContinuationSteering(cleanHeard, activeCmd);
 
-                if (!isSteeringPhrase && !isDictationOrContinuation && !hasCompoundStopAndCmd && VoicePolicy.IsLikelyAmbientNoiseTranscript(cleanHeard, true))
+                if (!isSteeringPhrase && !isConditionalHint && !isDictationOrContinuation && !hasCompoundStopAndCmd && VoicePolicy.IsLikelyAmbientNoiseTranscript(cleanHeard, true))
                 {
                     return;
                 }
-                if (!isSteeringPhrase && VoicePolicy.IsProfanityWithoutAction(cleanHeard, stillSameActiveTask))
+                if (!isSteeringPhrase && !isConditionalHint && VoicePolicy.IsProfanityWithoutAction(cleanHeard, stillSameActiveTask))
                 {
                     return;
                 }
@@ -2689,6 +2705,7 @@ namespace DeskDiveTray
                     {
                         try { DesktopOps.ControlReadingScroll("stop"); } catch { }
                     }
+                    try { _engine.ClearActiveMission(); } catch { }
                     CancelWorkTokenOnly();
                     try { ScreenOverlayHost.HideReadingHud(); } catch { }
                     _recorder.FastBargeInMode = false;
@@ -2697,6 +2714,7 @@ namespace DeskDiveTray
                     {
                         if (_exiting || _disposed) return;
                         _activeCommandText = "";
+                        _capsule.SetMissionProgress("", false);
                         _capsule.SetRecognizingPulse(false);
                         if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
                         {
@@ -2710,23 +2728,28 @@ namespace DeskDiveTray
                     return;
                 }
 
-                // True live mid-task voice steering (v13 S7: includes dictation & continuation steering without destructive barge-in!):
+                // True live mid-task voice steering (v13 S7 + v15 S2: includes conditional/status hints & dictation/continuation steering without destructive barge-in!):
                 if (stillSameActiveTask &&
                     !hasCompoundStopAndCmd &&
                     !VoicePolicy.IsPureCancellationNotSteering(cleanHeard) &&
                     (isSteeringPhrase ||
+                     isConditionalHint ||
                      isUrgentRepeatSteering ||
                      isDictationOrContinuation ||
                      ShouldWrapBargeInRefinement(cleanHeard, activeCmd, stillSameActiveTask, _engine)))
                 {
                     MarkLiveUtteranceDispatched(now);
                     RecordDispatchedCommandText(cleanHeard, now, false);
-                    RecordEngineVoiceTurnSafe("steering", cleanHeard, isDictationOrContinuation ? "live_ws_dictation" : "live_ws");
+                    string liveSteeringTag = isConditionalHint
+                        ? "live_ws_conditional_hint"
+                        : (isDictationOrContinuation ? "live_ws_dictation" : "live_ws");
+                    RecordEngineVoiceTurnSafe("steering", cleanHeard, liveSteeringTag);
                     MarkConversationCommand();
                     _engine.InjectLiveSteering(cleanHeard);
                     TrayLogger.Log(string.Format(
-                        "LIVE_STEERING_INJECTED src=live_ws dictation={0} latency_ms={1} lang={2} text={3}",
+                        "LIVE_STEERING_INJECTED src=live_ws dictation={0} conditional_hint={1} latency_ms={2} lang={3} text={4}",
                         isDictationOrContinuation,
+                        isConditionalHint,
                         latencyMs,
                         langCode ?? "",
                         SecurityPolicy.ScrubSpokenCredentialsForLog(cleanHeard)));
@@ -2844,11 +2867,16 @@ namespace DeskDiveTray
             else if (VoicePolicy.IsAbortAndReplaceTask(cleanCmd, out pivotIdleCmd) &&
                      !string.IsNullOrWhiteSpace(pivotIdleCmd))
             {
+                ClearActiveMissionAndHud();
                 cleanCmd = pivotIdleCmd.Trim();
             }
             else if (VoicePolicy.IsStopCommand(cleanCmd))
             {
                 MarkLiveUtteranceDispatched(now);
+                if (_engine != null && _engine.HasActiveOrPausedMission)
+                {
+                    ClearActiveMissionAndHud();
+                }
                 if (hasHeldClause)
                 {
                     CancelHeldIncompleteClause("stop_cmd");
@@ -2860,6 +2888,24 @@ namespace DeskDiveTray
                         }
                     });
                 }
+                return;
+            }
+            else if (_engine != null && _engine.HasActiveOrPausedMission && VoicePolicy.IsPureCancellationNotSteering(cleanCmd))
+            {
+                MarkLiveUtteranceDispatched(now);
+                ClearActiveMissionAndHud();
+                if (hasHeldClause)
+                {
+                    CancelHeldIncompleteClause("pure_cancel_paused_mission");
+                    SafeBeginInvoke(delegate
+                    {
+                        if (!_exiting && !_disposed)
+                        {
+                            _capsule.SetLivePartialTranscript("");
+                        }
+                    });
+                }
+                TrayLogger.Log("MISSION_PAUSED_CANCELLED text=" + SecurityPolicy.ScrubSpokenCredentialsForLog(cleanCmd));
                 return;
             }
             if (!isPtt && VoicePolicy.IsLikelyAmbientNoiseTranscript(cleanCmd, convOpen || hasHeldClause))
@@ -4064,6 +4110,7 @@ namespace DeskDiveTray
             if (CurrentState == CapsuleState.Working || CurrentState == CapsuleState.Retrying || _isTaskExecuting)
             {
                 TrayLogger.Log("MIC_STOP_WORK reason=" + safeReason);
+                ClearActiveMissionAndHud();
                 CancelWork(false);
                 if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
                 {
@@ -5248,6 +5295,7 @@ namespace DeskDiveTray
                         {
                             try { DesktopOps.ControlReadingScroll("stop"); } catch { }
                         }
+                        try { _engine.ClearActiveMission(); } catch { }
                         CancelWorkTokenOnly();
                         try { ScreenOverlayHost.HideReadingHud(); } catch { }
                         _recorder.FastBargeInMode = false;
@@ -5255,6 +5303,7 @@ namespace DeskDiveTray
                         {
                             if (_exiting || _disposed) return;
                             _activeCommandText = "";
+                            _capsule.SetMissionProgress("", false);
                             _capsule.SetLivePartialTranscript("");
                             _capsule.SetRecognizingPulse(false);
                             if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
@@ -5286,6 +5335,7 @@ namespace DeskDiveTray
                     {
                         try { DesktopOps.ControlReadingScroll("stop"); } catch { }
                     }
+                    try { _engine.ClearActiveMission(); } catch { }
                     if (stillSameActiveTask)
                     {
                         string interruptedPivotCmd = !string.IsNullOrWhiteSpace(prevCmd) ? prevCmd : (_activeCommandText ?? "");
@@ -5308,6 +5358,7 @@ namespace DeskDiveTray
                     {
                         if (_exiting || _disposed || myBargeGen != CurrentBargeInGen()) return;
                         _activeCommandText = "";
+                        _capsule.SetMissionProgress("", false);
                         _capsule.SetLivePartialTranscript("");
                         _capsule.SetRecognizingPulse(false);
                         ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
@@ -5329,6 +5380,7 @@ namespace DeskDiveTray
                     {
                         try { DesktopOps.ControlReadingScroll("stop"); } catch { }
                     }
+                    try { _engine.ClearActiveMission(); } catch { }
                     CancelWorkTokenOnly();
                     try { ScreenOverlayHost.HideReadingHud(); } catch { }
                     _recorder.FastBargeInMode = false;
@@ -5337,6 +5389,7 @@ namespace DeskDiveTray
                     {
                         if (_exiting || _disposed) return;
                         _activeCommandText = "";
+                        _capsule.SetMissionProgress("", false);
                         _capsule.SetLivePartialTranscript("");
                         _capsule.SetRecognizingPulse(false);
                         if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
@@ -5361,10 +5414,11 @@ namespace DeskDiveTray
                                               !string.IsNullOrEmpty(prevCmd) &&
                                               ComputeTextSimilarity(cleanHeard, prevCmd) >= BargeInEchoThreshold;
 
-                // S12(b) + v13 S7: TRUE live mid-task voice steering & dictation/continuation steering ->
+                // S12(b) + v13 S7 + v15 S2: TRUE live mid-task voice steering, conditional/status hints & dictation/continuation steering ->
                 // inject directly into running task WITHOUT CancelWorkTokenOnly()!
                 string activeGoalForSteering = !string.IsNullOrWhiteSpace(prevCmd) ? prevCmd : (_activeCommandText ?? "");
                 bool looksLikeSteering = !hasCompoundStopAndCmd && VoicePolicy.LooksLikeMidTaskSteering(cleanHeard);
+                bool isConditionalHint = !hasCompoundStopAndCmd && VoicePolicy.IsConditionalOrStatusSteeringHint(cleanHeard);
                 bool isDictationOrContinuation = stillSameActiveTask &&
                                                  !hasCompoundStopAndCmd &&
                                                  VoicePolicy.IsDictationOrContinuationSteering(cleanHeard, activeGoalForSteering);
@@ -5372,13 +5426,13 @@ namespace DeskDiveTray
                 if (stillSameActiveTask &&
                     !hasCompoundStopAndCmd &&
                     !VoicePolicy.IsPureCancellationNotSteering(cleanHeard) &&
-                    (looksLikeSteering || isUrgentRepeatSteering || isDictationOrContinuation || isShortRefinement))
+                    (looksLikeSteering || isConditionalHint || isUrgentRepeatSteering || isDictationOrContinuation || isShortRefinement))
                 {
                     bool steeringValid =
                         !GeminiClient.IsHallucinatedSpeechRate(wavBytes.Length, voicedMs, cleanHeard) &&
                         !VoicePolicy.IsPromptEchoOrTimestampHallucination(cleanHeard) &&
                         !isTtsEcho;
-                    if (steeringValid && !looksLikeSteering && !isUrgentRepeatSteering)
+                    if (steeringValid && !looksLikeSteering && !isConditionalHint && !isUrgentRepeatSteering)
                     {
                         if (isDictationOrContinuation)
                         {
@@ -5399,11 +5453,15 @@ namespace DeskDiveTray
 
                     MarkConversationCommand();
                     RecordDispatchedCommandText(cleanHeard, bargeNowTick, true);
-                    RecordEngineVoiceTurnSafe("steering", cleanHeard, isDictationOrContinuation ? "bargein_dictation" : "bargein");
+                    string bargeSteeringTag = isConditionalHint
+                        ? "bargein_conditional_hint"
+                        : (isDictationOrContinuation ? "bargein_dictation" : "bargein");
+                    RecordEngineVoiceTurnSafe("steering", cleanHeard, bargeSteeringTag);
                     _engine.InjectLiveSteering(cleanHeard);
                     TrayLogger.Log(string.Format(
-                        "LIVE_STEERING_INJECTED src=bargein dictation={0} origin_gen={1} bytes={2} text={3}",
+                        "LIVE_STEERING_INJECTED src=bargein dictation={0} conditional_hint={1} origin_gen={2} bytes={3} text={4}",
                         isDictationOrContinuation,
+                        isConditionalHint,
                         originGen,
                         wavBytes.Length,
                         SecurityPolicy.ScrubSpokenCredentialsForLog(cleanHeard)));
@@ -6135,8 +6193,11 @@ namespace DeskDiveTray
                     _capsule.SetLivePartialTranscript("");
                 }
 
+                bool isAwaitingCheckpoint = !isErr && !isStopped &&
+                                            (_engine != null && _engine.IsAwaitingUserCheckpoint);
                 bool isWarning = !isErr && !isStopped &&
-                                 (finalMsg.StartsWith("Предупреждение", StringComparison.OrdinalIgnoreCase) ||
+                                 (isAwaitingCheckpoint ||
+                                  finalMsg.StartsWith("Предупреждение", StringComparison.OrdinalIgnoreCase) ||
                                   finalMsg.IndexOf("Администратора", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                   finalMsg.IndexOf("UIPI", StringComparison.OrdinalIgnoreCase) >= 0);
 
@@ -6542,6 +6603,37 @@ namespace DeskDiveTray
             catch { }
         }
 
+        private void OnEngineMissionProgressChanged(string badge, bool awaitingUser)
+        {
+            if (_exiting || _disposed) return;
+            string safeBadge = badge ?? "";
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                _capsule.SetMissionProgress(safeBadge, awaitingUser);
+            });
+        }
+
+        private void ClearActiveMissionAndHud()
+        {
+            try
+            {
+                if (_engine != null)
+                {
+                    _engine.ClearActiveMission();
+                }
+            }
+            catch { }
+            if (!_exiting && !_disposed)
+            {
+                SafeBeginInvoke(delegate
+                {
+                    if (_exiting || _disposed) return;
+                    _capsule.SetMissionProgress("", false);
+                });
+            }
+        }
+
         private string GetEffectiveActiveBrainBadgeSafe()
         {
             try
@@ -6934,6 +7026,7 @@ namespace DeskDiveTray
             catch { }
 
             try { _updateCts.Dispose(); } catch { }
+            try { _engine.OnMissionProgressChanged -= OnEngineMissionProgressChanged; } catch { }
             try { _engine.AttachLocalAsrSidecar(null); } catch { }
             lock (_localAsrSwapLock)
             {
@@ -7301,6 +7394,7 @@ namespace DeskDiveTray
             _settings.Normalize();
 
             try { ProviderVault.RegisterAllSecretsForScrubbing(); } catch { }
+            try { PersonalKnowledgeBase.RegisterAllVaultSecretsForScrubbing(); } catch { }
 
             _soundCuesEnabled = _settings.SoundCuesEnabled;
             _client.ActiveTier = _settings.GetModelTierEnum();

@@ -957,6 +957,28 @@ namespace DeskDiveTray
         // ACCOUNT & DPAPI VAULT OPERATIONS
         // =========================================================================
 
+        public static void RegisterAllVaultSecretsForScrubbing()
+        {
+            try
+            {
+                lock (VaultLock)
+                {
+                    Dictionary<string, string> creds = LoadCredMapLocked(true);
+                    if (creds != null)
+                    {
+                        foreach (KeyValuePair<string, string> kv in creds)
+                        {
+                            if (!string.IsNullOrEmpty(kv.Value))
+                            {
+                                SecurityPolicy.RegisterRuntimeSecret(kv.Value);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
         public static bool UpsertAccountWithPassword(KbAccountEntry meta, string plainPasswordOrNull, out string error)
         {
             error = string.Empty;
@@ -2940,6 +2962,17 @@ namespace DeskDiveTray
                 if (!EnsureParentDirectorySecure(path, out error))
                 {
                     return false;
+                }
+
+                if (creds != null)
+                {
+                    foreach (KeyValuePair<string, string> kv in creds)
+                    {
+                        if (!string.IsNullOrEmpty(kv.Value))
+                        {
+                            SecurityPolicy.RegisterRuntimeSecret(kv.Value);
+                        }
+                    }
                 }
 
                 string json = SerializeCredVaultJson(creds);

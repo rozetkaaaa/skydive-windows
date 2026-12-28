@@ -24,6 +24,9 @@ namespace DeskDiveTray
     {
         public const string StrategyHybridFastDeep = "hybrid_fast_deep";
 
+        [ThreadStatic]
+        internal static string LastFailedCliBridgeFamily;
+
         private const string GeminiModelsEndpoint = "https://generativelanguage.googleapis.com/v1beta/models";
         private const string OpenAiDefaultBaseUrl = "https://api.openai.com/v1";
         private const string AnthropicDefaultBaseUrl = "https://api.anthropic.com/v1";
@@ -73,6 +76,18 @@ namespace DeskDiveTray
                 ServicePointManager.DnsRefreshTimeout = 60000;
             }
             catch { }
+        }
+
+        public static bool ShouldForceDeepWorkload(
+            bool isComplexCommand,
+            bool hasActiveOrResumedMission,
+            bool hasUiQueueOrBusySignal,
+            bool isContinuationOrRecoveryTurn)
+        {
+            return isComplexCommand ||
+                   hasActiveOrResumedMission ||
+                   hasUiQueueOrBusySignal ||
+                   isContinuationOrRecoveryTurn;
         }
 
         public static string SelectSmartModelForProvider(string provider, string tier, AiWorkload workload, string modelOverride)
@@ -539,6 +554,7 @@ namespace DeskDiveTray
             httpStatus = 0;
             errorDetail = string.Empty;
             deferredToFastGemini = false;
+            LastFailedCliBridgeFamily = null;
 
             var totalSw = Stopwatch.StartNew();
             if (cancel.IsCancellationRequested)
@@ -556,6 +572,7 @@ namespace DeskDiveTray
             bool codexCliEnabled = settings == null || settings.EnableCodexCliBridge;
             bool triedClaudeCli = false;
             bool triedCodexCli = false;
+            string failedExplicitCli = string.Empty;
             string lastErr = string.Empty;
             int lastHttp = 0;
 
@@ -593,6 +610,7 @@ namespace DeskDiveTray
                 if (IsCliBridgeCircuitTrippedAndLogSkip(CliBridgeProvider.BridgeClaude, out clSkipErr))
                 {
                     lastErr = clSkipErr;
+                    failedExplicitCli = CliBridgeProvider.BridgeClaude;
                 }
                 else
                 {
@@ -622,6 +640,7 @@ namespace DeskDiveTray
                         errorDetail = "cancelled";
                         return null;
                     }
+                    failedExplicitCli = CliBridgeProvider.BridgeClaude;
                 }
             }
             else if (strategy == CliBridgeProvider.BridgeCodex && codexCliEnabled)
@@ -631,6 +650,7 @@ namespace DeskDiveTray
                 if (IsCliBridgeCircuitTrippedAndLogSkip(CliBridgeProvider.BridgeCodex, out cxSkipErr))
                 {
                     lastErr = cxSkipErr;
+                    failedExplicitCli = CliBridgeProvider.BridgeCodex;
                 }
                 else
                 {
@@ -660,6 +680,7 @@ namespace DeskDiveTray
                         errorDetail = "cancelled";
                         return null;
                     }
+                    failedExplicitCli = CliBridgeProvider.BridgeCodex;
                 }
             }
 
@@ -770,6 +791,10 @@ namespace DeskDiveTray
                 !includeGeminiKeys &&
                 HasHealthyGeminiApiKeyAvailable())
             {
+                if (!string.IsNullOrEmpty(failedExplicitCli))
+                {
+                    LastFailedCliBridgeFamily = failedExplicitCli;
+                }
                 deferredToFastGemini = true;
                 totalSw.Stop();
                 elapsedMs = totalSw.ElapsedMilliseconds;
@@ -794,6 +819,7 @@ namespace DeskDiveTray
                 if (IsCliBridgeCircuitTrippedAndLogSkip(CliBridgeProvider.BridgeClaude, out clSkipErr))
                 {
                     if (string.IsNullOrEmpty(lastErr)) lastErr = clSkipErr;
+                    if (string.IsNullOrEmpty(failedExplicitCli)) failedExplicitCli = CliBridgeProvider.BridgeClaude;
                 }
                 else
                 {
@@ -828,6 +854,7 @@ namespace DeskDiveTray
                             }
                             return cliResp;
                         }
+                        if (!cancel.IsCancellationRequested) failedExplicitCli = CliBridgeProvider.BridgeClaude;
                         if (!string.IsNullOrEmpty(cliErr)) lastErr = cliErr;
                     }
                 }
@@ -840,6 +867,7 @@ namespace DeskDiveTray
                 if (IsCliBridgeCircuitTrippedAndLogSkip(CliBridgeProvider.BridgeCodex, out cxSkipErr))
                 {
                     if (string.IsNullOrEmpty(lastErr)) lastErr = cxSkipErr;
+                    if (string.IsNullOrEmpty(failedExplicitCli)) failedExplicitCli = CliBridgeProvider.BridgeCodex;
                 }
                 else
                 {
@@ -874,11 +902,16 @@ namespace DeskDiveTray
                             }
                             return cliResp;
                         }
+                        if (!cancel.IsCancellationRequested) failedExplicitCli = CliBridgeProvider.BridgeCodex;
                         if (!string.IsNullOrEmpty(cliErr)) lastErr = cliErr;
                     }
                 }
             }
 
+            if (!cancel.IsCancellationRequested && !string.IsNullOrEmpty(failedExplicitCli))
+            {
+                LastFailedCliBridgeFamily = failedExplicitCli;
+            }
             totalSw.Stop();
             elapsedMs = totalSw.ElapsedMilliseconds;
             httpStatus = lastHttp;
@@ -985,6 +1018,7 @@ namespace DeskDiveTray
                 }
 
                 // 3. Fallback / Step 3 rescue: warm healthy codex_cli -> claude_cli
+                string fastFailedCli;
                 Dictionary<string, object> fastCliResp = TryHybridCliPair(
                     settings,
                     systemPrompt,
@@ -998,12 +1032,24 @@ namespace DeskDiveTray
                     cancel,
                     out usedProviderAndModel,
                     out elapsedMs,
+                    out fastFailedCli,
                     ref lastErr);
                 if (fastCliResp != null)
                 {
                     httpStatus = 200;
                     errorDetail = string.Empty;
                     return fastCliResp;
+                }
+                if (!string.IsNullOrEmpty(fastFailedCli))
+                {
+                    if (!cancel.IsCancellationRequested)
+                    {
+                        LastFailedCliBridgeFamily = fastFailedCli;
+                    }
+                    if (string.IsNullOrEmpty(lastErr))
+                    {
+                        lastErr = fastFailedCli + "_failed";
+                    }
                 }
 
                 totalSw.Stop();
@@ -1017,6 +1063,7 @@ namespace DeskDiveTray
 
             // DeepVisionGround / TextSummary: smartest healthy reasoning path
             // 1. Healthy un-cooled codex_cli -> 2. Healthy un-cooled claude_cli
+            string deepFailedCli;
             Dictionary<string, object> deepCliResp = TryHybridCliPair(
                 settings,
                 systemPrompt,
@@ -1030,6 +1077,7 @@ namespace DeskDiveTray
                 cancel,
                 out usedProviderAndModel,
                 out elapsedMs,
+                out deepFailedCli,
                 ref lastErr);
             if (deepCliResp != null)
             {
@@ -1063,6 +1111,16 @@ namespace DeskDiveTray
                 out smartApiErr);
             if (smartApiResp != null)
             {
+                if (workload == AiWorkload.DeepVisionGround &&
+                    !string.IsNullOrEmpty(deepFailedCli) &&
+                    !string.IsNullOrEmpty(smartApiModel) &&
+                    smartApiModel.StartsWith(ProviderVault.ProviderGemini + ":", StringComparison.OrdinalIgnoreCase))
+                {
+                    TrayLogger.Log(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "ROUTER_HYBRID_FAILOVER_CONTINUITY workload=DeepVisionGround from={0} to=gemini_rest",
+                        deepFailedCli));
+                }
                 totalSw.Stop();
                 usedProviderAndModel = smartApiModel;
                 elapsedMs = totalSw.ElapsedMilliseconds;
@@ -1075,6 +1133,21 @@ namespace DeskDiveTray
 
             // 4. Caller (GeminiClient) falls back directly to Gemini REST (gemini-3-flash-preview MEDIUM);
             //    keep deferredToFastGemini=false so Step 3 never double-retries CLIs/non-Gemini APIs.
+            if (!cancel.IsCancellationRequested && !string.IsNullOrEmpty(deepFailedCli))
+            {
+                LastFailedCliBridgeFamily = deepFailedCli;
+            }
+            if (!cancel.IsCancellationRequested &&
+                workload == AiWorkload.DeepVisionGround &&
+                !includeGeminiKeys &&
+                !string.IsNullOrEmpty(deepFailedCli) &&
+                HasHealthyGeminiApiKeyAvailable())
+            {
+                TrayLogger.Log(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "ROUTER_HYBRID_FAILOVER_CONTINUITY workload=DeepVisionGround from={0} to=gemini_rest",
+                    deepFailedCli));
+            }
             totalSw.Stop();
             elapsedMs = totalSw.ElapsedMilliseconds;
             httpStatus = lastHttp;
@@ -1097,13 +1170,17 @@ namespace DeskDiveTray
             CancellationToken cancel,
             out string usedProviderAndModel,
             out long elapsedMs,
+            out string failedCliBridge,
             ref string lastErr)
         {
             usedProviderAndModel = string.Empty;
             elapsedMs = 0;
+            failedCliBridge = string.Empty;
 
             string[] bridges = new string[] { CliBridgeProvider.BridgeCodex, CliBridgeProvider.BridgeClaude };
             bool[] enabledFlags = new bool[] { codexCliEnabled, claudeCliEnabled };
+            string lastRanFailedCli = string.Empty;
+            string firstTrippedCli = string.Empty;
 
             for (int i = 0; i < bridges.Length; i++)
             {
@@ -1114,6 +1191,7 @@ namespace DeskDiveTray
                 string skipErr;
                 if (IsCliBridgeCircuitTrippedAndLogSkip(bridge, out skipErr))
                 {
+                    if (string.IsNullOrEmpty(firstTrippedCli)) firstTrippedCli = bridge;
                     if (string.IsNullOrEmpty(lastErr)) lastErr = skipErr;
                     continue;
                 }
@@ -1151,9 +1229,11 @@ namespace DeskDiveTray
                     return cliResp;
                 }
                 if (cancel.IsCancellationRequested) return null;
+                lastRanFailedCli = bridge;
                 if (!string.IsNullOrEmpty(cliErr)) lastErr = cliErr;
             }
 
+            failedCliBridge = !string.IsNullOrEmpty(lastRanFailedCli) ? lastRanFailedCli : firstTrippedCli;
             return null;
         }
 
@@ -1372,8 +1452,8 @@ namespace DeskDiveTray
                     int rem = totalBudgetMs - (int)sw.ElapsedMilliseconds;
                     if (rem < 2000) break;
 
-                    // LC-R3-01: Reserve explicit headroom for API fallback (Gemini REST) so dual-CLI stalls cannot starve it
-                    int apiReserveMs = hasApiFallback ? Math.Min(12000, totalBudgetMs / 3) : 0;
+                    // LC-R3-01 / C-R1-03: Reserve explicit headroom (>= 6.5s or half budget) for API fallback (Gemini REST) so dual-CLI stalls cannot starve it
+                    int apiReserveMs = hasApiFallback ? Math.Max(6500, totalBudgetMs / 2) : 0;
                     int cliBudgetLeft = rem - apiReserveMs;
                     if (hasApiFallback && cliBudgetLeft < 3500)
                     {
@@ -2883,8 +2963,9 @@ namespace DeskDiveTray
             genCfg["maxOutputTokens"] = workload == AiWorkload.DeepVisionGround ? 2048 : 1024;
             if (model.IndexOf("gemini-3", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                string reqThink = workload == AiWorkload.DeepVisionGround ? "MEDIUM" : "LOW";
-                string safeThink = GeminiClient.ResolveActualThinkingLevel(model, reqThink);
+                bool isDeepWorkload = (workload == AiWorkload.DeepVisionGround);
+                string reqThink = isDeepWorkload ? "MEDIUM" : "LOW";
+                string safeThink = GeminiClient.ResolveActualThinkingLevel(model, reqThink, isDeepWorkload);
                 if (!string.IsNullOrEmpty(safeThink) &&
                     !string.Equals(safeThink, "none", StringComparison.OrdinalIgnoreCase) &&
                     !string.Equals(safeThink, "default", StringComparison.OrdinalIgnoreCase))

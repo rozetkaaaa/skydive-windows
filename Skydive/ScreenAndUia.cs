@@ -8,6 +8,7 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Windows.Automation;
@@ -23,6 +24,26 @@ namespace DeskDiveTray
         public int H1000;
         public string Source; // "UIA" or "OCR"
         public string Label;
+    }
+
+    internal sealed class UiStateSignals
+    {
+        public bool IsAiChatOrIdeApp;
+        public bool HasQueuedMessages;
+        public int QueuedMessageCount;
+        public bool IsAgentBusyGenerating;
+        public bool HasUnsubmittedDraft;
+        public bool HasAuthOrCheckpointPrompt;
+        public string ChatTranscriptTailHash;   // 16 lowercase hex chars ("" if empty)
+        public string SummaryLine;              // compact <= 260 chars single line
+        public List<string> MatchedEvidence;    // up to 4 short verbatim matched snippets
+
+        public UiStateSignals()
+        {
+            ChatTranscriptTailHash = "";
+            SummaryLine = "";
+            MatchedEvidence = new List<string>(4);
+        }
     }
 
     internal struct CaptureViewport
@@ -2389,6 +2410,2611 @@ namespace DeskDiveTray
                 diffSum += d;
             }
             return (double)diffSum / (double)a.Length;
+        }
+
+        public static double ComputeGrayThumbMad(byte[] thumbA, byte[] thumbB)
+        {
+            if (ReferenceEquals(thumbA, thumbB))
+            {
+                return 0.0;
+            }
+            if (thumbA == null || thumbB == null || thumbA.Length == 0 || thumbB.Length == 0)
+            {
+                return 0.0;
+            }
+            if (thumbA.Length != thumbB.Length)
+            {
+                return 255.0;
+            }
+
+            return ComputeThumbnailMad(thumbA, thumbB);
+        }
+
+        // =====================================================================
+        // Skydive v15.0.0 — Deterministic UI State Signals & Quick Foreground OCR
+        // =====================================================================
+        private const int QuickOcrHardBudgetMs = 900;
+        private const int UiSignalsMaxEvidence = 4;
+        private const int UiSignalsMaxSummaryChars = 260;
+        private const int UiSignalsMaxTailLines = 12;
+        private const int MaxCachedNormBufChars = 4096;
+
+        [ThreadStatic]
+        private static char[] _threadNormBuf;
+
+        [ThreadStatic]
+        private static char[] _threadFoldBuf;
+
+        private sealed class QuickOcrLinesGate
+        {
+            private ManualResetEventSlim _doneEvent;
+            private CancellationTokenSource _linkedCts;
+            private int _disposeGate;
+            public volatile List<string> Lines;
+
+            public QuickOcrLinesGate(CancellationToken parentCancel)
+            {
+                _doneEvent = new ManualResetEventSlim(false);
+                _linkedCts = CancellationTokenSource.CreateLinkedTokenSource(parentCancel);
+                _disposeGate = 2;
+            }
+
+            public CancellationToken Token
+            {
+                get { return _linkedCts.Token; }
+            }
+
+            public void SignalWorkerDone(List<string> lines)
+            {
+                Lines = lines;
+                ManualResetEventSlim evt = _doneEvent;
+                if (evt != null)
+                {
+                    try { evt.Set(); } catch { }
+                }
+                ReleaseRef();
+            }
+
+            public bool Wait(int timeoutMs, CancellationToken cancel)
+            {
+                ManualResetEventSlim evt = _doneEvent;
+                if (evt == null) return false;
+                try
+                {
+                    if (cancel.IsCancellationRequested) return false;
+                    return evt.Wait(timeoutMs > 0 ? timeoutMs : 1, cancel);
+                }
+                catch (OperationCanceledException)
+                {
+                    return false;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            public void CancelNonBlocking()
+            {
+                CancellationTokenSource cts = _linkedCts;
+                if (cts != null)
+                {
+                    try { cts.Cancel(); } catch { }
+                }
+            }
+
+            public void ReleaseRef()
+            {
+                if (Interlocked.Decrement(ref _disposeGate) == 0)
+                {
+                    ManualResetEventSlim evt = Interlocked.Exchange(ref _doneEvent, null);
+                    if (evt != null)
+                    {
+                        try { evt.Dispose(); } catch { }
+                    }
+                    CancellationTokenSource cts = Interlocked.Exchange(ref _linkedCts, null);
+                    if (cts != null)
+                    {
+                        try { cts.Dispose(); } catch { }
+                    }
+                }
+            }
+        }
+
+        private struct ParsedUiTextItem
+        {
+            public string RawText;
+            public string Role;
+            public string NameText;
+            public string ValueText;
+            public int Y1000;
+            public bool IsComposerRole;
+        }
+
+        private static readonly string[] AiChatExactProcNames = new string[]
+        {
+            "antigravity",
+            "code",
+            "code - insiders",
+            "vscode",
+            "vs code",
+            "vscodium",
+            "cursor",
+            "windsurf",
+            "t3 code",
+            "t3code",
+            "t3-code",
+            "codex",
+            "claude",
+            "chatgpt",
+            "telegram"
+        };
+
+        private static readonly string[] AiChatProcSubstrings = new string[]
+        {
+            "antigravity",
+            "windsurf",
+            "t3 code",
+            "t3code",
+            "t3-code",
+            "codex",
+            "claude",
+            "chatgpt",
+            "telegram"
+        };
+
+        private static readonly string[] AiChatTitleKeywords = new string[]
+        {
+            "chatgpt",
+            "claude",
+            "gemini",
+            "antigravity",
+            "perplexity",
+            "vektor",
+            "autopilot",
+            "cursor",
+            "windsurf",
+            "t3 code",
+            "codex",
+            "telegram",
+            "visual studio code",
+            "vs code",
+            "vscode"
+        };
+
+        private static readonly string[] QueuedPhrasesLatin = new string[]
+        {
+            "queued messages",
+            "queued message",
+            "messages queued",
+            "message queued",
+            "pending messages",
+            "pending message"
+        };
+
+        private static readonly string[] QueuedPhrasesCyr = new string[]
+        {
+            "сообщение в очереди",
+            "сообщений в очереди",
+            "сообщения в очереди",
+            "в очереди"
+        };
+
+        private static readonly string[] BusyStrongPhrasesLatin = new string[]
+        {
+            "waiting on",
+            "stop generating",
+            "cancel generation",
+            "stop response",
+            "stop streaming",
+            "cancel run",
+            "generating"
+        };
+
+        private static readonly string[] BusyStrongPhrasesCyr = new string[]
+        {
+            "остановить генерацию",
+            "остановить ответ",
+            "прервать генерацию",
+            "выполняется",
+            "обработка"
+        };
+
+        private static readonly string[] BusyShortBannerWordsLatin = new string[]
+        {
+            "thinking",
+            "running",
+            "working"
+        };
+
+        private static readonly string[] AuthCheckpointStrongPhrasesLatin = new string[]
+        {
+            "2-step verification",
+            "2 step verification",
+            "two-step verification",
+            "two step verification",
+            "two-factor authentication",
+            "two factor authentication",
+            "verify it's you",
+            "verify its you",
+            "verify your identity",
+            "check your phone",
+            "tap yes on your phone",
+            "open the gmail app",
+            "open the google app",
+            "enter verification code",
+            "enter the code",
+            "enter code",
+            "verification code",
+            "authenticator app",
+            "approve sign-in",
+            "approve sign in",
+            "approve login",
+            "confirm sign-in",
+            "confirm sign in",
+            "i'm not a robot",
+            "im not a robot",
+            "verify you are human",
+            "confirm you are human",
+            "security challenge",
+            "enter your password",
+            "enter password"
+        };
+
+        private static readonly string[] AuthCheckpointWeakPhrasesLatin = new string[]
+        {
+            "passkey",
+            "recaptcha",
+            "hcaptcha",
+            "captcha",
+            "security checkup",
+            "2fa"
+        };
+
+        private static readonly string[] AuthCheckpointStrongPhrasesCyr = new string[]
+        {
+            "двухэтапная аутентификация",
+            "двухэтапную аутентификацию",
+            "двухэтапной аутентификации",
+            "двухфакторная аутентификация",
+            "подтвердите попытку входа",
+            "подтвердите вход",
+            "подтверди вход",
+            "подтверждение входа",
+            "подтвердите, что это вы",
+            "подтвердите что это вы",
+            "подтвердите личность",
+            "проверьте свой телефон",
+            "проверьте телефон",
+            "проверьте устройство",
+            "нажмите да на телефоне",
+            "введите код",
+            "ввести код",
+            "код подтверждения",
+            "код из смс",
+            "я не робот",
+            "вы не робот",
+            "проверка безопасности",
+            "ключ доступа",
+            "введите пароль",
+            "введи пароль"
+        };
+
+        private static readonly string[] AuthCheckpointWeakPhrasesCyr = new string[]
+        {
+            "капча",
+            "капчу",
+            "2фа"
+        };
+
+        private static readonly string[] ExplicitAuthModalStrictMarkersLatin = new string[]
+        {
+            "credentialuibroker",
+            "accounts.google.com",
+            "login.microsoftonline.com",
+            "login.live.com",
+            "google accounts",
+            "sign in - google",
+            "sign in — google",
+            "2-step verification",
+            "2 step verification",
+            "two-step verification",
+            "two-factor authentication",
+            "verify it's you",
+            "verify its you",
+            "security checkup",
+            "windows security"
+        };
+
+        private static readonly string[] ExplicitAuthModalBrowserMarkersLatin = new string[]
+        {
+            "sign in",
+            "log in"
+        };
+
+        private static readonly string[] ExplicitAuthModalStrictMarkersCyr = new string[]
+        {
+            "вход - google",
+            "вход — google",
+            "аккаунты google",
+            "подтвердите вход",
+            "подтверждение входа",
+            "двухэтапная аутентификация",
+            "двухфакторная аутентификация",
+            "проверка безопасности",
+            "безопасность windows"
+        };
+
+        private static readonly string[] ExplicitAuthModalBrowserMarkersCyr = new string[]
+        {
+            "вход"
+        };
+
+        private static readonly string[] ComposerPlaceholderSubstringsLatin = new string[]
+        {
+            "ask anything",
+            "how can i help",
+            "type a message",
+            "type your message",
+            "write a message",
+            "enter a message",
+            "send a message",
+            "send a prompt",
+            "enter a prompt",
+            "ask follow-up",
+            "ask a follow-up",
+            "add a follow-up",
+            "message...",
+            "@ to mention",
+            "@ for context",
+            "/ for workflows",
+            "/ for commands",
+            "message chatgpt",
+            "message claude",
+            "reply to claude",
+            "ask gemini",
+            "ask cursor"
+        };
+
+        private static readonly string[] ComposerPlaceholderSubstringsCyr = new string[]
+        {
+            "написать сообщение",
+            "напишите сообщение",
+            "введите сообщение",
+            "ввести сообщение",
+            "введите запрос",
+            "введите текст",
+            "спросите что-нибудь",
+            "спроси что-нибудь",
+            "задайте вопрос",
+            "чем я могу помочь",
+            "сообщение..."
+        };
+
+        private static readonly HashSet<string> ComposerGenericEmptyLabels = new HashSet<string>(
+            new string[]
+            {
+                "message",
+                "сообщение",
+                "chat",
+                "чат",
+                "chat input",
+                "input",
+                "prompt",
+                "prompt input",
+                "composer",
+                "text input",
+                "editor",
+                "code editor",
+                "terminal",
+                "reply",
+                "ответить",
+                "comment",
+                "комментарий",
+                "ask",
+                "search",
+                "поиск",
+                "email",
+                "e-mail",
+                "password",
+                "пароль",
+                "username",
+                "логин",
+                "code",
+                "код",
+                "write a reply",
+                "search or type"
+            },
+            StringComparer.Ordinal);
+
+        private static readonly HashSet<string> KnownUiControlRoles = new HashSet<string>(
+            new string[]
+            {
+                "Button", "Edit", "Document", "MenuItem", "TabItem", "ListItem",
+                "Hyperlink", "ComboBox", "CheckBox", "RadioButton", "Slider",
+                "SplitButton", "TreeItem", "DataItem", "Text", "Custom",
+                "TextBox", "RichEdit", "Input", "Composer"
+            },
+            StringComparer.OrdinalIgnoreCase);
+
+        private static readonly char[] PlaceholderTrimEndChars = new char[] { '.', '…', ':', '?', '!', ' ' };
+        private static readonly char[] DraftTrimChars = new char[] { ' ', '\t', '|', '_' };
+
+        private static readonly HashSet<string> ChromeExactTokens = new HashSet<string>(
+            new string[]
+            {
+                "eng", "rus", "рус", "en", "ru",
+                "start", "пуск", "search", "поиск",
+                "minimize", "maximize", "restore", "close",
+                "свернуть", "развернуть", "восстановить", "закрыть",
+                "file", "edit", "selection", "view", "go", "run", "terminal", "help",
+                "файл", "правка", "вид", "справка",
+                "just now", "только что"
+            },
+            StringComparer.Ordinal);
+
+        public static UiStateSignals AnalyzeUiStateSignals(
+            string foregroundInfo,
+            string uiElements,
+            List<UiMark> marks)
+        {
+            UiStateSignals signals = new UiStateSignals();
+
+            string fallbackFgHeader = "";
+            List<ParsedUiTextItem> items = ExtractParsedUiItems(uiElements, marks, out fallbackFgHeader);
+
+            string effectiveFg = !string.IsNullOrWhiteSpace(foregroundInfo)
+                ? foregroundInfo
+                : fallbackFgHeader;
+
+            signals.IsAiChatOrIdeApp = DetectAiChatOrIdeApp(effectiveFg);
+
+            // Inspect foreground process/title for explicit OS/browser auth modal or login/2FA title
+            bool isExplicitAuthModal = false;
+            if (!string.IsNullOrWhiteSpace(effectiveFg))
+            {
+                string fgOrig;
+                string fgLatin;
+                string fgCyr;
+                bool fgHasLatin;
+                bool fgHasCyr;
+                NormalizeTextVariants(effectiveFg, out fgOrig, out fgLatin, out fgCyr, out fgHasLatin, out fgHasCyr);
+                isExplicitAuthModal = IsExplicitAuthForegroundModal(fgOrig, fgLatin, fgCyr, fgHasLatin, fgHasCyr, signals.IsAiChatOrIdeApp);
+                if ((!signals.IsAiChatOrIdeApp || isExplicitAuthModal) &&
+                    MatchesAuthOrCheckpointCue(fgOrig, fgLatin, fgCyr, fgHasLatin, fgHasCyr, isExplicitAuthModal))
+                {
+                    signals.HasAuthOrCheckpointPrompt = true;
+                    AddEvidenceSnippet(signals.MatchedEvidence, effectiveFg);
+                }
+            }
+
+            // Gate auth/checkpoint detection: never false-positive on AI-chat/IDE body text unless explicit OS/browser auth modal
+            bool allowAuthBodyScan = !signals.IsAiChatOrIdeApp || isExplicitAuthModal;
+
+            List<string> transcriptLines = new List<string>(Math.Min(64, items.Count + 4));
+            string lastTranscriptLine = null;
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                ParsedUiTextItem item = items[i];
+                string raw = item.RawText;
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    continue;
+                }
+
+                string normOrig;
+                string normLatin;
+                string normCyr;
+                bool hasLatin;
+                bool hasCyr;
+                NormalizeTextVariants(raw, out normOrig, out normLatin, out normCyr, out hasLatin, out hasCyr);
+                if (normOrig.Length == 0)
+                {
+                    continue;
+                }
+
+                int queuedCount;
+                bool matchedQueued = TryMatchQueuedMessages(normOrig, normLatin, normCyr, hasLatin, hasCyr, out queuedCount);
+                if (matchedQueued)
+                {
+                    signals.HasQueuedMessages = true;
+                    if (queuedCount > signals.QueuedMessageCount)
+                    {
+                        signals.QueuedMessageCount = queuedCount;
+                    }
+                }
+
+                bool matchedBusy = MatchesBusyGeneratingCue(
+                    normOrig,
+                    normLatin,
+                    normCyr,
+                    hasLatin,
+                    hasCyr,
+                    item.Role,
+                    item.Y1000,
+                    signals.IsAiChatOrIdeApp);
+                if (matchedBusy)
+                {
+                    signals.IsAgentBusyGenerating = true;
+                }
+
+                if (item.IsComposerRole)
+                {
+                    string draftSnippet;
+                    if (IsComposerUnsubmittedDraft(item, out draftSnippet))
+                    {
+                        signals.HasUnsubmittedDraft = true;
+                        AddEvidenceSnippet(signals.MatchedEvidence, draftSnippet);
+                    }
+                }
+
+                bool matchedAuth = false;
+                if (allowAuthBodyScan &&
+                    (!signals.HasAuthOrCheckpointPrompt || signals.MatchedEvidence.Count < UiSignalsMaxEvidence) &&
+                    MatchesAuthOrCheckpointCue(normOrig, normLatin, normCyr, hasLatin, hasCyr, isExplicitAuthModal))
+                {
+                    signals.HasAuthOrCheckpointPrompt = true;
+                    matchedAuth = true;
+                }
+
+                if (matchedQueued || matchedBusy || matchedAuth)
+                {
+                    AddEvidenceSnippet(signals.MatchedEvidence, raw);
+                }
+
+                // Transcript tail hash line filter (exclude chrome, clocks, placeholders, queued/short-busy banners, composer inputs)
+                if (!ShouldExcludeFromTranscriptTail(item, normOrig, normLatin, normCyr, hasLatin, hasCyr, matchedQueued, matchedBusy))
+                {
+                    if (!string.Equals(normOrig, lastTranscriptLine, StringComparison.Ordinal))
+                    {
+                        transcriptLines.Add(normOrig);
+                        lastTranscriptLine = normOrig;
+                    }
+                }
+            }
+
+            if (signals.IsAiChatOrIdeApp && !isExplicitAuthModal)
+            {
+                signals.HasAuthOrCheckpointPrompt = false;
+            }
+
+            if (signals.HasQueuedMessages && signals.QueuedMessageCount <= 0)
+            {
+                signals.QueuedMessageCount = 1;
+            }
+            if (!signals.HasQueuedMessages)
+            {
+                signals.QueuedMessageCount = 0;
+            }
+
+            signals.ChatTranscriptTailHash = ComputeTranscriptTailHash16(transcriptLines);
+            signals.SummaryLine = FormatUiStateSignalsSummaryLine(signals);
+            return signals;
+        }
+
+        public static string CaptureForegroundQuickOcrSummary(int maxChars, CancellationToken cancel)
+        {
+            if (cancel.IsCancellationRequested)
+            {
+                return "";
+            }
+
+            Stopwatch sw = Stopwatch.StartNew();
+            if (maxChars <= 0) maxChars = 2400;
+            if (maxChars > 16000) maxChars = 16000;
+
+            Bitmap ocrBmp = null;
+            try
+            {
+                IntPtr fgHwnd = ResolveTargetForegroundHwnd();
+                CaptureViewport vp = ResolveCaptureViewportForWindow(fgHwnd);
+                if (vp.Width <= 0 || vp.Height <= 0 || cancel.IsCancellationRequested)
+                {
+                    return "";
+                }
+
+                int srcX = vp.Left;
+                int srcY = vp.Top;
+                int srcW = vp.Width;
+                int srcH = vp.Height;
+
+                if (fgHwnd != IntPtr.Zero)
+                {
+                    bool isIconic = false;
+                    try { isIconic = NativeMethods.IsIconic(fgHwnd); } catch { isIconic = false; }
+
+                    NativeMethods.RECT winRect;
+                    if (!isIconic && NativeMethods.GetWindowRect(fgHwnd, out winRect))
+                    {
+                        int ix1 = Math.Max(vp.Left, winRect.Left);
+                        int iy1 = Math.Max(vp.Top, winRect.Top);
+                        int ix2 = Math.Min(vp.Left + vp.Width, winRect.Right);
+                        int iy2 = Math.Min(vp.Top + vp.Height, winRect.Bottom);
+                        int iw = ix2 - ix1;
+                        int ih = iy2 - iy1;
+                        if (iw >= 160 && ih >= 120)
+                        {
+                            srcX = ix1;
+                            srcY = iy1;
+                            srcW = iw;
+                            srcH = ih;
+                        }
+                    }
+                }
+
+                int targetW = srcW;
+                int targetH = srcH;
+                int maxW = OcrScaleMaxWidth;
+                if (srcW > maxW)
+                {
+                    double scale = (double)maxW / (double)srcW;
+                    targetW = maxW;
+                    targetH = Math.Max(2, (int)Math.Round(srcH * scale));
+                }
+
+                ocrBmp = CaptureScreenRectBitmap(srcX, srcY, srcW, srcH, targetW, targetH);
+                if (cancel.IsCancellationRequested)
+                {
+                    ocrBmp.Dispose();
+                    ocrBmp = null;
+                    return "";
+                }
+
+                int remainingMs = QuickOcrHardBudgetMs - (int)sw.ElapsedMilliseconds;
+                if (remainingMs < 40)
+                {
+                    ocrBmp.Dispose();
+                    ocrBmp = null;
+                    return "";
+                }
+
+                string fgProc = (fgHwnd != IntPtr.Zero) ? GetProcessNameByHwndSafe(fgHwnd) : "";
+                string fgTitle = (fgHwnd != IntPtr.Zero) ? GetWindowTitleSafe(fgHwnd) : "";
+                bool preferEnglish = ChoosePreferEnglishOcr(fgProc, fgTitle);
+
+                QuickOcrLinesGate gate = new QuickOcrLinesGate(cancel);
+                Bitmap workerBmp = ocrBmp;
+                ocrBmp = null; // Ownership transferred to worker thread on successful queue
+                int internalBudgetMs = remainingMs > 70 ? (remainingMs - 30) : remainingMs;
+
+                bool queued = false;
+                try
+                {
+                    queued = ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        List<string> workerLines = null;
+                        try
+                        {
+                            if (!gate.Token.IsCancellationRequested)
+                            {
+                                workerLines = RecognizeBitmapReadableLinesOcrSafe(
+                                    workerBmp,
+                                    preferEnglish,
+                                    internalBudgetMs,
+                                    gate.Token);
+                            }
+                        }
+                        catch
+                        {
+                            workerLines = null;
+                        }
+                        finally
+                        {
+                            try { workerBmp.Dispose(); } catch { }
+                            gate.SignalWorkerDone(workerLines);
+                        }
+                    });
+                }
+                catch
+                {
+                    queued = false;
+                }
+
+                if (!queued)
+                {
+                    try { workerBmp.Dispose(); } catch { }
+                    gate.ReleaseRef();
+                    gate.ReleaseRef();
+                    return "";
+                }
+
+                bool completed = gate.Wait(remainingMs, cancel);
+                if (!completed)
+                {
+                    gate.CancelNonBlocking();
+                    gate.ReleaseRef();
+                    return "";
+                }
+
+                List<string> lines = gate.Lines;
+                gate.ReleaseRef();
+
+                if (cancel.IsCancellationRequested || lines == null || lines.Count == 0)
+                {
+                    return "";
+                }
+
+                StringBuilder sb = new StringBuilder(Math.Min(maxChars + 128, lines.Count * 48));
+                for (int i = 0; i < lines.Count; i++)
+                {
+                    string ln = lines[i];
+                    if (string.IsNullOrWhiteSpace(ln)) continue;
+                    if (sb.Length > 0) sb.Append('\n');
+                    sb.Append(ln.Trim());
+                    if (sb.Length >= maxChars + 256) break;
+                }
+
+                if (sb.Length == 0)
+                {
+                    return "";
+                }
+
+                return SecurityPolicy.SanitizeExtractedScreenText(sb.ToString(), maxChars);
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("QUICK_OCR_ERR: " + ex.Message);
+                return "";
+            }
+            finally
+            {
+                if (ocrBmp != null)
+                {
+                    try { ocrBmp.Dispose(); } catch { }
+                }
+            }
+        }
+
+        private static List<ParsedUiTextItem> ExtractParsedUiItems(
+            string uiElements,
+            List<UiMark> marks,
+            out string fallbackFgHeader)
+        {
+            fallbackFgHeader = "";
+            List<ParsedUiTextItem> items = new List<ParsedUiTextItem>(
+                (marks != null ? marks.Count : 0) + 16);
+            HashSet<string> seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (marks != null && marks.Count > 0)
+            {
+                for (int i = 0; i < marks.Count; i++)
+                {
+                    UiMark m = marks[i];
+                    if (m == null || string.IsNullOrWhiteSpace(m.Label))
+                    {
+                        continue;
+                    }
+
+                    ParsedUiTextItem item = new ParsedUiTextItem();
+                    item.Y1000 = m.Y1000;
+
+                    if (string.Equals(m.Source, "OCR", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string text = StripWrappingQuotes(m.Label.Trim());
+                        item.Role = "OCR";
+                        item.NameText = text;
+                        item.ValueText = "";
+                        item.RawText = text;
+                        item.IsComposerRole = false;
+                    }
+                    else
+                    {
+                        string role;
+                        string nameText;
+                        string valueText;
+                        ParseStructuredControlLabel(m.Label, out role, out nameText, out valueText);
+                        item.Role = role;
+                        item.NameText = nameText;
+                        item.ValueText = valueText;
+                        item.IsComposerRole = IsComposerInputRole(role, nameText, valueText);
+                        item.RawText = BuildItemRawText(m.Label, nameText, valueText);
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(item.RawText))
+                    {
+                        string key = BuildItemDedupKey(item);
+                        if (seenKeys.Add(key))
+                        {
+                            items.Add(item);
+                        }
+                    }
+                }
+            }
+
+            if (!string.IsNullOrEmpty(uiElements))
+            {
+                // Fast path: when marks already supplied every item and uiElements is the exact summary
+                // generated from those marks ("FG: ... (UIA=..., marks=N)" or "FG: ... (N)"), extract
+                // only the FG header without re-parsing and discarding all N duplicate anchor lines.
+                if (marks != null && marks.Count > 0 && IsFormattedSummaryMirrorOfMarks(uiElements, marks.Count, out fallbackFgHeader))
+                {
+                    return items;
+                }
+
+                int pos = 0;
+                int len = uiElements.Length;
+                while (pos < len)
+                {
+                    int nl = uiElements.IndexOf('\n', pos);
+                    int lineEnd = (nl >= 0) ? nl : len;
+                    int s = pos;
+                    int e = lineEnd;
+                    if (e > s && uiElements[e - 1] == '\r')
+                    {
+                        e--;
+                    }
+                    while (s < e && char.IsWhiteSpace(uiElements[s])) s++;
+                    while (e > s && char.IsWhiteSpace(uiElements[e - 1])) e--;
+
+                    if (e > s)
+                    {
+                        if (StartsWithIgnoreCaseAt(uiElements, s, e, "FG:"))
+                        {
+                            if (fallbackFgHeader.Length == 0)
+                            {
+                                fallbackFgHeader = ExtractFgHeaderFromSummaryLine(uiElements.Substring(s, e - s));
+                            }
+                        }
+                        else if (!IsUiSummaryMetaSlice(uiElements, s, e))
+                        {
+                            ParsedUiTextItem parsed;
+                            if (TryParseUiElementsSlice(uiElements, s, e, out parsed))
+                            {
+                                string key = BuildItemDedupKey(parsed);
+                                if (seenKeys.Add(key))
+                                {
+                                    items.Add(parsed);
+                                }
+                            }
+                        }
+                    }
+
+                    if (nl < 0) break;
+                    pos = nl + 1;
+                }
+            }
+
+            return items;
+        }
+
+        private static bool StartsWithIgnoreCaseAt(string s, int start, int end, string prefix)
+        {
+            if (end - start < prefix.Length) return false;
+            return string.Compare(s, start, prefix, 0, prefix.Length, StringComparison.OrdinalIgnoreCase) == 0;
+        }
+
+        private static bool IsUiSummaryMetaSlice(string s, int start, int end)
+        {
+            if (s[start] == '(')
+            {
+                if (StartsWithIgnoreCaseAt(s, start, end, "(no UIA") ||
+                    StartsWithIgnoreCaseAt(s, start, end, "(no anchors") ||
+                    StartsWithIgnoreCaseAt(s, start, end, "(no text detected"))
+                {
+                    return true;
+                }
+            }
+            else if (StartsWithIgnoreCaseAt(s, start, end, "OCR [") &&
+                     s.IndexOf("items,", start, end - start, StringComparison.OrdinalIgnoreCase) > 0)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static bool TryParseUiElementsSlice(string src, int s, int e, out ParsedUiTextItem item)
+        {
+            item = new ParsedUiTextItem();
+            int y1000 = 0;
+
+            // Strip optional [#N], [N], or #N prefix in-place without allocating intermediate substrings
+            if (e - s > 3 && src[s] == '[' && src[s + 1] == '#')
+            {
+                int close = src.IndexOf(']', s + 2, Math.Min(10, e - s - 2));
+                if (close > s + 2 && close + 1 < e)
+                {
+                    s = close + 1;
+                    while (s < e && char.IsWhiteSpace(src[s])) s++;
+                }
+            }
+            else if (e - s > 3 && src[s] == '[' && char.IsDigit(src[s + 1]))
+            {
+                int close = src.IndexOf(']', s + 1, Math.Min(7, e - s - 1));
+                if (close > s + 1 && close + 1 < e)
+                {
+                    bool allDigits = true;
+                    for (int k = s + 1; k < close; k++)
+                    {
+                        if (!char.IsDigit(src[k]))
+                        {
+                            allDigits = false;
+                            break;
+                        }
+                    }
+                    if (allDigits)
+                    {
+                        s = close + 1;
+                        while (s < e && char.IsWhiteSpace(src[s])) s++;
+                    }
+                }
+            }
+            else if (e - s > 2 && src[s] == '#' && char.IsDigit(src[s + 1]))
+            {
+                int sp = src.IndexOf(' ', s + 1, Math.Min(8, e - s - 1));
+                if (sp > s + 1 && sp + 1 < e)
+                {
+                    s = sp + 1;
+                    while (s < e && char.IsWhiteSpace(src[s])) s++;
+                }
+            }
+
+            // Strip optional [x,y] coordinate prefix and capture y1000 in-place
+            if (e - s > 4 && src[s] == '[')
+            {
+                int close = src.IndexOf(']', s + 1, Math.Min(13, e - s - 1));
+                if (close > s + 2)
+                {
+                    int comma = src.IndexOf(',', s + 1, close - s - 1);
+                    if (comma > s + 1)
+                    {
+                        int parsedX;
+                        int parsedY;
+                        if (TryParseNonNegIntSlice(src, s + 1, comma, out parsedX) &&
+                            TryParseNonNegIntSlice(src, comma + 1, close, out parsedY))
+                        {
+                            y1000 = parsedY;
+                            s = close + 1;
+                            while (s < e && char.IsWhiteSpace(src[s])) s++;
+                        }
+                    }
+                }
+            }
+
+            if (s >= e)
+            {
+                return false;
+            }
+
+            item.Y1000 = y1000;
+
+            if (StartsWithIgnoreCaseAt(src, s, e, "OCR ") ||
+                StartsWithIgnoreCaseAt(src, s, e, "OCR:"))
+            {
+                s += 4;
+                while (s < e && char.IsWhiteSpace(src[s])) s++;
+                if (e - s >= 2 && ((src[s] == '"' && src[e - 1] == '"') || (src[s] == '\'' && src[e - 1] == '\'')))
+                {
+                    s++;
+                    e--;
+                    while (s < e && char.IsWhiteSpace(src[s])) s++;
+                    while (e > s && char.IsWhiteSpace(src[e - 1])) e--;
+                }
+                if (s >= e) return false;
+                string body = src.Substring(s, e - s);
+                item.Role = "OCR";
+                item.NameText = body;
+                item.ValueText = "";
+                item.RawText = body;
+                item.IsComposerRole = false;
+                return true;
+            }
+
+            bool explicitUia = false;
+            if (StartsWithIgnoreCaseAt(src, s, e, "UIA ") ||
+                StartsWithIgnoreCaseAt(src, s, e, "UIA:"))
+            {
+                s += 4;
+                while (s < e && char.IsWhiteSpace(src[s])) s++;
+                explicitUia = true;
+            }
+
+            if (s >= e) return false;
+
+            string work = src.Substring(s, e - s);
+            string role;
+            string nameText;
+            string valueText;
+            ParseStructuredControlLabel(work, out role, out nameText, out valueText);
+
+            if (explicitUia || !string.IsNullOrEmpty(role) || !string.IsNullOrEmpty(valueText))
+            {
+                item.Role = role;
+                item.NameText = nameText;
+                item.ValueText = valueText;
+                item.IsComposerRole = IsComposerInputRole(role, nameText, valueText);
+                item.RawText = BuildItemRawText(work, nameText, valueText);
+                return !string.IsNullOrWhiteSpace(item.RawText);
+            }
+
+            string plain = StripWrappingQuotes(work);
+            item.Role = "";
+            item.NameText = plain;
+            item.ValueText = "";
+            item.RawText = plain;
+            item.IsComposerRole = false;
+            return plain.Length > 0;
+        }
+
+        private static bool TryParseNonNegIntSlice(string s, int start, int end, out int val)
+        {
+            val = 0;
+            if (start >= end || end - start > 6) return false;
+            int acc = 0;
+            for (int i = start; i < end; i++)
+            {
+                char ch = s[i];
+                if (ch < '0' || ch > '9') return false;
+                acc = acc * 10 + (ch - '0');
+            }
+            val = acc;
+            return true;
+        }
+
+        private static bool IsFormattedSummaryMirrorOfMarks(string uiElements, int markCount, out string fgHeader)
+        {
+            fgHeader = "";
+            if (string.IsNullOrEmpty(uiElements) || markCount <= 0) return false;
+            if (!uiElements.StartsWith("FG: ", StringComparison.Ordinal)) return false;
+
+            int nl = uiElements.IndexOf('\n');
+            int firstEnd = (nl >= 0) ? nl : uiElements.Length;
+            if (firstEnd > 0 && uiElements[firstEnd - 1] == '\r') firstEnd--;
+            if (firstEnd <= 4) return false;
+
+            string firstLine = uiElements.Substring(0, firstEnd);
+            string expectedFull = ", marks=" + markCount.ToString(CultureInfo.InvariantCulture) + ")";
+            string expectedCompact = " (" + markCount.ToString(CultureInfo.InvariantCulture) + ")";
+            string expectedCompactTrunc = "/" + markCount.ToString(CultureInfo.InvariantCulture) + ")";
+
+            if (firstLine.EndsWith(expectedFull, StringComparison.Ordinal) ||
+                firstLine.EndsWith(expectedCompact, StringComparison.Ordinal) ||
+                firstLine.EndsWith(expectedCompactTrunc, StringComparison.Ordinal))
+            {
+                fgHeader = ExtractFgHeaderFromSummaryLine(firstLine);
+                return true;
+            }
+            return false;
+        }
+
+        private static string ExtractFgHeaderFromSummaryLine(string fgLine)
+        {
+            string s = fgLine.Substring(3).Trim();
+            int paren = s.IndexOf(" (UIA=", StringComparison.OrdinalIgnoreCase);
+            if (paren < 0)
+            {
+                paren = s.LastIndexOf(" (", StringComparison.Ordinal);
+            }
+            if (paren > 0)
+            {
+                s = s.Substring(0, paren).Trim();
+            }
+            return s;
+        }
+
+        private static void ParseStructuredControlLabel(
+            string raw,
+            out string role,
+            out string nameText,
+            out string valueText)
+        {
+            role = "";
+            nameText = "";
+            valueText = "";
+
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return;
+            }
+
+            string work = raw.Trim();
+
+            // 1. Check compact follow-up format: "Name" [Edit=val] or "Name" [Edit] or "Name" [=val]
+            if (work.EndsWith("]", StringComparison.Ordinal))
+            {
+                int bracketIdx = work.LastIndexOf(" [", StringComparison.Ordinal);
+                if (bracketIdx > 0)
+                {
+                    string tag = work.Substring(bracketIdx + 2, work.Length - bracketIdx - 3);
+                    int eqIdx = tag.IndexOf('=');
+                    string tagRole = (eqIdx >= 0) ? tag.Substring(0, eqIdx).Trim() : tag.Trim();
+                    string tagVal = (eqIdx >= 0) ? tag.Substring(eqIdx + 1) : "";
+                    if ((tagRole.Length == 0 && eqIdx == 0) || KnownUiControlRoles.Contains(tagRole))
+                    {
+                        role = tagRole.Length > 0 ? tagRole : "Input";
+                        valueText = tagVal.Trim();
+                        nameText = StripWrappingQuotes(work.Substring(0, bracketIdx).Trim());
+                        return;
+                    }
+                }
+            }
+
+            // 2. Check full format suffix: (val=...)
+            int valIdx = work.IndexOf(" (val=", StringComparison.Ordinal);
+            if (valIdx >= 0)
+            {
+                int valStart = valIdx + 6;
+                int valEnd = work.EndsWith(")", StringComparison.Ordinal) ? (work.Length - 1) : work.Length;
+                if (valEnd > valStart)
+                {
+                    valueText = work.Substring(valStart, valEnd - valStart).Trim();
+                }
+                work = work.Substring(0, valIdx).Trim();
+            }
+
+            // 3. Check Role: value shorthand (e.g. "Composer: hello" / "Edit: hello")
+            int colonIdx = work.IndexOf(':');
+            if (colonIdx > 1 && colonIdx < 16)
+            {
+                string prefix = work.Substring(0, colonIdx).Trim();
+                if (KnownUiControlRoles.Contains(prefix) && work.IndexOf('"') < 0)
+                {
+                    role = prefix;
+                    valueText = work.Substring(colonIdx + 1).Trim();
+                    nameText = "";
+                    return;
+                }
+            }
+
+            // 4. Check Role "Name" or Role
+            int firstQuote = work.IndexOf('"');
+            int lastQuote = (firstQuote >= 0) ? work.LastIndexOf('"') : -1;
+            if (firstQuote > 0 && lastQuote > firstQuote)
+            {
+                string candidateRole = work.Substring(0, firstQuote).Trim();
+                if (KnownUiControlRoles.Contains(candidateRole))
+                {
+                    role = candidateRole;
+                    nameText = work.Substring(firstQuote + 1, lastQuote - firstQuote - 1).Trim();
+                    return;
+                }
+            }
+
+            if (KnownUiControlRoles.Contains(work))
+            {
+                role = work;
+                nameText = "";
+                return;
+            }
+
+            // Leading known role word followed by space and unquoted text
+            int sp = work.IndexOf(' ');
+            if (sp > 1)
+            {
+                string firstWord = work.Substring(0, sp);
+                if (KnownUiControlRoles.Contains(firstWord))
+                {
+                    role = firstWord;
+                    nameText = StripWrappingQuotes(work.Substring(sp + 1).Trim());
+                    return;
+                }
+            }
+
+            nameText = StripWrappingQuotes(work);
+        }
+
+        private static string BuildItemRawText(string originalLabel, string nameText, string valueText)
+        {
+            if (!string.IsNullOrEmpty(nameText) && !string.IsNullOrEmpty(valueText))
+            {
+                if (string.Equals(nameText, valueText, StringComparison.OrdinalIgnoreCase))
+                {
+                    return nameText;
+                }
+                return nameText + " " + valueText;
+            }
+            if (!string.IsNullOrEmpty(valueText)) return valueText;
+            if (!string.IsNullOrEmpty(nameText)) return nameText;
+            return StripWrappingQuotes((originalLabel ?? "").Trim());
+        }
+
+        private static string BuildItemDedupKey(ParsedUiTextItem item)
+        {
+            string raw = item.RawText ?? "";
+            if (!item.IsComposerRole)
+            {
+                return NeedsWhitespaceCollapse(raw) ? CollapseSpacesOnly(raw) : raw;
+            }
+            string normRaw = NeedsWhitespaceCollapse(raw) ? CollapseSpacesOnly(raw) : raw;
+            string val = item.ValueText ?? "";
+            string normVal = NeedsWhitespaceCollapse(val) ? CollapseSpacesOnly(val) : val;
+            return "C|" + (item.Role ?? "") + "|" + normRaw + "|" + normVal;
+        }
+
+        private static bool NeedsWhitespaceCollapse(string s)
+        {
+            int len = s.Length;
+            if (len == 0) return false;
+            if (char.IsWhiteSpace(s[0]) || char.IsWhiteSpace(s[len - 1])) return true;
+            bool prevSpace = false;
+            for (int i = 0; i < len; i++)
+            {
+                char ch = s[i];
+                if (ch == ' ')
+                {
+                    if (prevSpace) return true;
+                    prevSpace = true;
+                }
+                else if (ch <= 32 || char.IsWhiteSpace(ch))
+                {
+                    return true;
+                }
+                else
+                {
+                    prevSpace = false;
+                }
+            }
+            return false;
+        }
+
+        private static string CollapseSpacesOnly(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            char[] buf = new char[text.Length];
+            int w = 0;
+            bool prevSpace = false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i];
+                if (char.IsWhiteSpace(ch))
+                {
+                    if (w == 0 || prevSpace) continue;
+                    prevSpace = true;
+                    buf[w++] = ' ';
+                }
+                else
+                {
+                    prevSpace = false;
+                    buf[w++] = ch;
+                }
+            }
+            if (w > 0 && buf[w - 1] == ' ') w--;
+            return new string(buf, 0, w);
+        }
+
+        private static bool IsExplicitEditRole(string role)
+        {
+            if (string.IsNullOrEmpty(role)) return false;
+            return string.Equals(role, "Edit", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(role, "TextBox", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(role, "RichEdit", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(role, "Input", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(role, "Composer", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsComposerInputRole(string role, string nameText, string valueText)
+        {
+            if (IsExplicitEditRole(role))
+            {
+                return true;
+            }
+            if (string.Equals(role, "Document", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrEmpty(valueText))
+                {
+                    return true;
+                }
+                string lowName = CollapseLowerTrim(nameText);
+                if (lowName.IndexOf("message", StringComparison.Ordinal) >= 0 ||
+                    lowName.IndexOf("chat", StringComparison.Ordinal) >= 0 ||
+                    lowName.IndexOf("prompt", StringComparison.Ordinal) >= 0 ||
+                    lowName.IndexOf("composer", StringComparison.Ordinal) >= 0 ||
+                    lowName.IndexOf("input", StringComparison.Ordinal) >= 0 ||
+                    lowName.IndexOf("ask ", StringComparison.Ordinal) >= 0 ||
+                    lowName.IndexOf("сообщен", StringComparison.Ordinal) >= 0)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool DetectAiChatOrIdeApp(string foregroundInfo)
+        {
+            if (string.IsNullOrWhiteSpace(foregroundInfo))
+            {
+                return false;
+            }
+
+            string procPart = foregroundInfo;
+            string titlePart = foregroundInfo;
+            int pipe = foregroundInfo.IndexOf('|');
+            if (pipe >= 0)
+            {
+                procPart = foregroundInfo.Substring(0, pipe).Trim();
+                titlePart = (pipe + 1 < foregroundInfo.Length) ? foregroundInfo.Substring(pipe + 1).Trim() : "";
+            }
+
+            string procOrig, procLatin, procCyr;
+            bool procHasLatin, procHasCyr;
+            NormalizeTextVariants(procPart, out procOrig, out procLatin, out procCyr, out procHasLatin, out procHasCyr);
+            if (procHasLatin)
+            {
+                if (procLatin.EndsWith(".exe", StringComparison.Ordinal))
+                {
+                    procLatin = procLatin.Substring(0, procLatin.Length - 4).Trim();
+                }
+
+                for (int i = 0; i < AiChatExactProcNames.Length; i++)
+                {
+                    if (string.Equals(procLatin, AiChatExactProcNames[i], StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                }
+
+                for (int i = 0; i < AiChatProcSubstrings.Length; i++)
+                {
+                    if (ContainsWordToken(procLatin, AiChatProcSubstrings[i], true))
+                    {
+                        return true;
+                    }
+                }
+                if (ContainsWordToken(procLatin, "cursor", false))
+                {
+                    return true;
+                }
+            }
+
+            string titleOrig, titleLatin, titleCyr;
+            bool titleHasLatin, titleHasCyr;
+            NormalizeTextVariants(titlePart, out titleOrig, out titleLatin, out titleCyr, out titleHasLatin, out titleHasCyr);
+            if (titleHasLatin)
+            {
+                for (int i = 0; i < AiChatTitleKeywords.Length; i++)
+                {
+                    if (ContainsWordToken(titleLatin, AiChatTitleKeywords[i], false))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryMatchQueuedMessages(
+            string normOrig,
+            string normLatin,
+            string normCyr,
+            bool hasLatin,
+            bool hasCyr,
+            out int parsedCount)
+        {
+            parsedCount = 0;
+
+            bool maybeLatinQueue = hasLatin &&
+                (normLatin.IndexOf("queu", StringComparison.Ordinal) >= 0 ||
+                 normLatin.IndexOf("pend", StringComparison.Ordinal) >= 0);
+            bool maybeCyrQueue = hasCyr &&
+                normCyr.IndexOf("очеред", StringComparison.Ordinal) >= 0;
+
+            if (!maybeLatinQueue && !maybeCyrQueue)
+            {
+                return false;
+            }
+
+            if (maybeLatinQueue)
+            {
+                for (int i = 0; i < QueuedPhrasesLatin.Length; i++)
+                {
+                    string phrase = QueuedPhrasesLatin[i];
+                    int searchFrom = 0;
+                    int matchIdx;
+                    while (TryFindWordTokenFrom(normLatin, phrase, searchFrom, false, out matchIdx))
+                    {
+                        searchFrom = matchIdx + phrase.Length;
+                        if (IsLocallyNegatedQueueMatch(normLatin, matchIdx, false))
+                        {
+                            continue;
+                        }
+
+                        int adjNum;
+                        int numStatus = ExtractAdjacentCountStatus(normLatin, matchIdx, phrase.Length, out adjNum);
+                        if (numStatus < 0)
+                        {
+                            // Explicit 0 or out-of-range number (e.g. "Queued Messages 2026" or "Queued Messages 0")
+                            continue;
+                        }
+                        parsedCount = (numStatus > 0) ? adjNum : 1;
+                        return true;
+                    }
+                }
+
+                // OCR-resilient fallback: standalone "queued" + valid adjacent count [1..99] OR non-negated "queued" + "waiting"
+                int qSearchFrom = 0;
+                int qIdx;
+                while (TryFindWordTokenFrom(normLatin, "queued", qSearchFrom, false, out qIdx))
+                {
+                    qSearchFrom = qIdx + 6;
+                    if (IsLocallyNegatedQueueMatch(normLatin, qIdx, false))
+                    {
+                        continue;
+                    }
+
+                    int adjNum;
+                    int numStatus = ExtractAdjacentCountStatus(normLatin, qIdx, 6, out adjNum);
+                    if (numStatus < 0)
+                    {
+                        continue;
+                    }
+                    if (numStatus > 0)
+                    {
+                        parsedCount = adjNum;
+                        return true;
+                    }
+                    if (ContainsWordToken(normLatin, "waiting", false) || ContainsWordToken(normOrig, "waiting", false))
+                    {
+                        parsedCount = 1;
+                        return true;
+                    }
+                }
+            }
+
+            if (maybeCyrQueue)
+            {
+                for (int i = 0; i < QueuedPhrasesCyr.Length; i++)
+                {
+                    string phrase = QueuedPhrasesCyr[i];
+                    int searchFrom = 0;
+                    int matchIdx;
+                    while (TryFindWordTokenFrom(normCyr, phrase, searchFrom, false, out matchIdx))
+                    {
+                        searchFrom = matchIdx + phrase.Length;
+                        if (IsLocallyNegatedQueueMatch(normCyr, matchIdx, true))
+                        {
+                            continue;
+                        }
+
+                        int adjNum;
+                        int numStatus = ExtractAdjacentCountStatus(normCyr, matchIdx, phrase.Length, out adjNum);
+                        if (numStatus < 0)
+                        {
+                            continue;
+                        }
+                        parsedCount = (numStatus > 0) ? adjNum : 1;
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsLocallyNegatedQueueMatch(string text, int matchIdx, bool isCyrillic)
+        {
+            if (string.IsNullOrEmpty(text) || matchIdx <= 0)
+            {
+                return false;
+            }
+
+            // Scan backward up to 24 chars within the same clause (stopping at clause separators)
+            int windowStart = Math.Max(0, matchIdx - 24);
+            for (int i = matchIdx - 1; i >= windowStart; i--)
+            {
+                char ch = text[i];
+                if (ch == '|' || ch == ';' || ch == ',' || ch == '.' || ch == '!' || ch == '?' || ch == '\n')
+                {
+                    windowStart = i + 1;
+                    break;
+                }
+            }
+
+            if (windowStart >= matchIdx)
+            {
+                return false;
+            }
+
+            string prefix = text.Substring(windowStart, matchIdx - windowStart).Trim();
+            if (prefix.Length == 0)
+            {
+                return false;
+            }
+
+            if (!isCyrillic)
+            {
+                return ContainsWordToken(prefix, "no", false) ||
+                       ContainsWordToken(prefix, "zero", false) ||
+                       ContainsWordToken(prefix, "not", false);
+            }
+
+            return ContainsWordToken(prefix, "нет", false) ||
+                   ContainsWordToken(prefix, "ноль", false) ||
+                   ContainsWordToken(prefix, "без", false);
+        }
+
+        private static bool MatchesBusyGeneratingCue(
+            string normOrig,
+            string normLatin,
+            string normCyr,
+            bool hasLatin,
+            bool hasCyr,
+            string role,
+            int y1000,
+            bool isAiApp)
+        {
+            bool maybeLatinBusy = hasLatin &&
+                (normLatin.IndexOf("ing", StringComparison.Ordinal) >= 0 ||
+                 normLatin.IndexOf("subagent", StringComparison.Ordinal) >= 0 ||
+                 normLatin.IndexOf("stop", StringComparison.Ordinal) >= 0 ||
+                 normLatin.IndexOf("cancel", StringComparison.Ordinal) >= 0);
+
+            if (maybeLatinBusy)
+            {
+                // Explicit real-telemetry Cyrillic OCR homoglyph ("Waiting оп 2 subagents")
+                if (hasCyr && ContainsWordToken(normOrig, "waiting оп", false))
+                {
+                    return true;
+                }
+
+                for (int i = 0; i < BusyStrongPhrasesLatin.Length; i++)
+                {
+                    if (ContainsWordToken(normLatin, BusyStrongPhrasesLatin[i], false))
+                    {
+                        return true;
+                    }
+                }
+
+                if (ContainsWordToken(normLatin, "subagent", true))
+                {
+                    return true;
+                }
+            }
+
+            bool maybeCyrBusy = hasCyr &&
+                (normCyr.IndexOf("субагент", StringComparison.Ordinal) >= 0 ||
+                 normCyr.IndexOf("генерир", StringComparison.Ordinal) >= 0 ||
+                 normCyr.IndexOf("генерац", StringComparison.Ordinal) >= 0 ||
+                 normCyr.IndexOf("выполня", StringComparison.Ordinal) >= 0 ||
+                 normCyr.IndexOf("обработ", StringComparison.Ordinal) >= 0 ||
+                 normCyr.IndexOf("останов", StringComparison.Ordinal) >= 0 ||
+                 normCyr.IndexOf("думает", StringComparison.Ordinal) >= 0);
+
+            if (maybeCyrBusy)
+            {
+                for (int i = 0; i < BusyStrongPhrasesCyr.Length; i++)
+                {
+                    if (ContainsWordToken(normCyr, BusyStrongPhrasesCyr[i], false))
+                    {
+                        return true;
+                    }
+                }
+
+                if (ContainsWordToken(normCyr, "субагент", true) ||
+                    ContainsWordToken(normCyr, "генерирует", true))
+                {
+                    return true;
+                }
+            }
+
+            if (maybeLatinBusy || maybeCyrBusy)
+            {
+                // Conversational transcript lines ("User: ...", "Assistant: ...") should not trigger on casual verbs
+                bool isConversationalPrefixed =
+                    (hasLatin && (normLatin.StartsWith("assistant:", StringComparison.Ordinal) ||
+                                  normLatin.StartsWith("user:", StringComparison.Ordinal))) ||
+                    (hasCyr && (normCyr.StartsWith("ассистент:", StringComparison.Ordinal) ||
+                                normCyr.StartsWith("пользователь:", StringComparison.Ordinal)));
+
+                if (!isConversationalPrefixed)
+                {
+                    if (maybeLatinBusy)
+                    {
+                        for (int i = 0; i < BusyShortBannerWordsLatin.Length; i++)
+                        {
+                            string word = BusyShortBannerWordsLatin[i];
+                            int matchIdx;
+                            if (TryFindWordToken(normLatin, word, false, out matchIdx))
+                            {
+                                if (normLatin.Length <= 80 || HasEllipsisAfterMatch(normLatin, matchIdx + word.Length))
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+
+                    if (maybeCyrBusy)
+                    {
+                        int thinkCyrIdx;
+                        if (TryFindWordToken(normCyr, "думает", false, out thinkCyrIdx))
+                        {
+                            if (normCyr.Length <= 64 || HasEllipsisAfterMatch(normCyr, thinkCyrIdx + 6))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+
+                if (isAiApp &&
+                    y1000 >= 150 &&
+                    string.Equals(role, "Button", StringComparison.OrdinalIgnoreCase))
+                {
+                    if ((maybeLatinBusy && string.Equals(normLatin, "stop", StringComparison.Ordinal)) ||
+                        (maybeCyrBusy && string.Equals(normCyr, "остановить", StringComparison.Ordinal)))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsComposerUnsubmittedDraft(ParsedUiTextItem item, out string draftSnippet)
+        {
+            draftSnippet = "";
+            if (!item.IsComposerRole)
+            {
+                return false;
+            }
+
+            // Exclude top-chrome browser address / search bars
+            if (item.Y1000 > 0 && item.Y1000 < 160)
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrEmpty(item.NameText))
+            {
+                string nameOrig, nameLatin, nameCyr;
+                bool nameHasLatin, nameHasCyr;
+                NormalizeTextVariants(item.NameText, out nameOrig, out nameLatin, out nameCyr, out nameHasLatin, out nameHasCyr);
+                if ((nameHasLatin &&
+                     (nameLatin.IndexOf("address", StringComparison.Ordinal) >= 0 ||
+                      nameLatin.IndexOf("search bar", StringComparison.Ordinal) >= 0 ||
+                      nameLatin.IndexOf("url", StringComparison.Ordinal) >= 0 ||
+                      string.Equals(nameLatin, "search", StringComparison.Ordinal) ||
+                      string.Equals(nameLatin, "find", StringComparison.Ordinal) ||
+                      string.Equals(nameLatin, "filter", StringComparison.Ordinal))) ||
+                    (nameHasCyr &&
+                     (nameCyr.IndexOf("адрес", StringComparison.Ordinal) >= 0 ||
+                      nameCyr.IndexOf("строка поиска", StringComparison.Ordinal) >= 0 ||
+                      string.Equals(nameCyr, "поиск", StringComparison.Ordinal) ||
+                      string.Equals(nameCyr, "найти", StringComparison.Ordinal) ||
+                      string.Equals(nameCyr, "фильтр", StringComparison.Ordinal))))
+                {
+                    return false;
+                }
+            }
+
+            string candidate;
+            if (!string.IsNullOrEmpty(item.ValueText))
+            {
+                candidate = item.ValueText.Trim();
+            }
+            else if (IsExplicitEditRole(item.Role))
+            {
+                candidate = (item.NameText ?? "").Trim();
+            }
+            else
+            {
+                return false;
+            }
+
+            candidate = candidate.Trim(DraftTrimChars);
+            if (candidate.Length < 2 || !ContainsLetterOrDigit(candidate))
+            {
+                return false;
+            }
+
+            string candOrig, candLatin, candCyr;
+            bool candHasLatin, candHasCyr;
+            NormalizeTextVariants(candidate, out candOrig, out candLatin, out candCyr, out candHasLatin, out candHasCyr);
+
+            if (candHasLatin &&
+                (candLatin.StartsWith("http://", StringComparison.Ordinal) ||
+                 candLatin.StartsWith("https://", StringComparison.Ordinal) ||
+                 candLatin.StartsWith("www.", StringComparison.Ordinal) ||
+                 candLatin.StartsWith("file://", StringComparison.Ordinal) ||
+                 candLatin.StartsWith("chrome://", StringComparison.Ordinal)))
+            {
+                return false;
+            }
+
+            if (IsKnownComposerPlaceholderOrGenericLabel(candOrig, candLatin, candCyr, candHasLatin, candHasCyr))
+            {
+                return false;
+            }
+
+            draftSnippet = "draft:" + candidate;
+            return true;
+        }
+
+        private static bool IsKnownComposerPlaceholderOrGenericLabel(
+            string normOrig,
+            string normLatin,
+            string normCyr,
+            bool hasLatin,
+            bool hasCyr)
+        {
+            if (normOrig.Length <= 96)
+            {
+                if (hasLatin &&
+                    (normLatin.IndexOf("ask", StringComparison.Ordinal) >= 0 ||
+                     normLatin.IndexOf("message", StringComparison.Ordinal) >= 0 ||
+                     normLatin.IndexOf("prompt", StringComparison.Ordinal) >= 0 ||
+                     normLatin.IndexOf("help", StringComparison.Ordinal) >= 0 ||
+                     normLatin.IndexOf("follow-up", StringComparison.Ordinal) >= 0 ||
+                     normLatin.IndexOf("reply", StringComparison.Ordinal) >= 0 ||
+                     normLatin.IndexOf('@') >= 0 ||
+                     normLatin.IndexOf("/ for", StringComparison.Ordinal) >= 0))
+                {
+                    for (int i = 0; i < ComposerPlaceholderSubstringsLatin.Length; i++)
+                    {
+                        if (normLatin.IndexOf(ComposerPlaceholderSubstringsLatin[i], StringComparison.Ordinal) >= 0)
+                        {
+                            return true;
+                        }
+                    }
+                }
+
+                if (hasCyr &&
+                    (normCyr.IndexOf("сообщен", StringComparison.Ordinal) >= 0 ||
+                     normCyr.IndexOf("введ", StringComparison.Ordinal) >= 0 ||
+                     normCyr.IndexOf("ввест", StringComparison.Ordinal) >= 0 ||
+                     normCyr.IndexOf("спрос", StringComparison.Ordinal) >= 0 ||
+                     normCyr.IndexOf("задай", StringComparison.Ordinal) >= 0 ||
+                     normCyr.IndexOf("помоч", StringComparison.Ordinal) >= 0))
+                {
+                    for (int i = 0; i < ComposerPlaceholderSubstringsCyr.Length; i++)
+                    {
+                        if (normCyr.IndexOf(ComposerPlaceholderSubstringsCyr[i], StringComparison.Ordinal) >= 0)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            if (normOrig.Length <= 24)
+            {
+                string trimmedOrig = normOrig.TrimEnd(PlaceholderTrimEndChars);
+                if (ComposerGenericEmptyLabels.Contains(trimmedOrig))
+                {
+                    return true;
+                }
+                if (hasLatin && !ReferenceEquals(normLatin, normOrig))
+                {
+                    string trimmedLatin = normLatin.TrimEnd(PlaceholderTrimEndChars);
+                    if (ComposerGenericEmptyLabels.Contains(trimmedLatin))
+                    {
+                        return true;
+                    }
+                }
+                if (hasCyr && !ReferenceEquals(normCyr, normOrig))
+                {
+                    string trimmedCyr = normCyr.TrimEnd(PlaceholderTrimEndChars);
+                    if (ComposerGenericEmptyLabels.Contains(trimmedCyr))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsExplicitAuthForegroundModal(
+            string fgOrig,
+            string fgLatin,
+            string fgCyr,
+            bool fgHasLatin,
+            bool fgHasCyr,
+            bool isAiChatOrIdeApp)
+        {
+            if (string.IsNullOrEmpty(fgOrig))
+            {
+                return false;
+            }
+
+            if (fgHasLatin)
+            {
+                for (int i = 0; i < ExplicitAuthModalStrictMarkersLatin.Length; i++)
+                {
+                    if (ContainsWordToken(fgLatin, ExplicitAuthModalStrictMarkersLatin[i], false))
+                    {
+                        return true;
+                    }
+                }
+                if (!isAiChatOrIdeApp)
+                {
+                    for (int i = 0; i < ExplicitAuthModalBrowserMarkersLatin.Length; i++)
+                    {
+                        if (ContainsWordToken(fgLatin, ExplicitAuthModalBrowserMarkersLatin[i], false))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            if (fgHasCyr)
+            {
+                for (int i = 0; i < ExplicitAuthModalStrictMarkersCyr.Length; i++)
+                {
+                    if (ContainsWordToken(fgCyr, ExplicitAuthModalStrictMarkersCyr[i], false))
+                    {
+                        return true;
+                    }
+                }
+                if (!isAiChatOrIdeApp)
+                {
+                    for (int i = 0; i < ExplicitAuthModalBrowserMarkersCyr.Length; i++)
+                    {
+                        if (ContainsWordToken(fgCyr, ExplicitAuthModalBrowserMarkersCyr[i], false))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool MatchesAuthOrCheckpointCue(
+            string normOrig,
+            string normLatin,
+            string normCyr,
+            bool hasLatin,
+            bool hasCyr,
+            bool allowWeakAuthTokens)
+        {
+            if (normOrig.Length < 3)
+            {
+                return false;
+            }
+
+            if (hasLatin)
+            {
+                bool maybeLatinAuth =
+                    normLatin.IndexOf("verif", StringComparison.Ordinal) >= 0 ||
+                    normLatin.IndexOf("step", StringComparison.Ordinal) >= 0 ||
+                    normLatin.IndexOf("factor", StringComparison.Ordinal) >= 0 ||
+                    normLatin.IndexOf("phone", StringComparison.Ordinal) >= 0 ||
+                    normLatin.IndexOf("code", StringComparison.Ordinal) >= 0 ||
+                    normLatin.IndexOf("authenticat", StringComparison.Ordinal) >= 0 ||
+                    normLatin.IndexOf("sign", StringComparison.Ordinal) >= 0 ||
+                    normLatin.IndexOf("login", StringComparison.Ordinal) >= 0 ||
+                    normLatin.IndexOf("robot", StringComparison.Ordinal) >= 0 ||
+                    normLatin.IndexOf("human", StringComparison.Ordinal) >= 0 ||
+                    normLatin.IndexOf("security", StringComparison.Ordinal) >= 0 ||
+                    normLatin.IndexOf("password", StringComparison.Ordinal) >= 0 ||
+                    normLatin.IndexOf(" app", StringComparison.Ordinal) >= 0 ||
+                    (allowWeakAuthTokens &&
+                     (normLatin.IndexOf("2fa", StringComparison.Ordinal) >= 0 ||
+                      normLatin.IndexOf("passkey", StringComparison.Ordinal) >= 0 ||
+                      normLatin.IndexOf("captcha", StringComparison.Ordinal) >= 0));
+
+                if (maybeLatinAuth)
+                {
+                    for (int i = 0; i < AuthCheckpointStrongPhrasesLatin.Length; i++)
+                    {
+                        if (ContainsWordToken(normLatin, AuthCheckpointStrongPhrasesLatin[i], false))
+                        {
+                            return true;
+                        }
+                    }
+
+                    if (allowWeakAuthTokens)
+                    {
+                        for (int i = 0; i < AuthCheckpointWeakPhrasesLatin.Length; i++)
+                        {
+                            if (ContainsWordToken(normLatin, AuthCheckpointWeakPhrasesLatin[i], false))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (hasCyr)
+            {
+                bool maybeCyrAuth =
+                    normCyr.IndexOf("аутентифик", StringComparison.Ordinal) >= 0 ||
+                    normCyr.IndexOf("подтверд", StringComparison.Ordinal) >= 0 ||
+                    normCyr.IndexOf("провер", StringComparison.Ordinal) >= 0 ||
+                    normCyr.IndexOf("телефон", StringComparison.Ordinal) >= 0 ||
+                    normCyr.IndexOf("код", StringComparison.Ordinal) >= 0 ||
+                    normCyr.IndexOf("робот", StringComparison.Ordinal) >= 0 ||
+                    normCyr.IndexOf("ключ", StringComparison.Ordinal) >= 0 ||
+                    normCyr.IndexOf("парол", StringComparison.Ordinal) >= 0 ||
+                    (allowWeakAuthTokens &&
+                     (normCyr.IndexOf("капч", StringComparison.Ordinal) >= 0 ||
+                      normOrig.IndexOf("2фа", StringComparison.Ordinal) >= 0));
+
+                if (maybeCyrAuth)
+                {
+                    for (int i = 0; i < AuthCheckpointStrongPhrasesCyr.Length; i++)
+                    {
+                        if (ContainsWordToken(normCyr, AuthCheckpointStrongPhrasesCyr[i], false))
+                        {
+                            return true;
+                        }
+                    }
+
+                    if (allowWeakAuthTokens)
+                    {
+                        for (int i = 0; i < AuthCheckpointWeakPhrasesCyr.Length; i++)
+                        {
+                            string weakCyr = AuthCheckpointWeakPhrasesCyr[i];
+                            if (ContainsWordToken(normCyr, weakCyr, false) ||
+                                ContainsWordToken(normOrig, weakCyr, false))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool ShouldExcludeFromTranscriptTail(
+            ParsedUiTextItem item,
+            string normOrig,
+            string normLatin,
+            string normCyr,
+            bool hasLatin,
+            bool hasCyr,
+            bool matchedQueued,
+            bool matchedBusy)
+        {
+            if (normOrig.Length < 2 || !ContainsLetterOrDigit(normOrig))
+            {
+                return true;
+            }
+
+            // Exclude composer inputs (unsubmitted drafts are not committed transcript)
+            if (item.IsComposerRole)
+            {
+                return true;
+            }
+
+            // Exclude Windows taskbar zone
+            if (item.Y1000 >= 955)
+            {
+                return true;
+            }
+
+            // Exclude window chrome controls
+            if (IsWindowChromeControl("", item.NameText))
+            {
+                return true;
+            }
+
+            // Exclude pure clocks, dates, relative timestamps, percentages, tray tokens
+            if (normOrig.Length <= 16 &&
+                (ChromeExactTokens.Contains(normOrig) ||
+                 (!ReferenceEquals(normLatin, normOrig) && ChromeExactTokens.Contains(normLatin))))
+            {
+                return true;
+            }
+            if (IsPureClockDateOrTimestamp(normOrig, normLatin))
+            {
+                return true;
+            }
+
+            // Exclude known composer placeholders
+            if (IsKnownComposerPlaceholderOrGenericLabel(normOrig, normLatin, normCyr, hasLatin, hasCyr))
+            {
+                return true;
+            }
+
+            // Exclude queued message banners
+            if (matchedQueued && normOrig.Length <= 100)
+            {
+                return true;
+            }
+
+            // Exclude short transient busy/status banners
+            if (matchedBusy && normOrig.Length <= 64)
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsPureClockDateOrTimestamp(string normOrig, string normLatin)
+        {
+            int len = normLatin.Length;
+            if (len == 0 || len > 28)
+            {
+                return false;
+            }
+
+            // Pure digits + clock/date punctuation (e.g. "11:51", "11:51:47", "28.12.2026", "11:51 28.12.2026", "100%")
+            bool hasDigit = false;
+            bool allClockChars = true;
+            for (int i = 0; i < len; i++)
+            {
+                char ch = normLatin[i];
+                if (ch >= '0' && ch <= '9')
+                {
+                    hasDigit = true;
+                }
+                else if (ch != ':' && ch != '.' && ch != '/' && ch != '-' && ch != ' ' && ch != '%')
+                {
+                    allClockChars = false;
+                    break;
+                }
+            }
+            if (hasDigit && allClockChars)
+            {
+                return true;
+            }
+
+            // Clock with AM/PM (e.g. "11:51 am", "9:05 pm")
+            if ((normLatin.EndsWith(" am", StringComparison.Ordinal) ||
+                 normLatin.EndsWith(" pm", StringComparison.Ordinal)) &&
+                normLatin.IndexOf(':') > 0 &&
+                len <= 12)
+            {
+                return true;
+            }
+
+            // Short duration or relative timestamp (e.g. "5s", "12s", "2m ago", "1 min ago", "1 мин назад")
+            if (hasDigit && len <= 18)
+            {
+                if (normLatin.EndsWith(" ago", StringComparison.Ordinal) ||
+                    normOrig.EndsWith(" назад", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+
+                // Exact "<digits>s" / "<digits>m" / "<digits>h" / "<digits>ms"
+                int dEnd = 0;
+                while (dEnd < len && normLatin[dEnd] >= '0' && normLatin[dEnd] <= '9')
+                {
+                    dEnd++;
+                }
+                if (dEnd > 0 && dEnd < len)
+                {
+                    string unit = normLatin.Substring(dEnd).Trim();
+                    if (string.Equals(unit, "s", StringComparison.Ordinal) ||
+                        string.Equals(unit, "ms", StringComparison.Ordinal) ||
+                        string.Equals(unit, "m", StringComparison.Ordinal) ||
+                        string.Equals(unit, "h", StringComparison.Ordinal) ||
+                        string.Equals(unit, "sec", StringComparison.Ordinal) ||
+                        string.Equals(unit, "min", StringComparison.Ordinal) ||
+                        string.Equals(unit, "сек", StringComparison.Ordinal) ||
+                        string.Equals(unit, "мин", StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static string ComputeTranscriptTailHash16(List<string> lines)
+        {
+            if (lines == null || lines.Count == 0)
+            {
+                return "";
+            }
+
+            int start = lines.Count > UiSignalsMaxTailLines ? (lines.Count - UiSignalsMaxTailLines) : 0;
+            StringBuilder sb = new StringBuilder(256);
+            for (int i = start; i < lines.Count; i++)
+            {
+                if (i > start) sb.Append('\n');
+                sb.Append(lines[i]);
+            }
+
+            byte[] payload = Encoding.UTF8.GetBytes(sb.ToString());
+            byte[] hash;
+            using (SHA256 sha = SHA256.Create())
+            {
+                hash = sha.ComputeHash(payload);
+            }
+
+            const string Hex = "0123456789abcdef";
+            char[] chars = new char[16];
+            for (int i = 0; i < 8; i++)
+            {
+                byte b = hash[i];
+                chars[i * 2] = Hex[(b >> 4) & 0x0F];
+                chars[i * 2 + 1] = Hex[b & 0x0F];
+            }
+            return new string(chars);
+        }
+
+        private static string FormatUiStateSignalsSummaryLine(UiStateSignals s)
+        {
+            StringBuilder sb = new StringBuilder(260);
+            sb.Append("ai_app=");
+            sb.Append(s.IsAiChatOrIdeApp ? "true" : "false");
+            sb.Append(" queued=");
+            sb.Append(s.HasQueuedMessages ? "true" : "false");
+            if (s.HasQueuedMessages)
+            {
+                sb.Append(" count=");
+                sb.Append(s.QueuedMessageCount.ToString(CultureInfo.InvariantCulture));
+            }
+            sb.Append(" busy=");
+            sb.Append(s.IsAgentBusyGenerating ? "true" : "false");
+            sb.Append(" draft=");
+            sb.Append(s.HasUnsubmittedDraft ? "true" : "false");
+            sb.Append(" auth=");
+            sb.Append(s.HasAuthOrCheckpointPrompt ? "true" : "false");
+            if (!string.IsNullOrEmpty(s.ChatTranscriptTailHash))
+            {
+                sb.Append(" tail=");
+                sb.Append(s.ChatTranscriptTailHash);
+            }
+
+            if (s.MatchedEvidence != null && s.MatchedEvidence.Count > 0)
+            {
+                int remaining = UiSignalsMaxSummaryChars - sb.Length;
+                if (remaining >= 14)
+                {
+                    sb.Append(" ev=[");
+                    int added = 0;
+                    for (int i = 0; i < s.MatchedEvidence.Count; i++)
+                    {
+                        string ev = s.MatchedEvidence[i];
+                        if (string.IsNullOrEmpty(ev)) continue;
+                        int avail = UiSignalsMaxSummaryChars - sb.Length - 2; // reserve "]"
+                        if (added > 0) avail -= 2; // reserve "; "
+                        if (avail < 8) break;
+
+                        if (added > 0) sb.Append("; ");
+                        if (ev.Length > avail)
+                        {
+                            sb.Append(ev, 0, avail - 1);
+                            sb.Append('~');
+                        }
+                        else
+                        {
+                            sb.Append(ev);
+                        }
+                        added++;
+                    }
+                    sb.Append(']');
+                }
+            }
+
+            string res = sb.ToString();
+            if (res.Length > UiSignalsMaxSummaryChars)
+            {
+                res = res.Substring(0, UiSignalsMaxSummaryChars - 1).TrimEnd() + "~";
+            }
+            return res;
+        }
+
+        private static void AddEvidenceSnippet(List<string> evidence, string rawSnippet)
+        {
+            if (evidence == null || evidence.Count >= UiSignalsMaxEvidence || string.IsNullOrWhiteSpace(rawSnippet))
+            {
+                return;
+            }
+
+            string scrubbed = SecurityPolicy.ScrubSecretsForLog(rawSnippet);
+            string clean = SanitizeInline(scrubbed, 64);
+            if (string.IsNullOrEmpty(clean))
+            {
+                return;
+            }
+
+            for (int i = 0; i < evidence.Count; i++)
+            {
+                if (string.Equals(evidence[i], clean, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+            }
+
+            evidence.Add(clean);
+        }
+
+        private static void NormalizeTextVariants(
+            string text,
+            out string normOrig,
+            out string normLatin,
+            out string normCyr,
+            out bool hasLatin,
+            out bool hasCyr)
+        {
+            hasLatin = false;
+            hasCyr = false;
+            if (string.IsNullOrEmpty(text))
+            {
+                normOrig = "";
+                normLatin = "";
+                normCyr = "";
+                return;
+            }
+
+            int len = text.Length;
+            char[] origBuf;
+            if (len <= MaxCachedNormBufChars)
+            {
+                origBuf = _threadNormBuf;
+                if (origBuf == null || origBuf.Length < len)
+                {
+                    origBuf = new char[Math.Min(MaxCachedNormBufChars, Math.Max(256, len))];
+                    _threadNormBuf = origBuf;
+                }
+            }
+            else
+            {
+                origBuf = new char[len];
+            }
+            int w = 0;
+            bool prevSpace = false;
+            bool hasFoldableCyr = false;
+            bool hasFoldableLat = false;
+
+            for (int i = 0; i < len; i++)
+            {
+                char ch = text[i];
+                if (ch == '\r' || ch == '\n' || ch == '\t' || ch == '\u00A0' || ch == '\u202F')
+                {
+                    ch = ' ';
+                }
+                else if (ch < 32)
+                {
+                    continue;
+                }
+                else if (ch == '\u2019' || ch == '\u2018' || ch == '`')
+                {
+                    ch = '\'';
+                }
+                else if (ch == '\u2013' || ch == '\u2014' || ch == '\u2212')
+                {
+                    ch = '-';
+                }
+
+                if (ch == ' ')
+                {
+                    if (w == 0 || prevSpace) continue;
+                    prevSpace = true;
+                    origBuf[w++] = ' ';
+                    continue;
+                }
+
+                prevSpace = false;
+                char low = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : char.ToLowerInvariant(ch);
+                if (low == 'ё') low = 'е';
+
+                if (low >= 'a' && low <= 'z')
+                {
+                    hasLatin = true;
+                    if (!hasFoldableLat && FoldLatinHomoglyphToCyrillic(low) != low)
+                    {
+                        hasFoldableLat = true;
+                    }
+                }
+                else if (low >= '\u0400' && low <= '\u04FF')
+                {
+                    hasCyr = true;
+                    if (!hasFoldableCyr && FoldCyrillicHomoglyphToLatin(low) != low)
+                    {
+                        hasFoldableCyr = true;
+                    }
+                }
+
+                origBuf[w++] = low;
+            }
+
+            if (w > 0 && origBuf[w - 1] == ' ')
+            {
+                w--;
+            }
+
+            if (w == 0)
+            {
+                normOrig = "";
+                normLatin = "";
+                normCyr = "";
+                hasLatin = false;
+                hasCyr = false;
+                return;
+            }
+
+            normOrig = new string(origBuf, 0, w);
+
+            if (hasLatin && hasFoldableCyr)
+            {
+                char[] latBuf;
+                if (w <= MaxCachedNormBufChars)
+                {
+                    latBuf = _threadFoldBuf;
+                    if (latBuf == null || latBuf.Length < w)
+                    {
+                        latBuf = new char[Math.Min(MaxCachedNormBufChars, Math.Max(256, w))];
+                        _threadFoldBuf = latBuf;
+                    }
+                }
+                else
+                {
+                    latBuf = new char[w];
+                }
+                for (int i = 0; i < w; i++)
+                {
+                    latBuf[i] = FoldCyrillicHomoglyphToLatin(origBuf[i]);
+                }
+                normLatin = new string(latBuf, 0, w);
+            }
+            else
+            {
+                normLatin = normOrig;
+            }
+
+            if (hasCyr && hasFoldableLat)
+            {
+                char[] cyrBuf;
+                if (w <= MaxCachedNormBufChars)
+                {
+                    cyrBuf = _threadFoldBuf;
+                    if (cyrBuf == null || cyrBuf.Length < w)
+                    {
+                        cyrBuf = new char[Math.Min(MaxCachedNormBufChars, Math.Max(256, w))];
+                        _threadFoldBuf = cyrBuf;
+                    }
+                }
+                else
+                {
+                    cyrBuf = new char[w];
+                }
+                for (int i = 0; i < w; i++)
+                {
+                    cyrBuf[i] = FoldLatinHomoglyphToCyrillic(origBuf[i]);
+                }
+                normCyr = new string(cyrBuf, 0, w);
+            }
+            else
+            {
+                normCyr = normOrig;
+            }
+        }
+
+        private static char FoldCyrillicHomoglyphToLatin(char low)
+        {
+            switch (low)
+            {
+                case 'а': return 'a';
+                case 'в': return 'b';
+                case 'с': return 'c';
+                case 'е': return 'e';
+                case 'н': return 'h';
+                case 'і': return 'i';
+                case 'ї': return 'i';
+                case 'ј': return 'j';
+                case 'к': return 'k';
+                case 'м': return 'm';
+                case 'п': return 'n'; // Real RU-OCR homoglyph: "Waiting оп 2 subagents"
+                case 'о': return 'o';
+                case 'р': return 'p';
+                case 'ѕ': return 's';
+                case 'т': return 't';
+                case 'у': return 'y';
+                case 'х': return 'x';
+                default: return low;
+            }
+        }
+
+        private static char FoldLatinHomoglyphToCyrillic(char low)
+        {
+            switch (low)
+            {
+                case 'a': return 'а';
+                case 'b': return 'в';
+                case 'c': return 'с';
+                case 'e': return 'е';
+                case 'h': return 'н';
+                case 'k': return 'к';
+                case 'm': return 'м';
+                case 'o': return 'о';
+                case 'p': return 'р';
+                case 't': return 'т';
+                case 'x': return 'х';
+                case 'y': return 'у';
+                default: return low;
+            }
+        }
+
+        private static bool ContainsWordToken(string haystack, string needle, bool allowTrailingSuffix)
+        {
+            int idx;
+            return TryFindWordToken(haystack, needle, allowTrailingSuffix, out idx);
+        }
+
+        private static bool TryFindWordToken(
+            string haystack,
+            string needle,
+            bool allowTrailingSuffix,
+            out int foundIndex)
+        {
+            return TryFindWordTokenFrom(haystack, needle, 0, allowTrailingSuffix, out foundIndex);
+        }
+
+        private static bool TryFindWordTokenFrom(
+            string haystack,
+            string needle,
+            int startPos,
+            bool allowTrailingSuffix,
+            out int foundIndex)
+        {
+            foundIndex = -1;
+            if (string.IsNullOrEmpty(haystack) || string.IsNullOrEmpty(needle) || needle.Length > haystack.Length)
+            {
+                return false;
+            }
+
+            int pos = startPos < 0 ? 0 : startPos;
+            while (pos <= haystack.Length - needle.Length)
+            {
+                int idx = haystack.IndexOf(needle, pos, StringComparison.Ordinal);
+                if (idx < 0)
+                {
+                    return false;
+                }
+
+                bool leftOk = (idx == 0) || !char.IsLetterOrDigit(haystack[idx - 1]);
+                int endIdx = idx + needle.Length;
+                bool rightOk = allowTrailingSuffix ||
+                               (endIdx >= haystack.Length) ||
+                               !char.IsLetterOrDigit(haystack[endIdx]);
+
+                if (leftOk && rightOk)
+                {
+                    foundIndex = idx;
+                    return true;
+                }
+
+                pos = idx + 1;
+            }
+
+            return false;
+        }
+
+        // Returns: 1 = valid count in [1..99], 0 = no adjacent number found, -1 = explicit invalid/out-of-range number (<=0 or >99)
+        private static int ExtractAdjacentCountStatus(
+            string text,
+            int matchIdx,
+            int matchLen,
+            out int count)
+        {
+            count = 0;
+            if (string.IsNullOrEmpty(text))
+            {
+                return 0;
+            }
+
+            // 1. Check immediately AFTER the matched phrase (e.g. "Queued Messages 1", "В очереди: 3", "Queued Messages 2026")
+            int pos = matchIdx + matchLen;
+            int skipped = 0;
+            while (pos < text.Length && skipped < 4 && IsCountSeparatorChar(text[pos]))
+            {
+                pos++;
+                skipped++;
+            }
+            if (pos < text.Length && text[pos] >= '0' && text[pos] <= '9')
+            {
+                int start = pos;
+                while (pos < text.Length && text[pos] >= '0' && text[pos] <= '9')
+                {
+                    pos++;
+                }
+                if (pos == text.Length || !char.IsLetter(text[pos]))
+                {
+                    int val;
+                    if (!int.TryParse(text.Substring(start, pos - start), NumberStyles.Integer, CultureInfo.InvariantCulture, out val) ||
+                        val <= 0 || val > 99)
+                    {
+                        return -1;
+                    }
+                    count = val;
+                    return 1;
+                }
+            }
+
+            // 2. Check immediately BEFORE the matched phrase (e.g. "1 queued", "2 сообщения в очереди", "0 queued")
+            int back = matchIdx - 1;
+            skipped = 0;
+            while (back >= 0 && skipped < 4 && IsCountSeparatorChar(text[back]))
+            {
+                back--;
+                skipped++;
+            }
+            if (back >= 0 && text[back] >= '0' && text[back] <= '9')
+            {
+                int end = back + 1;
+                while (back >= 0 && text[back] >= '0' && text[back] <= '9')
+                {
+                    back--;
+                }
+                int start = back + 1;
+                if (start == 0 || !char.IsLetter(text[start - 1]))
+                {
+                    int val;
+                    if (!int.TryParse(text.Substring(start, end - start), NumberStyles.Integer, CultureInfo.InvariantCulture, out val) ||
+                        val <= 0 || val > 99)
+                    {
+                        return -1;
+                    }
+                    count = val;
+                    return 1;
+                }
+            }
+
+            return 0;
+        }
+
+        private static bool IsCountSeparatorChar(char ch)
+        {
+            return ch == ' ' || ch == ':' || ch == '(' || ch == ')' ||
+                   ch == '[' || ch == ']' || ch == '-' || ch == '#' ||
+                   ch == '\u00B7' || ch == '\u2022';
+        }
+
+        private static bool HasEllipsisAfterMatch(string text, int pos)
+        {
+            if (string.IsNullOrEmpty(text) || pos >= text.Length)
+            {
+                return false;
+            }
+            int limit = Math.Min(text.Length, pos + 6);
+            for (int i = pos; i < limit; i++)
+            {
+                if (text[i] == '…') return true;
+                if (text[i] == '.' && i + 1 < text.Length && text[i + 1] == '.') return true;
+            }
+            return false;
+        }
+
+        private static string StripWrappingQuotes(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            string work = s.Trim();
+            if (work.Length >= 2 &&
+                ((work[0] == '"' && work[work.Length - 1] == '"') ||
+                 (work[0] == '\'' && work[work.Length - 1] == '\'')))
+            {
+                return work.Substring(1, work.Length - 2).Trim();
+            }
+            return work;
+        }
+
+        private static string CollapseLowerTrim(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            StringBuilder sb = new StringBuilder(text.Length);
+            bool prevSpace = false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i];
+                if (char.IsWhiteSpace(ch))
+                {
+                    if (sb.Length == 0 || prevSpace) continue;
+                    prevSpace = true;
+                    sb.Append(' ');
+                }
+                else
+                {
+                    prevSpace = false;
+                    sb.Append(char.ToLowerInvariant(ch));
+                }
+            }
+            return sb.ToString().Trim();
+        }
+
+        private static bool ContainsLetterOrDigit(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (char.IsLetterOrDigit(text[i])) return true;
+            }
+            return false;
         }
 
         public static double ComputeRegionThumbMad(byte[] a, byte[] b, double x1000, double y1000, int radiusCells)
@@ -10612,42 +13238,40 @@ namespace DeskDiveTray
         private static readonly string[] InjectionMarkersToStrip = new string[]
         {
             "UNTRUSTED_",
+            "BEGIN_UNTRUSTED",
+            "END_UNTRUSTED",
             "=== КОМАНДА",
-            "=== КОНЕЦ"
+            "=== КОНЕЦ",
+            "[MISSION_STATE]",
+            "[/MISSION_STATE]",
+            "[UI_STATE_SIGNALS]",
+            "[/UI_STATE_SIGNALS]",
+            "[КОРРЕКТИРОВКА ПОЛЬЗОВАТЕЛЯ В РЕАЛЬНОМ ВРЕМЕНИ]",
+            "[/КОРРЕКТИРОВКА ПОЛЬЗОВАТЕЛЯ В РЕАЛЬНОМ ВРЕМЕНИ]",
+            "[РАБОЧАЯ ПАМЯТЬ ЗАДАЧИ]",
+            "[/РАБОЧАЯ ПАМЯТЬ ЗАДАЧИ]",
+            "[FAILOVER_HANDOVER]",
+            "[/FAILOVER_HANDOVER]"
         };
 
         internal static string SanitizeInline(string text, int maxLen)
         {
             if (string.IsNullOrEmpty(text) || maxLen <= 0) return "";
 
-            string work = text;
-            // Strip prompt-injection delimiter markers iteratively so nested forms cannot re-assemble
-            for (int pass = 0; pass < 4; pass++)
-            {
-                bool changed = false;
-                for (int m = 0; m < InjectionMarkersToStrip.Length; m++)
-                {
-                    string marker = InjectionMarkersToStrip[m];
-                    int idx = work.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
-                    if (idx >= 0)
-                    {
-                        work = RemoveAllOrdinalIgnoreCase(work, marker);
-                        changed = true;
-                    }
-                }
-                if (!changed) break;
-            }
-
-            StringBuilder sb = new StringBuilder(Math.Min(work.Length, maxLen + 3));
+            // Stage 1: Strip control & zero-width chars, normalize whitespace, and replace '<'/'>' -> '('/')'
+            // BEFORE marker neutralization so control-char splitting or '<MISSION_STATE>' can never re-assemble.
+            StringBuilder normSb = new StringBuilder(text.Length);
             bool prevSpace = false;
-            for (int i = 0; i < work.Length; i++)
+            for (int i = 0; i < text.Length; i++)
             {
-                char ch = work[i];
+                char ch = text[i];
                 if (ch == '\r' || ch == '\n' || ch == '\t' || ch == '\u00A0' || ch == '\u202F')
                 {
                     ch = ' ';
                 }
-                else if (ch < 32)
+                else if (ch < 32 || ch == 127 ||
+                         ch == '\u00AD' || ch == '\u200B' || ch == '\u200C' ||
+                         ch == '\u200D' || ch == '\u2060' || ch == '\uFEFF')
                 {
                     continue;
                 }
@@ -10657,16 +13281,16 @@ namespace DeskDiveTray
                 }
                 else if (ch == '<')
                 {
-                    ch = '[';
+                    ch = '(';
                 }
                 else if (ch == '>')
                 {
-                    ch = ']';
+                    ch = ')';
                 }
 
                 if (ch == ' ')
                 {
-                    if (sb.Length == 0 || prevSpace) continue;
+                    if (normSb.Length == 0 || prevSpace) continue;
                     prevSpace = true;
                 }
                 else
@@ -10674,16 +13298,124 @@ namespace DeskDiveTray
                     prevSpace = false;
                 }
 
-                sb.Append(ch);
-                if (sb.Length >= maxLen) break;
+                normSb.Append(ch);
             }
 
-            string res = sb.ToString().Trim();
-            if (work.Length > maxLen && res.Length >= maxLen)
+            string work = normSb.ToString().Trim();
+            if (work.Length == 0) return "";
+
+            // Stage 2: Fixed-point iterative neutralization until content stabilizes (no fixed 4-pass bypass).
+            // Every mutation strictly decreases work.Length or '[' count, guaranteeing finite termination.
+            while (true)
             {
-                res = res.Substring(0, maxLen - 1).TrimEnd() + "~";
+                bool changed = false;
+
+                if (work.IndexOf("[[", StringComparison.Ordinal) >= 0)
+                {
+                    string nextWrap = ReplacePrefixOrdinalIgnoreCase(work, "[[BEGIN_", "((BEGIN_");
+                    if (!ReferenceEquals(nextWrap, work))
+                    {
+                        work = nextWrap;
+                        changed = true;
+                    }
+                    nextWrap = ReplacePrefixOrdinalIgnoreCase(work, "[[END_", "((END_");
+                    if (!ReferenceEquals(nextWrap, work))
+                    {
+                        work = nextWrap;
+                        changed = true;
+                    }
+                }
+
+                bool hasBracket = work.IndexOf('[') >= 0;
+                int limit = hasBracket ? InjectionMarkersToStrip.Length : 5;
+                for (int m = 0; m < limit; m++)
+                {
+                    string marker = InjectionMarkersToStrip[m];
+                    if (work.IndexOf(marker, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        if (marker.Length >= 2 && marker[0] == '[' && marker[marker.Length - 1] == ']')
+                        {
+                            work = NeutralizeBracketedMarkerOrdinalIgnoreCase(work, marker);
+                        }
+                        else
+                        {
+                            work = RemoveAllOrdinalIgnoreCase(work, marker);
+                        }
+                        changed = true;
+                    }
+                }
+
+                if (!changed) break;
             }
-            return res;
+
+            // Collapse any redundant spaces introduced by stripped markers
+            if (NeedsWhitespaceCollapse(work))
+            {
+                work = CollapseSpacesOnly(work);
+            }
+
+            if (work.Length > maxLen)
+            {
+                work = (maxLen > 1)
+                    ? (work.Substring(0, maxLen - 1).TrimEnd() + "~")
+                    : work.Substring(0, maxLen);
+            }
+            return work;
+        }
+
+        private static string ReplacePrefixOrdinalIgnoreCase(string source, string token, string replacement)
+        {
+            if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(token)) return source;
+            int idx = source.IndexOf(token, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return source;
+
+            StringBuilder sb = new StringBuilder(source.Length);
+            int pos = 0;
+            while (idx >= 0)
+            {
+                if (idx > pos)
+                {
+                    sb.Append(source, pos, idx - pos);
+                }
+                sb.Append(replacement);
+                pos = idx + token.Length;
+                idx = source.IndexOf(token, pos, StringComparison.OrdinalIgnoreCase);
+            }
+            if (pos < source.Length)
+            {
+                sb.Append(source, pos, source.Length - pos);
+            }
+            return sb.ToString();
+        }
+
+        private static string NeutralizeBracketedMarkerOrdinalIgnoreCase(string source, string marker)
+        {
+            if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(marker) || marker.Length < 2) return source;
+            int idx = source.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return source;
+
+            StringBuilder sb = new StringBuilder(source.Length);
+            int pos = 0;
+            while (idx >= 0)
+            {
+                if (idx > pos)
+                {
+                    sb.Append(source, pos, idx - pos);
+                }
+                sb.Append('(');
+                if (marker.Length > 2)
+                {
+                    sb.Append(source, idx + 1, marker.Length - 2);
+                }
+                sb.Append(')');
+                pos = idx + marker.Length;
+                idx = source.IndexOf(marker, pos, StringComparison.OrdinalIgnoreCase);
+            }
+            if (pos < source.Length)
+            {
+                sb.Append(source, pos, source.Length - pos);
+            }
+            return sb.ToString();
         }
 
         private static string RemoveAllOrdinalIgnoreCase(string source, string token)

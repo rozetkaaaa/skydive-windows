@@ -50,7 +50,7 @@ namespace DeskDiveTray
         internal const ulong CodexAppServerBackoffMs = 45000UL;
         private const ulong SandboxSweepThrottleMs = 60000UL;
         private const int SandboxStaleTempAgeMinutes = 5;
-        private const int CompactSystemPromptMaxChars = 15000;
+        private const int CompactSystemPromptMaxChars = 16500;
         private const int CodexExecFallbackCapMs = 9000;
         private const int CodexExecFallbackMinRemainingMs = 7000;
         private const string ClaudeFallbackFastModel = "claude-haiku-5-5";
@@ -76,11 +76,14 @@ namespace DeskDiveTray
         private static bool _cachedAppServerSupported;
         private static ulong _codexAppServerBackoffUntilTick;
 
+        internal static volatile bool AllowPersistedCircuitReadInEval = false;
+
         private static readonly object CircuitLock = new object();
         private static readonly Dictionary<string, BridgeCircuitState> CircuitStates =
             new Dictionary<string, BridgeCircuitState>(StringComparer.OrdinalIgnoreCase);
         private static string _circuitStatePathOverride;
         private static bool _circuitStateHydrated;
+        private static bool _circuitStateHydratedWithEvalRead;
         private static int _codexConsecutiveTimeouts;
         private static int _claudeConsecutiveTimeouts;
 
@@ -1432,7 +1435,7 @@ namespace DeskDiveTray
                     var clientInfo = new Dictionary<string, object>(3, StringComparer.Ordinal);
                     clientInfo["name"] = "skydive";
                     clientInfo["title"] = "Skydive Desktop Agent";
-                    clientInfo["version"] = "14.0.0";
+                    clientInfo["version"] = "15.0.0";
 
                     var capabilities = new Dictionary<string, object>(1, StringComparer.Ordinal);
                     capabilities["experimentalApi"] = true;
@@ -2458,7 +2461,7 @@ namespace DeskDiveTray
 
             private static string BuildCodexBaseInstructions(string compactSystemPrompt)
             {
-                string baseText = (compactSystemPrompt ?? string.Empty).Trim();
+                string baseText = CliBridgeProvider.EnsureV15CompactCliInstructions(compactSystemPrompt);
                 const string codexSchemaRule =
                     "\nCODEX STRICT OUTPUT SCHEMA: Always return a single JSON object with keys screen_check, reply, tool_calls. " +
                     "Encode each tool_calls[i].args as a valid JSON object string (for example \"{\\\"x\\\":500,\\\"y\\\":300}\" or \"{}\").";
@@ -2487,6 +2490,7 @@ namespace DeskDiveTray
                 _codexConsecutiveTimeouts = 0;
                 _claudeConsecutiveTimeouts = 0;
                 _circuitStateHydrated = false;
+                _circuitStateHydratedWithEvalRead = false;
             }
         }
 
@@ -2779,16 +2783,20 @@ namespace DeskDiveTray
             TrayLogger.Log("CLI_CIRCUIT_RESET bridge=" + (string.IsNullOrEmpty(key) ? "all" : key));
         }
 
-        private static string ResolveCircuitStateFilePath()
+        private static string ResolveCircuitStateFilePath(bool forWrite)
         {
             if (!string.IsNullOrWhiteSpace(_circuitStatePathOverride))
             {
                 return _circuitStatePathOverride;
             }
-            // During CLI test suites without an explicit test override path, keep circuit state in-memory so real %APPDATA% is never mutated.
+            // During CLI test suites without an explicit test override path, NEVER mutate real %APPDATA%.
+            // In --live-eval-v15 (AllowPersistedCircuitReadInEval == true), allow read-only hydration of open circuits.
             if (IsCliTestMode())
             {
-                return string.Empty;
+                if (forWrite || !AllowPersistedCircuitReadInEval)
+                {
+                    return string.Empty;
+                }
             }
             string appData = SafeGetFolderPath(Environment.SpecialFolder.ApplicationData);
             if (string.IsNullOrEmpty(appData)) return string.Empty;
@@ -2798,10 +2806,18 @@ namespace DeskDiveTray
 
         private static void EnsureCircuitStateHydratedLocked(ulong nowTick)
         {
-            if (_circuitStateHydrated) return;
+            bool evalReadEnabled = AllowPersistedCircuitReadInEval;
+            if (_circuitStateHydrated && (!evalReadEnabled || _circuitStateHydratedWithEvalRead))
+            {
+                return;
+            }
             _circuitStateHydrated = true;
+            if (evalReadEnabled)
+            {
+                _circuitStateHydratedWithEvalRead = true;
+            }
 
-            string path = ResolveCircuitStateFilePath();
+            string path = ResolveCircuitStateFilePath(false);
             if (string.IsNullOrEmpty(path)) return;
 
             try
@@ -2865,10 +2881,18 @@ namespace DeskDiveTray
                     st.LastError = string.Empty;
                     st.CooldownUntilTick = nowTick + (ulong)remMs;
                     st.CooldownUntilUtcMs = untilUtcMs;
-                    CircuitStates[key] = st;
+
+                    BridgeCircuitState existingSt;
+                    if (!CircuitStates.TryGetValue(key, out existingSt) ||
+                        existingSt == null ||
+                        !existingSt.Tripped ||
+                        st.CooldownUntilTick > existingSt.CooldownUntilTick)
+                    {
+                        CircuitStates[key] = st;
+                    }
                 }
 
-                if (prunedAny)
+                if (prunedAny && (!IsCliTestMode() || !string.IsNullOrWhiteSpace(_circuitStatePathOverride)))
                 {
                     SaveCircuitStateLocked(nowTick);
                 }
@@ -2878,7 +2902,7 @@ namespace DeskDiveTray
 
         private static void SaveCircuitStateLocked(ulong nowTick)
         {
-            string path = ResolveCircuitStateFilePath();
+            string path = ResolveCircuitStateFilePath(true);
             if (string.IsNullOrEmpty(path)) return;
 
             try
@@ -4034,6 +4058,29 @@ namespace DeskDiveTray
             return sb.ToString();
         }
 
+        internal static string EnsureV15CompactCliInstructions(string compactSystemPrompt)
+        {
+            string text = (compactSystemPrompt ?? string.Empty).Trim();
+            if (text.IndexOf(SchemaTranslator.V15CompactCliLawsMarker, StringComparison.Ordinal) >= 0)
+            {
+                return text;
+            }
+            if (text.Length == 0)
+            {
+                return SchemaTranslator.V15CompactCliLawsBlock;
+            }
+            return text + "\n" + SchemaTranslator.V15CompactCliLawsBlock;
+        }
+
+        internal static string BuildCompactCliSystemPromptForBridge(string systemPrompt, List<object> geminiTools)
+        {
+            string compactSys = SchemaTranslator.BuildCompactCliSystemPrompt(
+                systemPrompt,
+                geminiTools,
+                CompactSystemPromptMaxChars);
+            return EnsureV15CompactCliInstructions(compactSys);
+        }
+
         public static void PrewarmClaudeStandbyAsync(string systemPrompt, List<object> geminiTools, string modelOverride)
         {
             if (IsCliTestMode()) return;
@@ -4047,7 +4094,7 @@ namespace DeskDiveTray
             }
 
             string model = ProviderRouter.SelectSmartModelForProvider(BridgeClaude, "subscription", AiWorkload.DeepVisionGround, modelOverride);
-            string compactSys = SchemaTranslator.BuildCompactCliSystemPrompt(systemPrompt, geminiTools, CompactSystemPromptMaxChars);
+            string compactSys = BuildCompactCliSystemPromptForBridge(systemPrompt, geminiTools);
             string sysHash = ComputeShortSha256(compactSys);
 
             lock (WarmPoolLock)
@@ -4535,7 +4582,7 @@ namespace DeskDiveTray
 
             string primaryModel = ProviderRouter.SelectSmartModelForProvider(BridgeClaude, "subscription", workload, modelOverride);
             string effort = "low";
-            string compactSys = SchemaTranslator.BuildCompactCliSystemPrompt(systemPrompt, geminiTools, CompactSystemPromptMaxChars);
+            string compactSys = BuildCompactCliSystemPromptForBridge(systemPrompt, geminiTools);
             string sysHash = ComputeShortSha256(compactSys);
             string sandboxDir = EnsureIsolatedSandboxDir();
 
@@ -5192,7 +5239,7 @@ namespace DeskDiveTray
             string cleanSys = (systemPrompt ?? string.Empty).Trim();
             if (cleanSys.Length > CompactSystemPromptMaxChars)
             {
-                cleanSys = cleanSys.Substring(0, CompactSystemPromptMaxChars);
+                cleanSys = SchemaTranslator.TruncatePreservingStateBlocks(cleanSys, CompactSystemPromptMaxChars);
             }
             string utilSysHash = "util:" + ComputeShortSha256(cleanSys);
             var totalSw = Stopwatch.StartNew();
@@ -5591,7 +5638,7 @@ namespace DeskDiveTray
             string cleanSys = (systemPrompt ?? string.Empty).Trim();
             if (cleanSys.Length > CompactSystemPromptMaxChars)
             {
-                cleanSys = cleanSys.Substring(0, CompactSystemPromptMaxChars);
+                cleanSys = SchemaTranslator.TruncatePreservingStateBlocks(cleanSys, CompactSystemPromptMaxChars);
             }
             string sysHash = "util:" + ComputeShortSha256(cleanSys);
 
@@ -5912,7 +5959,7 @@ namespace DeskDiveTray
             int effectiveTotalTimeoutMs = timeoutMs > 0 ? timeoutMs : DefaultFastTimeoutMs;
             int totalHsBudgetMs = Math.Min(CodexAppServerHandshakeTimeoutMs, effectiveTotalTimeoutMs);
 
-            string compactSys = SchemaTranslator.BuildCompactCliSystemPrompt(systemPrompt, geminiTools, CompactSystemPromptMaxChars);
+            string compactSys = BuildCompactCliSystemPromptForBridge(systemPrompt, geminiTools);
             string sysHash = ComputeShortSha256(compactSys);
             int totalContents = geminiContents != null ? geminiContents.Count : 0;
 

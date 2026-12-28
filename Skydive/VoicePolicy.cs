@@ -1950,7 +1950,7 @@ namespace DeskDiveTray
         {
             "смотри", "слушай", "ну", "так", "окей", "ок", "давай", "пожалуйста",
             "можешь", "сможешь", "ты", "мне", "быстро", "сейчас", "стоп", "стой",
-            "эй", "ало", "алло", "теперь", "просто"
+            "эй", "ало", "алло", "теперь", "просто", "кстати"
         });
 
         private static readonly string[] HardStopSplitWords = new string[]
@@ -2367,6 +2367,82 @@ namespace DeskDiveTray
             "все это",
             "пожалуйста"
         });
+
+        // v15: Conversational lead-in fillers that may precede a conditional clause ("ну, если ...", "а если ...")
+        private static readonly HashSet<string> ConditionalLeadInFillers = BuildNormalizedSet(new string[]
+        {
+            "ну",
+            "а",
+            "и",
+            "да",
+            "но",
+            "слушай",
+            "смотри",
+            "короче",
+            "эй",
+            "ой",
+            "так",
+            "ок",
+            "окей"
+        });
+
+        // v15: Pure conditional/optional fallback tips that should NOT preempt a healthy in-flight LLM step
+        // (normalized: lowercase, ё->е, punctuation->space)
+        private static readonly string[] PureConditionalFallbackPhrases = new string[]
+        {
+            "если что то непонятно",
+            "если не получится",
+            "если не знаешь",
+            "если не найдешь",
+            "если непонятно",
+            "если попросит",
+            "если вдруг",
+            "если что",
+            "если там",
+            "в случае если",
+            "на крайний случай",
+            "в крайнем случае",
+            "подсказка"
+        };
+
+        // v15: Non-conditional mid-task clarification/supplement steering phrases (normalized: ё->е)
+        // Note: "кстати" is handled separately in IsConditionalOrStatusSteeringHint so "кстати, открой калькулятор"
+        // is NOT hijacked as steering when followed by an explicit standalone app/system command (C-R1-07).
+        private static readonly string[] ConditionalSupplementHintPhrases = new string[]
+        {
+            "имеется в виду",
+            "и еще если",
+            "уточнение",
+            "уточню",
+            "заодно"
+        };
+
+        // v15: Mid-task status, checkpoint confirmation, and queue/wait complaint phrases (normalized: ё->е)
+        private static readonly string[] MidTaskStatusQueueFeedbackPhrases = new string[]
+        {
+            "ты же мне не отправил",
+            "ты же не отправил",
+            "оно не отправилось",
+            "все еще в очереди",
+            "висит в очереди",
+            "почему ты ждешь",
+            "подтвердил вход",
+            "подтвердила вход",
+            "вход подтвердил",
+            "вход подтвердила",
+            "все подтвердил",
+            "все подтвердила",
+            "я подтвердил",
+            "я подтвердила",
+            "что ты ждешь",
+            "чего ты ждешь",
+            "он не отправил",
+            "он не отправлен",
+            "не отправилось",
+            "в очереди",
+            "ты не туда",
+            "ты не то"
+        };
 
         public static bool ContainsSpokenCredentialHint(string transcript)
         {
@@ -3131,6 +3207,183 @@ namespace DeskDiveTray
             return false;
         }
 
+        // v15 (S-R1-05): Returns true ONLY for pure conditional/optional fallback tips ("если ...", "если вдруг",
+        // "если что-то непонятно", "в случае если", "на крайний случай", "в крайнем случае", "подсказка") that
+        // should be queued as non-interrupting guidance without cancelling an active in-flight LLM step.
+        // Returns false for urgent complaints/status alerts ("ты же не отправил", "что ты ждёшь", "в очереди",
+        // "ты не туда"), pure cancellations, abort-and-replace, or standalone new tasks.
+        public static bool IsPureConditionalFallbackHint(string transcript)
+        {
+            if (string.IsNullOrWhiteSpace(transcript)) return false;
+
+            string normalized = NormalizeNoisyRussianTranscript(transcript);
+            if (string.IsNullOrEmpty(normalized)) return false;
+            if (IsLikelyAmbientNoiseTranscript(normalized)) return false;
+            if (IsPromptEchoOrTimestampHallucination(normalized)) return false;
+
+            if (IsPureCancellationNotSteering(normalized))
+            {
+                return false;
+            }
+
+            string abortPivotCheck;
+            if (IsAbortAndReplaceTask(normalized, out abortPivotCheck) && !string.IsNullOrEmpty(abortPivotCheck))
+            {
+                return false;
+            }
+
+            string working = normalized;
+            string wakeStripped;
+            if (TryStripWakeWord(working, out wakeStripped) && wakeStripped.Length > 0)
+            {
+                working = wakeStripped;
+            }
+
+            string norm = NormalizePhrase(working);
+            if (norm.Length == 0) return false;
+
+            // Urgent status/queue complaints must ALWAYS preempt rather than being treated as passive fallback tips
+            if (ContainsAnyStandalonePhrase(norm, MidTaskStatusQueueFeedbackPhrases))
+            {
+                return false;
+            }
+
+            if (StartsWithConditionalSentence(norm))
+            {
+                return true;
+            }
+
+            if (ContainsAnyStandalonePhrase(norm, PureConditionalFallbackPhrases))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        // v15: Classifies conditional/fallback steering hints ("если что-то непонятно...", "в случае если...",
+        // "на крайний случай...", "подсказка...", "кстати...") and mid-task status/queue complaints
+        // ("я подтвердил", "что ты ждёшь-то?", "ты же мне не отправил сообщение", "в очереди") so they route
+        // to LIVE_STEERING_INJECTED instead of aborting or overwriting the active mission.
+        public static bool IsConditionalOrStatusSteeringHint(string transcript)
+        {
+            if (string.IsNullOrWhiteSpace(transcript)) return false;
+
+            string normalized = NormalizeNoisyRussianTranscript(transcript);
+            if (string.IsNullOrEmpty(normalized)) return false;
+            if (IsLikelyAmbientNoiseTranscript(normalized)) return false;
+            if (IsPromptEchoOrTimestampHallucination(normalized)) return false;
+
+            // Pure stop/cancel is cancellation, NOT conditional/status steering
+            if (IsPureCancellationNotSteering(normalized))
+            {
+                return false;
+            }
+
+            // Abandon-and-replace ("Ладно, забей, открой Chrome") is a task pivot, NOT steering
+            string abortPivotCheck;
+            if (IsAbortAndReplaceTask(normalized, out abortPivotCheck) && !string.IsNullOrEmpty(abortPivotCheck))
+            {
+                return false;
+            }
+
+            string working = normalized;
+            string wakeStripped;
+            if (TryStripWakeWord(working, out wakeStripped) && wakeStripped.Length > 0)
+            {
+                working = wakeStripped;
+            }
+
+            string norm = NormalizePhrase(working);
+            if (norm.Length == 0) return false;
+
+            if (StartsWithConditionalSentence(norm))
+            {
+                return true;
+            }
+
+            if (ContainsAnyStandalonePhrase(norm, PureConditionalFallbackPhrases))
+            {
+                return true;
+            }
+
+            if (ContainsAnyStandalonePhrase(norm, ConditionalSupplementHintPhrases))
+            {
+                return true;
+            }
+
+            if (ContainsAnyStandalonePhrase(norm, MidTaskStatusQueueFeedbackPhrases))
+            {
+                return true;
+            }
+
+            // C-R1-07: Guard bare "кстати" followed (or preceded) by an explicit standalone app/system command
+            // (e.g. "Кстати, открой калькулятор" -> standalone new task, NOT mid-task steering!).
+            int kstatiIdx = FindStandalonePhrase(norm, "кстати");
+            if (kstatiIdx >= 0)
+            {
+                string afterKstati = norm.Substring(kstatiIdx + "кстати".Length).Trim();
+                while (afterKstati.StartsWith("кстати ", StringComparison.Ordinal))
+                {
+                    afterKstati = afterKstati.Substring("кстати".Length).Trim();
+                }
+                if (afterKstati.Length > 0 && IsExplicitStandaloneNewTask(afterKstati))
+                {
+                    return false;
+                }
+                if (afterKstati.Length == 0 && kstatiIdx > 0)
+                {
+                    string beforeKstati = norm.Substring(0, kstatiIdx).Trim();
+                    if (beforeKstati.Length > 0 && IsExplicitStandaloneNewTask(beforeKstati))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool StartsWithConditionalSentence(string norm)
+        {
+            if (string.IsNullOrEmpty(norm)) return false;
+
+            string[] tokens = norm.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length == 0) return false;
+
+            int idx = 0;
+            while (idx < tokens.Length && idx < 3 && ConditionalLeadInFillers.Contains(tokens[idx]))
+            {
+                idx++;
+            }
+            if (idx >= tokens.Length) return false;
+
+            string trimmed = (idx == 0) ? norm : string.Join(" ", tokens, idx, tokens.Length - idx);
+
+            if (trimmed.StartsWith("если ", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (trimmed.Equals("в случае если", StringComparison.Ordinal) ||
+                trimmed.StartsWith("в случае если ", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (trimmed.Equals("на крайний случай", StringComparison.Ordinal) ||
+                trimmed.StartsWith("на крайний случай ", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (trimmed.Equals("в крайнем случае", StringComparison.Ordinal) ||
+                trimmed.StartsWith("в крайнем случае ", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
         // v13: Classifies explicit unrelated standalone tasks (presence check, global OS/window/audio/timer commands,
         // weather/currency/time/web queries, standalone app launches) that should interrupt as a new task rather than steering.
         internal static bool IsExplicitStandaloneNewTask(string heard)
@@ -3152,6 +3405,13 @@ namespace DeskDiveTray
 
             string norm = NormalizePhrase(working);
             if (norm.Length == 0) return false;
+
+            // v15: Conditional sentences ("если ...", "в случае если ...", "на крайний случай ...",
+            // "в крайнем случае ...") and mid-task status/queue hints are NEVER standalone new tasks.
+            if (StartsWithConditionalSentence(norm) || IsConditionalOrStatusSteeringHint(working))
+            {
+                return false;
+            }
 
             // Continuation, dictation, or referential follow-ups ("а открой ещё тут...", "то, что...", "в этот чат...")
             // are NEVER standalone new tasks.
