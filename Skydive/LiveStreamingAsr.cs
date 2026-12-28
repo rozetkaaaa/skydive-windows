@@ -39,6 +39,8 @@ namespace DeskDiveTray
         internal const int AutoEndSilenceMs = 1750;                          // Safety fallback > WaveInRecorder 1600ms long-dictation dialog tail (never preempts SpeechEnded)
         private const int AutoEndSilenceBytes = BytesPerMs * AutoEndSilenceMs;
         private const ulong ActivePartialSpeechWindowMs = 1400UL;
+        private const ulong ActiveServerActivityWindowMs = 8000UL;
+        private const int UnackedConfirmedTurnsStallThreshold = 3;
         private const ulong GoAwayMaxDrainMs = 8000UL;
         internal const long StaleTurnLatencyThresholdMs = 6000L;
         internal const int StaleTurnConsecutiveThreshold = 2;
@@ -144,6 +146,9 @@ namespace DeskDiveTray
         private string _turnLangCode = string.Empty;
         private bool _turnFinalEmitted = false;
         private bool _serverVadActive = false;
+        private bool _sawServerActivityInCurrentUtterance = false;
+        private ulong _lastServerActivityStartTickMs = 0UL;
+        private int _consecutiveUnackedConfirmedTurns = 0;
         private ulong _speechStartTickMs = 0UL;
         private ulong _speechEndTickMs = 0UL;
         private ulong _lastInterimTickMs = 0UL;
@@ -193,6 +198,34 @@ namespace DeskDiveTray
                     }
                     ulong now = NativeMethods.GetTickCount64();
                     return now >= _lastInterimTickMs && (now - _lastInterimTickMs) <= ActivePartialSpeechWindowMs;
+                }
+            }
+        }
+
+        // RC-7: True when the live ASR server acknowledged speech in the current utterance
+        // (via ACTIVITY_START or interim transcript) and the utterance has not ended/reset yet.
+        public bool HasServerActivityStartForCurrentUtterance
+        {
+            get
+            {
+                if (_disposed || !_isEnabled) return false;
+                lock (_turnLock)
+                {
+                    if (!_sawServerActivityInCurrentUtterance)
+                    {
+                        return false;
+                    }
+                    if (_serverVadActive)
+                    {
+                        return true;
+                    }
+                    if (_lastServerActivityStartTickMs == 0UL)
+                    {
+                        return false;
+                    }
+                    ulong now = NativeMethods.GetTickCount64();
+                    return now >= _lastServerActivityStartTickMs &&
+                           (now - _lastServerActivityStartTickMs) <= ActiveServerActivityWindowMs;
                 }
             }
         }
@@ -427,6 +460,8 @@ namespace DeskDiveTray
                     _lastEmittedInterim = string.Empty;
                     _turnLangCode = string.Empty;
                     _turnFinalEmitted = false;
+                    _sawServerActivityInCurrentUtterance = false;
+                    _lastServerActivityStartTickMs = 0UL;
                     _speechStartTickMs = nowTick;
                     _speechEndTickMs = 0UL;
                     _lastInterimTickMs = 0UL;
@@ -481,6 +516,42 @@ namespace DeskDiveTray
             }
         }
 
+        // RC-7: Clear pending post-speech timers when local WaveInRecorder (MIC_SILENT_CANCEL)
+        // or Silero VAD (LOCAL_VAD_DROP) drops a noise burst, preventing spurious 8s WS teardown.
+        internal void NotifyLocalUtteranceDroppedAsNoise()
+        {
+            if (_disposed) return;
+            bool isStreamingNow = false;
+            lock (_audioLock)
+            {
+                isStreamingNow = _speechActive;
+            }
+            if (isStreamingNow) return;
+
+            lock (_turnLock)
+            {
+                if (!_sawServerActivityInCurrentUtterance && !_serverVadActive)
+                {
+                    _speechStartTickMs = 0UL;
+                    _speechEndTickMs = 0UL;
+                }
+            }
+        }
+
+        // RC-7: Track consecutive Silero/ASR-confirmed real human utterances that fell back to WAV
+        // with zero live server acknowledgement so a truly hung WS still recovers cleanly.
+        internal void NotifyConfirmedHumanUtteranceFallback()
+        {
+            if (_disposed || !_isEnabled || !_isConnected) return;
+            lock (_turnLock)
+            {
+                if (!_sawServerActivityInCurrentUtterance)
+                {
+                    _consecutiveUnackedConfirmedTurns++;
+                }
+            }
+        }
+
         public void ResetTurn()
         {
             lock (_audioLock)
@@ -501,6 +572,9 @@ namespace DeskDiveTray
                 _turnLangCode = string.Empty;
                 _turnFinalEmitted = false;
                 _serverVadActive = false;
+                _sawServerActivityInCurrentUtterance = false;
+                _lastServerActivityStartTickMs = 0UL;
+                _consecutiveUnackedConfirmedTurns = 0;
                 _speechStartTickMs = 0UL;
                 _speechEndTickMs = 0UL;
                 _lastInterimTickMs = 0UL;
@@ -1552,6 +1626,8 @@ namespace DeskDiveTray
                                 _lastEmittedInterim = string.Empty;
                                 _lastInterimTickMs = 0UL;
                                 _serverVadActive = false;
+                                _sawServerActivityInCurrentUtterance = false;
+                                _lastServerActivityStartTickMs = 0UL;
                                 _turnLangCode = string.Empty;
                                 _turnFinalEmitted = false;
                                 _speechStartTickMs = 0UL;
@@ -1618,6 +1694,9 @@ namespace DeskDiveTray
                         lock (_turnLock)
                         {
                             _serverVadActive = true;
+                            _sawServerActivityInCurrentUtterance = true;
+                            _lastServerActivityStartTickMs = nowTick;
+                            _consecutiveUnackedConfirmedTurns = 0;
                             _lastActivityTickMs = nowTick;
                         }
                         RaiseServerVoiceActivityChanged(true);
@@ -1627,6 +1706,10 @@ namespace DeskDiveTray
                         lock (_turnLock)
                         {
                             _serverVadActive = false;
+                            if (_sawServerActivityInCurrentUtterance)
+                            {
+                                _lastServerActivityStartTickMs = nowTick;
+                            }
                             _lastActivityTickMs = nowTick;
                         }
                         RaiseServerVoiceActivityChanged(false);
@@ -1654,6 +1737,9 @@ namespace DeskDiveTray
                             {
                                 _lastInterimText = combinedInterim;
                                 _lastInterimTickMs = nowTick;
+                                _sawServerActivityInCurrentUtterance = true;
+                                _lastServerActivityStartTickMs = nowTick;
+                                _consecutiveUnackedConfirmedTurns = 0;
                                 _lastActivityTickMs = nowTick;
                                 if (!string.Equals(combinedInterim, _lastEmittedInterim, StringComparison.Ordinal))
                                 {
@@ -1666,6 +1752,9 @@ namespace DeskDiveTray
                         {
                             _lastInterimText = interimText;
                             _lastInterimTickMs = nowTick;
+                            _sawServerActivityInCurrentUtterance = true;
+                            _lastServerActivityStartTickMs = nowTick;
+                            _consecutiveUnackedConfirmedTurns = 0;
                             _lastActivityTickMs = nowTick;
                             if (!string.Equals(interimText, _lastEmittedInterim, StringComparison.Ordinal))
                             {
@@ -1701,6 +1790,9 @@ namespace DeskDiveTray
                             _lastInterimTickMs = 0UL;
                             _lastActivityTickMs = nowTick;
                             _serverVadActive = false;
+                            _sawServerActivityInCurrentUtterance = false;
+                            _lastServerActivityStartTickMs = 0UL;
+                            _consecutiveUnackedConfirmedTurns = 0;
                             if (turnDone)
                             {
                                 _turnLangCode = string.Empty;
@@ -1738,6 +1830,9 @@ namespace DeskDiveTray
                             _lastInterimTickMs = 0UL;
                             _lastActivityTickMs = nowTick;
                             _serverVadActive = false;
+                            _sawServerActivityInCurrentUtterance = false;
+                            _lastServerActivityStartTickMs = 0UL;
+                            _consecutiveUnackedConfirmedTurns = 0;
                             _turnLangCode = string.Empty;
                             _turnFinalEmitted = false;
                             _speechStartTickMs = 0UL;
@@ -1843,6 +1938,9 @@ namespace DeskDiveTray
                 _lastEmittedInterim = string.Empty;
                 _lastInterimTickMs = 0UL;
                 _serverVadActive = false;
+                _sawServerActivityInCurrentUtterance = false;
+                _lastServerActivityStartTickMs = 0UL;
+                _consecutiveUnackedConfirmedTurns = 0;
                 _turnLangCode = string.Empty;
                 _turnFinalEmitted = false;
                 _speechStartTickMs = 0UL;
@@ -1867,6 +1965,25 @@ namespace DeskDiveTray
             return false;
         }
 
+        // RC-7: Suppress LIVE_ASR_STALE_REFRESH teardown on 0-frame noise bursts after audioStreamEnd
+        // when the server never emitted ACTIVITY_START or interim text (unless >=3 confirmed human
+        // utterances also received zero live server output).
+        internal static bool ShouldTriggerPostSpeechStallRefresh(
+            bool sawServerActivityOrInterim,
+            ulong postSpeechStallMs,
+            int consecutiveUnackedConfirmedTurns)
+        {
+            if (postSpeechStallMs <= StalePostSpeechStallMs)
+            {
+                return false;
+            }
+            if (sawServerActivityOrInterim)
+            {
+                return true;
+            }
+            return consecutiveUnackedConfirmedTurns >= UnackedConfirmedTurnsStallThreshold;
+        }
+
         private bool TryGetPostSpeechStallMs(ulong nowTickMs, out ulong stallMs)
         {
             stallMs = 0UL;
@@ -1885,7 +2002,19 @@ namespace DeskDiveTray
                 }
                 if (nowTickMs >= _speechEndTickMs)
                 {
-                    stallMs = nowTickMs - _speechEndTickMs;
+                    ulong elapsed = nowTickMs - _speechEndTickMs;
+                    if (!_sawServerActivityInCurrentUtterance &&
+                        _consecutiveUnackedConfirmedTurns < UnackedConfirmedTurnsStallThreshold)
+                    {
+                        if (elapsed > StalePostSpeechStallMs)
+                        {
+                            // Cleanly expire silent 0-frame noise turn without tearing down healthy WS
+                            _speechStartTickMs = 0UL;
+                            _speechEndTickMs = 0UL;
+                        }
+                        return false;
+                    }
+                    stallMs = elapsed;
                     return true;
                 }
             }
@@ -1901,13 +2030,20 @@ namespace DeskDiveTray
                     return true;
                 }
             }
+            ulong nowTick = NativeMethods.GetTickCount64();
             lock (_turnLock)
             {
                 if (_turnModelText.Length > 0 ||
                     _lastInterimText.Length > 0 ||
-                    _speechStartTickMs > 0UL ||
-                    _speechEndTickMs > 0UL ||
                     _serverVadActive)
+                {
+                    return true;
+                }
+                if (_sawServerActivityInCurrentUtterance && (_speechStartTickMs > 0UL || _speechEndTickMs > 0UL))
+                {
+                    return true;
+                }
+                if (_speechEndTickMs > 0UL && nowTick >= _speechEndTickMs && (nowTick - _speechEndTickMs) < 1500UL)
                 {
                     return true;
                 }

@@ -32,7 +32,7 @@ namespace DeskDiveTray
     // - Proxy-aware ServicePoint tuning (direct + DefaultWebProxy, MaxIdle=40s, Lease=75s, ConnectionLimit=16)
     // - Zero-overshoot APM HTTP pipeline (BeginGetRequestStream/BeginWrite/BeginGetResponse/BeginRead + async Abort)
     // - Dedicated STT primary: gemini-transcribe-1 -> gemini-3.5-transcribe -> gemini-3.5-flash-lite fallback
-    // - Verified 3.5-flash-lite agent router (MINIMAL/LOW/MEDIUM/HIGH thinking, 2048 tokens on HIGH) -> flash-lite-latest -> 3.1-flash-lite
+    // - v13 agent router: gemini-3-flash-preview primary (MINIMAL/LOW/MEDIUM) -> 3.1-flash-lite / 3.5-flash-lite + 0ms CLI circuit bypass
     // - Anti-hallucination ASR: noisy-room normalization, ambient-noise & rate filters, deterministic active-dialog classification
     // - Idle-only PreWarm with exponential backoff, 4096B 429 Retry-After/RPD parser, 60s rolling RPM governor (10 bg / 5 interactive)
     // - Flat + legacy untrusted delimiter compaction in PruneOldTurnContext (<UNTRUSTED_DATA_ & [[BEGIN_UNTRUSTED_DATA )
@@ -808,25 +808,26 @@ namespace DeskDiveTray
             "gemini-3.5-flash-lite"
         };
 
-        // v9 Agent chains: gemini-3.5-flash-lite PRIMARY (MINIMAL/LOW/MEDIUM/HIGH) -> gemini-flash-lite-latest -> gemini-3.1-flash-lite (last resort)
+        // v13 Agent chains: gemini-3-flash-preview PRIMARY (LOW/MINIMAL/MEDIUM) -> gemini-3.1-flash-lite / gemini-3.5-flash-lite
         private static readonly ModelSpec[] SmartFastChain = new ModelSpec[]
         {
-            new ModelSpec("gemini-3.5-flash-lite", "LOW", LiteSmartFastTimeoutMs, LiteMaxOutputTokens, LiteAgentHedgeMsLow),
-            new ModelSpec("gemini-flash-lite-latest", "LOW", LiteSmartFastTimeoutMs, LiteMaxOutputTokens, 0),
-            new ModelSpec("gemini-3.1-flash-lite", "LOW", LiteSmartFastTimeoutMs, LiteMaxOutputTokens, 0)
+            new ModelSpec("gemini-3-flash-preview", "LOW", 8500, 1536, 4000),
+            new ModelSpec("gemini-3.1-flash-lite", "LOW", 6500, 1024, 3200),
+            new ModelSpec("gemini-3.5-flash-lite", "LOW", 6500, 1024, 0)
         };
 
         private static readonly ModelSpec[] TurboLiteChain = new ModelSpec[]
         {
-            new ModelSpec("gemini-3.5-flash-lite", "MINIMAL", LiteSmartFastTimeoutMs, LiteMaxOutputTokens, LiteAgentHedgeMsMinimal),
-            new ModelSpec("gemini-flash-lite-latest", "LOW", LiteSmartFastTimeoutMs, LiteMaxOutputTokens, 0)
+            new ModelSpec("gemini-3-flash-preview", "MINIMAL", 7000, 1024, 3200),
+            new ModelSpec("gemini-3.1-flash-lite", "MINIMAL", 6000, 1024, 0),
+            new ModelSpec("gemini-3.5-flash-lite", "MINIMAL", 6000, 1024, 0)
         };
 
         private static readonly ModelSpec[] DeepSmartChain = new ModelSpec[]
         {
-            new ModelSpec("gemini-3.5-flash-lite", "HIGH", DeepFlashTimeoutMs, HighThinkingMaxOutputTokens, 0),
-            new ModelSpec("gemini-flash-lite-latest", "MEDIUM", DeepFlashTimeoutMs, MediumThinkingMaxOutputTokens, 0),
-            new ModelSpec("gemini-3.1-flash-lite", "LOW", LiteDeepFallbackTimeoutMs, LiteMaxOutputTokens, 0)
+            new ModelSpec("gemini-3-flash-preview", "MEDIUM", 14000, 2048, 6500),
+            new ModelSpec("gemini-3.5-flash-lite", "MEDIUM", 10000, 1536, 0),
+            new ModelSpec("gemini-3.1-flash-lite", "LOW", 8000, 1024, 0)
         };
 
         private static readonly string[] VerboseContextMarkers = new string[]
@@ -843,6 +844,7 @@ namespace DeskDiveTray
         };
 
         private static readonly object _preWarmLock = new object();
+        internal static bool SuppressLegacyApiKeyLoadForTest { get; set; }
         private static int _freshConnSeq;
         private static int _preWarmActiveWorkers;
         private static ulong _lastPreWarmStartTick;
@@ -879,10 +881,13 @@ namespace DeskDiveTray
         private ulong _hedgeDisabledUntilMs;
         private ulong _cliProbeCacheTick;
         private bool _cliProbeCacheAnyLoggedIn;
+        private bool _cliProbeCacheClaudeEligible;
+        private bool _cliProbeCacheCodexEligible;
         private volatile int _activeTierValue = (int)ModelTier.SmartFast;
-        private volatile bool _enableLiveBrainWs = true;
+        private volatile bool _enableLiveBrainWs = false;
         private volatile UserSettings _activeSettings;
         private volatile string _lastExecutedThinkingLevel = string.Empty;
+        private volatile string _lastServedModel = string.Empty;
         private int _disposed;
         private string _apiKey;
 
@@ -906,6 +911,11 @@ namespace DeskDiveTray
         public string LastExecutedThinkingLevel
         {
             get { return _lastExecutedThinkingLevel ?? string.Empty; }
+        }
+
+        public string LastServedModel
+        {
+            get { return _lastServedModel ?? string.Empty; }
         }
 
         public bool HasApiKey
@@ -968,7 +978,10 @@ namespace DeskDiveTray
             {
                 _cliProbeCacheTick = 0UL;
                 _cliProbeCacheAnyLoggedIn = false;
+                _cliProbeCacheClaudeEligible = false;
+                _cliProbeCacheCodexEligible = false;
             }
+            _lastServedModel = string.Empty;
             TrayLogger.Log("GEMINI_QUOTA_COOLDOWNS_CLEARED");
         }
 
@@ -993,7 +1006,7 @@ namespace DeskDiveTray
                     {
                         try
                         {
-                            string badge = ProviderRouter.GetActiveBrainBadgeText(settings);
+                            string badge = ProviderRouter.GetEffectiveActiveBrainBadgeText(settings, _lastServedModel);
                             if (!string.IsNullOrWhiteSpace(badge))
                             {
                                 return badge;
@@ -1005,11 +1018,11 @@ namespace DeskDiveTray
                 switch (ActiveTier)
                 {
                     case ModelTier.TurboLite:
-                        return "Gemini 3.5 Flash-Lite (Turbo)";
+                        return "Gemini 3 Flash (Turbo)";
                     case ModelTier.DeepSmart:
-                        return "Gemini 3.5 Flash-Lite (Deep)";
+                        return "Gemini 3 Flash (Deep)";
                     default:
-                        return "Gemini 3.5 Flash-Lite";
+                        return "Gemini 3 Flash";
                 }
             }
         }
@@ -2796,6 +2809,11 @@ namespace DeskDiveTray
 
         public static string LoadApiKey()
         {
+            if (SuppressLegacyApiKeyLoadForTest)
+            {
+                return null;
+            }
+
             // 1. Environment variable
             try
             {
@@ -2994,73 +3012,102 @@ namespace DeskDiveTray
             AiWorkload workload = SelectAiWorkload(forceDeepSmart, contents, tools);
             bool explicitNonGemini = IsExplicitNonGeminiStrategy(strategy);
             bool alreadyTriedNonGeminiRouter = false;
+            bool skipExplicitRouterInCore = false;
             int routerTimeoutMs = forceDeepSmart ? 25000 : 16000;
             int priorRouterStatus = 0;
             string priorRouterErr = string.Empty;
 
-            // 1a. Explicit non-Gemini strategy -> route via ProviderRouter FIRST
+            // 1a. Explicit non-Gemini strategy -> 0ms CLI circuit bypass to Gemini ONLY when tripped AND Gemini is the
+            //     top healthy fallback key (S2-1); do NOT set alreadyTriedNonGeminiRouter=true on bypass or
+            //     deferredToFastGemini so Step 3 rescues cleanly via non-Gemini keys or peer CLI if Gemini fails!
             if (explicitNonGemini)
             {
-                _liveBrain.ResetSession();
-                alreadyTriedNonGeminiRouter = true;
-
-                string routerModel;
-                long routerMs;
-                int routerStatus;
-                string routerErr;
-                Dictionary<string, object> routerResp = TryProviderRouterTurnSafe(
-                    settings,
-                    systemPrompt,
-                    contents,
-                    tools,
-                    workload,
-                    false,
-                    routerTimeoutMs,
-                    cancel,
-                    out routerModel,
-                    out routerMs,
-                    out routerStatus,
-                    out routerErr);
-
-                if (routerResp != null)
+                string cbReason;
+                string cbNotice;
+                int cbRemainingSec;
+                bool tripped = IsCliBridgeCircuitOnCooldownSafe(strategy, out cbReason, out cbNotice, out cbRemainingSec);
+                if (tripped && IsGeminiTopHealthyFallbackKeySafe())
                 {
-                    totalSw.Stop();
-                    usedModel = routerModel;
-                    elapsedMs = totalSw.ElapsedMilliseconds;
-                    httpStatus = 200;
-                    errorDetail = string.Empty;
-                    _lastExecutedThinkingLevel = "provider_router";
-                    Interlocked.Exchange(ref _lastSuccessfulApiTick, (long)NativeMethods.GetTickCount64());
+                    skipExplicitRouterInCore = true;
+                    priorRouterErr = "cli_circuit_bypass:" + (cbReason ?? "cooldown");
                     TrayLogger.Log(string.Format(
                         CultureInfo.InvariantCulture,
-                        "PROVIDER_ROUTER OK step={0} strategy={1} workload={2} model={3} think=provider_router {4}ms",
+                        "PROVIDER_ROUTER CIRCUIT_BYPASS step={0} strategy={1} reason={2} rem_sec={3} target=gemini",
                         stepNumber,
                         strategy,
-                        workload,
-                        routerModel ?? strategy,
-                        routerMs));
-                    return routerResp;
+                        cbReason ?? "cooldown",
+                        cbRemainingSec));
                 }
-
-                if (cancel.IsCancellationRequested)
+                else
                 {
-                    totalSw.Stop();
-                    elapsedMs = totalSw.ElapsedMilliseconds;
-                    httpStatus = 0;
-                    errorDetail = "cancelled";
-                    return null;
-                }
+                    _liveBrain.ResetSession();
+                    skipExplicitRouterInCore = true;
 
-                priorRouterStatus = routerStatus;
-                priorRouterErr = routerErr;
-                TrayLogger.Log(string.Format(
-                    CultureInfo.InvariantCulture,
-                    "PROVIDER_ROUTER FALLBACK_GEMINI step={0} strategy={1} http={2} {3}ms err={4}",
-                    stepNumber,
-                    strategy,
-                    routerStatus,
-                    routerMs,
-                    SanitizeForLog(routerErr, null)));
+                    string routerModel;
+                    long routerMs;
+                    int routerStatus;
+                    string routerErr;
+                    bool deferredToFastGemini;
+                    Dictionary<string, object> routerResp = TryProviderRouterTurnSafe(
+                        settings,
+                        systemPrompt,
+                        contents,
+                        tools,
+                        workload,
+                        false,
+                        routerTimeoutMs,
+                        true,
+                        cancel,
+                        out routerModel,
+                        out routerMs,
+                        out routerStatus,
+                        out routerErr,
+                        out deferredToFastGemini);
+
+                    alreadyTriedNonGeminiRouter = !deferredToFastGemini;
+
+                    if (routerResp != null)
+                    {
+                        totalSw.Stop();
+                        usedModel = routerModel;
+                        _lastServedModel = routerModel ?? strategy;
+                        elapsedMs = totalSw.ElapsedMilliseconds;
+                        httpStatus = 200;
+                        errorDetail = string.Empty;
+                        _lastExecutedThinkingLevel = "provider_router";
+                        Interlocked.Exchange(ref _lastSuccessfulApiTick, (long)NativeMethods.GetTickCount64());
+                        TrayLogger.Log(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "PROVIDER_ROUTER OK step={0} strategy={1} workload={2} model={3} think=provider_router {4}ms",
+                            stepNumber,
+                            strategy,
+                            workload,
+                            routerModel ?? strategy,
+                            routerMs));
+                        return routerResp;
+                    }
+
+                    if (cancel.IsCancellationRequested)
+                    {
+                        totalSw.Stop();
+                        elapsedMs = totalSw.ElapsedMilliseconds;
+                        httpStatus = 0;
+                        errorDetail = "cancelled";
+                        return null;
+                    }
+
+                    priorRouterStatus = routerStatus;
+                    priorRouterErr = routerErr;
+                    TrayLogger.Log(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "PROVIDER_ROUTER FALLBACK_GEMINI step={0} strategy={1} http={2} {3}ms deferred={4} err={5}",
+                        stepNumber,
+                        strategy,
+                        routerStatus,
+                        routerMs,
+                        deferredToFastGemini ? "1" : "0",
+                        SanitizeForLog(routerErr, null)));
+                }
             }
             // 1b. Auto strategy + DeepVisionGround when stronger non-free provider is configured -> ProviderRouter FIRST
             else if (string.Equals(strategy, "auto", StringComparison.OrdinalIgnoreCase) && forceDeepSmart)
@@ -3070,12 +3117,12 @@ namespace DeskDiveTray
                 if (HasStrongerNonFreeProviderConfigured(settings, out hasPaidGemini, out hasNonGeminiOrCli))
                 {
                     _liveBrain.ResetSession();
-                    alreadyTriedNonGeminiRouter = hasNonGeminiOrCli;
 
                     string routerModel;
                     long routerMs;
                     int routerStatus;
                     string routerErr;
+                    bool deferredToFastGemini;
                     Dictionary<string, object> routerResp = TryProviderRouterTurnSafe(
                         settings,
                         systemPrompt,
@@ -3084,16 +3131,21 @@ namespace DeskDiveTray
                         AiWorkload.DeepVisionGround,
                         hasPaidGemini,
                         25000,
+                        true,
                         cancel,
                         out routerModel,
                         out routerMs,
                         out routerStatus,
-                        out routerErr);
+                        out routerErr,
+                        out deferredToFastGemini);
+
+                    alreadyTriedNonGeminiRouter = hasNonGeminiOrCli && !deferredToFastGemini;
 
                     if (routerResp != null)
                     {
                         totalSw.Stop();
                         usedModel = routerModel;
+                        _lastServedModel = routerModel ?? "provider";
                         elapsedMs = totalSw.ElapsedMilliseconds;
                         httpStatus = 200;
                         errorDetail = string.Empty;
@@ -3155,6 +3207,7 @@ namespace DeskDiveTray
                     {
                         totalSw.Stop();
                         usedModel = liveModel;
+                        _lastServedModel = liveModel ?? "live";
                         elapsedMs = totalSw.ElapsedMilliseconds;
                         httpStatus = 200;
                         errorDetail = string.Empty;
@@ -3204,6 +3257,7 @@ namespace DeskDiveTray
                     maxTokensOverride,
                     0.0,
                     null,
+                    skipExplicitRouterInCore || alreadyTriedNonGeminiRouter,
                     cancel,
                     out usedModel,
                     out restMs,
@@ -3225,12 +3279,14 @@ namespace DeskDiveTray
             }
 
             // 3. Automatic cross-provider failover when all Gemini keys exhaust RPD/fail or no Gemini key exists
+            //    S2-1: allowFastGeminiDefer=false so Step 3 rescues cleanly via non-Gemini keys or peer CLI (codex_cli)!
             if (!alreadyTriedNonGeminiRouter && !cancel.IsCancellationRequested)
             {
                 string fbModel;
                 long fbMs;
                 int fbStatus;
                 string fbErr;
+                bool ignoredDeferred;
                 Dictionary<string, object> fbResp = TryProviderRouterTurnSafe(
                     settings,
                     systemPrompt,
@@ -3239,16 +3295,19 @@ namespace DeskDiveTray
                     workload,
                     false,
                     routerTimeoutMs,
+                    false,
                     cancel,
                     out fbModel,
                     out fbMs,
                     out fbStatus,
-                    out fbErr);
+                    out fbErr,
+                    out ignoredDeferred);
 
                 if (fbResp != null)
                 {
                     totalSw.Stop();
                     usedModel = fbModel;
+                    _lastServedModel = fbModel ?? "provider";
                     elapsedMs = totalSw.ElapsedMilliseconds;
                     httpStatus = 200;
                     errorDetail = string.Empty;
@@ -3309,6 +3368,7 @@ namespace DeskDiveTray
                 0,
                 temperatureOverride,
                 preferredStickyModel,
+                false,
                 cancel,
                 out usedModel,
                 out elapsedMs,
@@ -3325,6 +3385,7 @@ namespace DeskDiveTray
             int maxTokensOverride,
             double temperatureOverride,
             string preferredStickyModel,
+            bool skipExplicitProviderRouter,
             CancellationToken cancel,
             out string usedModel,
             out long elapsedMs,
@@ -3346,58 +3407,109 @@ namespace DeskDiveTray
                 return null;
             }
 
-            // v11.1: Respect explicit non-Gemini strategy (e.g. claude_cli / codex_cli / anthropic / openai)
-            // even on direct GenerateContent calls (temp recovery retry, read_screen_text summary, etc.).
+            // v11.1 / v13: Respect explicit non-Gemini strategy (e.g. claude_cli / codex_cli / anthropic / openai)
+            // on direct GenerateContent calls, UNLESS caller already attempted/bypassed explicit router in this step
+            // (eliminates v12 double-retry bug) OR the explicit CLI bridge is on circuit cooldown AND Gemini is the
+            // top healthy fallback key (S2-1 0ms bypass).
             UserSettings activeSettings = _activeSettings;
             string activeStrategy = GetNormalizedProviderStrategy(activeSettings);
-            if (IsExplicitNonGeminiStrategy(activeStrategy))
+            int directRouterFallbackStatus = 0;
+            string directRouterFallbackErr = string.Empty;
+            bool directBypassedOrDeferred = false;
+            if (!skipExplicitProviderRouter && IsExplicitNonGeminiStrategy(activeStrategy))
             {
-                AiWorkload directWorkload = SelectAiWorkload(preferDeepModel, contents, tools);
-                int directRouterTimeout = preferDeepModel ? 25000 : 18000;
-                string directRouterModel;
-                long directRouterMs;
-                int directRouterStatus;
-                string directRouterErr;
-                Dictionary<string, object> directResp = TryProviderRouterTurnSafe(
-                    activeSettings,
-                    systemPrompt,
-                    contents,
-                    tools,
-                    directWorkload,
-                    false,
-                    directRouterTimeout,
-                    cancel,
-                    out directRouterModel,
-                    out directRouterMs,
-                    out directRouterStatus,
-                    out directRouterErr);
-                if (directResp != null)
+                string cbReason;
+                string cbNotice;
+                int cbRemainingSec;
+                bool tripped = IsCliBridgeCircuitOnCooldownSafe(activeStrategy, out cbReason, out cbNotice, out cbRemainingSec);
+                bool bypassToGemini = tripped && IsGeminiTopHealthyFallbackKeySafe();
+                if (bypassToGemini)
                 {
-                    totalSw.Stop();
-                    usedModel = directRouterModel;
-                    elapsedMs = totalSw.ElapsedMilliseconds;
-                    statusCode = 200;
-                    errorText = string.Empty;
-                    _lastExecutedThinkingLevel = "provider_router";
-                    Interlocked.Exchange(ref _lastSuccessfulApiTick, (long)NativeMethods.GetTickCount64());
-                    return directResp;
+                    directBypassedOrDeferred = true;
+                    TrayLogger.Log(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "PROVIDER_ROUTER CIRCUIT_BYPASS direct strategy={0} reason={1} rem_sec={2} target=gemini",
+                        activeStrategy,
+                        cbReason ?? "cooldown",
+                        cbRemainingSec));
                 }
-                if (cancel.IsCancellationRequested)
+                else
                 {
-                    totalSw.Stop();
-                    elapsedMs = totalSw.ElapsedMilliseconds;
-                    statusCode = 0;
-                    errorText = "cancelled";
-                    return null;
+                    AiWorkload directWorkload = SelectAiWorkload(preferDeepModel, contents, tools);
+                    int directRouterTimeout = preferDeepModel ? 25000 : 18000;
+                    string directRouterModel;
+                    long directRouterMs;
+                    int directRouterStatus;
+                    string directRouterErr;
+                    bool directDeferred;
+                    Dictionary<string, object> directResp = TryProviderRouterTurnSafe(
+                        activeSettings,
+                        systemPrompt,
+                        contents,
+                        tools,
+                        directWorkload,
+                        false,
+                        directRouterTimeout,
+                        true,
+                        cancel,
+                        out directRouterModel,
+                        out directRouterMs,
+                        out directRouterStatus,
+                        out directRouterErr,
+                        out directDeferred);
+                    if (directResp != null)
+                    {
+                        totalSw.Stop();
+                        usedModel = directRouterModel;
+                        _lastServedModel = directRouterModel ?? activeStrategy;
+                        elapsedMs = totalSw.ElapsedMilliseconds;
+                        statusCode = 200;
+                        errorText = string.Empty;
+                        _lastExecutedThinkingLevel = "provider_router";
+                        Interlocked.Exchange(ref _lastSuccessfulApiTick, (long)NativeMethods.GetTickCount64());
+                        return directResp;
+                    }
+                    if (cancel.IsCancellationRequested)
+                    {
+                        totalSw.Stop();
+                        elapsedMs = totalSw.ElapsedMilliseconds;
+                        statusCode = 0;
+                        errorText = "cancelled";
+                        return null;
+                    }
+                    directBypassedOrDeferred = directDeferred;
+                    directRouterFallbackStatus = directRouterStatus;
+                    directRouterFallbackErr = directRouterErr;
                 }
             }
 
             string key = EnsureApiKey();
             if (string.IsNullOrEmpty(key))
             {
+                if (directBypassedOrDeferred && !cancel.IsCancellationRequested)
+                {
+                    Dictionary<string, object> rescueResp = TryDirectCoreRescueAfterGeminiFail(
+                        activeSettings,
+                        activeStrategy,
+                        systemPrompt,
+                        contents,
+                        tools,
+                        preferDeepModel,
+                        cancel,
+                        out usedModel,
+                        out statusCode,
+                        out errorText);
+                    if (rescueResp != null)
+                    {
+                        totalSw.Stop();
+                        elapsedMs = totalSw.ElapsedMilliseconds;
+                        return rescueResp;
+                    }
+                }
                 totalSw.Stop();
                 elapsedMs = totalSw.ElapsedMilliseconds;
-                errorText = "missing_api_key";
+                if (directRouterFallbackStatus > 0) statusCode = directRouterFallbackStatus;
+                errorText = !string.IsNullOrEmpty(directRouterFallbackErr) ? directRouterFallbackErr : "missing_api_key";
                 return null;
             }
 
@@ -3410,11 +3522,31 @@ namespace DeskDiveTray
             ModelSpec[] orderedSpecs = GetOrderedModelChain(preferDeepModel, preferredStickyModel);
             if (orderedSpecs.Length == 0)
             {
+                TrayLogger.Log("API SKIP_ALL_RPD_COOLDOWN tier=" + ActiveTier + " deep=" + preferDeepModel);
+                if (directBypassedOrDeferred && !cancel.IsCancellationRequested)
+                {
+                    Dictionary<string, object> rescueResp = TryDirectCoreRescueAfterGeminiFail(
+                        activeSettings,
+                        activeStrategy,
+                        systemPrompt,
+                        contents,
+                        tools,
+                        preferDeepModel,
+                        cancel,
+                        out usedModel,
+                        out statusCode,
+                        out errorText);
+                    if (rescueResp != null)
+                    {
+                        totalSw.Stop();
+                        elapsedMs = totalSw.ElapsedMilliseconds;
+                        return rescueResp;
+                    }
+                }
                 totalSw.Stop();
                 elapsedMs = totalSw.ElapsedMilliseconds;
                 statusCode = 429;
                 errorText = "http_429_rpd_exhausted | all_models_in_rpd_cooldown";
-                TrayLogger.Log("API SKIP_ALL_RPD_COOLDOWN tier=" + ActiveTier + " deep=" + preferDeepModel);
                 return null;
             }
             bool hasModelTurns = HasAnyModelTurn(contents);
@@ -3511,14 +3643,21 @@ namespace DeskDiveTray
                     continue;
                 }
 
+                List<GeminiKeyCandidate> secondaryKeys = (idx + 1 < orderedSpecs.Length)
+                    ? ResolveHealthyGeminiKeysForModel(orderedSpecs[idx + 1].Model, key)
+                    : null;
+
                 bool canHedgePair =
                     primaryKeys.Count == 1 &&
                     effectiveHedgeMs > 0 &&
                     !IsHedgeCircuitBreakerActive() &&
                     (idx + 1 < orderedSpecs.Length) &&
+                    (IsLiteModel(primary.Model) || IsFlashPreviewModel(primary.Model)) &&
                     IsLiteModel(orderedSpecs[idx + 1].Model) &&
                     !IsModelCooledDown(orderedSpecs[idx + 1].Model) &&
-                    ResolveHealthyGeminiKeysForModel(orderedSpecs[idx + 1].Model, key).Count <= 1;
+                    secondaryKeys != null &&
+                    secondaryKeys.Count == 1 &&
+                    string.Equals(secondaryKeys[0].ApiKey, primaryKeys[0].ApiKey, StringComparison.Ordinal);
 
                 if (canHedgePair)
                 {
@@ -3539,6 +3678,7 @@ namespace DeskDiveTray
                     {
                         totalSw.Stop();
                         usedModel = winner.Model;
+                        _lastServedModel = winner.Model ?? string.Empty;
                         elapsedMs = totalSw.ElapsedMilliseconds;
                         statusCode = winner.StatusCode;
                         errorText = string.Empty;
@@ -3563,6 +3703,7 @@ namespace DeskDiveTray
                     {
                         totalSw.Stop();
                         usedModel = single.Model;
+                        _lastServedModel = single.Model ?? string.Empty;
                         elapsedMs = totalSw.ElapsedMilliseconds;
                         statusCode = single.StatusCode;
                         errorText = string.Empty;
@@ -3574,6 +3715,27 @@ namespace DeskDiveTray
 
                     bestFailure = SelectHigherPriorityFailure(bestFailure, single);
                     idx += 1;
+                }
+            }
+
+            if (directBypassedOrDeferred && !cancel.IsCancellationRequested)
+            {
+                Dictionary<string, object> rescueResp = TryDirectCoreRescueAfterGeminiFail(
+                    activeSettings,
+                    activeStrategy,
+                    systemPrompt,
+                    contents,
+                    tools,
+                    preferDeepModel,
+                    cancel,
+                    out usedModel,
+                    out statusCode,
+                    out errorText);
+                if (rescueResp != null)
+                {
+                    totalSw.Stop();
+                    elapsedMs = totalSw.ElapsedMilliseconds;
+                    return rescueResp;
                 }
             }
 
@@ -3598,6 +3760,56 @@ namespace DeskDiveTray
                 {
                     errorText = cleanErr;
                 }
+            }
+            return null;
+        }
+
+        private Dictionary<string, object> TryDirectCoreRescueAfterGeminiFail(
+            UserSettings activeSettings,
+            string activeStrategy,
+            string systemPrompt,
+            List<object> contents,
+            List<object> tools,
+            bool preferDeepModel,
+            CancellationToken cancel,
+            out string usedModel,
+            out int statusCode,
+            out string errorText)
+        {
+            usedModel = null;
+            statusCode = 0;
+            errorText = string.Empty;
+            AiWorkload rescueWorkload = SelectAiWorkload(preferDeepModel, contents, tools);
+            int rescueTimeout = preferDeepModel ? 25000 : 18000;
+            string rescueModel;
+            long rescueMs;
+            int rescueStatus;
+            string rescueErr;
+            bool ignoredDeferred;
+            Dictionary<string, object> rescueResp = TryProviderRouterTurnSafe(
+                activeSettings,
+                systemPrompt,
+                contents,
+                tools,
+                rescueWorkload,
+                false,
+                rescueTimeout,
+                false,
+                cancel,
+                out rescueModel,
+                out rescueMs,
+                out rescueStatus,
+                out rescueErr,
+                out ignoredDeferred);
+            if (rescueResp != null)
+            {
+                usedModel = rescueModel;
+                _lastServedModel = rescueModel ?? activeStrategy;
+                statusCode = 200;
+                errorText = string.Empty;
+                _lastExecutedThinkingLevel = "provider_router";
+                Interlocked.Exchange(ref _lastSuccessfulApiTick, (long)NativeMethods.GetTickCount64());
+                return rescueResp;
             }
             return null;
         }
@@ -5355,6 +5567,12 @@ namespace DeskDiveTray
                    model.IndexOf("lite", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
+        private static bool IsFlashPreviewModel(string model)
+        {
+            return !string.IsNullOrEmpty(model) &&
+                   model.IndexOf("gemini-3-flash-preview", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         private static bool IsTranscribeModel(string model)
         {
             return !string.IsNullOrEmpty(model) &&
@@ -5404,11 +5622,38 @@ namespace DeskDiveTray
                 return "LOW";
             }
 
+            // RC-6: Cap gemini-3.5-flash-lite to at most MEDIUM (NEVER HIGH — prevents 10s+ timeouts)
+            if (spec.Model.IndexOf("3.5-flash-lite", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                string.Equals(target, "HIGH", StringComparison.OrdinalIgnoreCase))
+            {
+                return "MEDIUM";
+            }
+
             // Cap fallback alias gemini-flash-lite-latest at MEDIUM when HIGH is requested
             if (spec.Model.IndexOf("flash-lite-latest", StringComparison.OrdinalIgnoreCase) >= 0 &&
                 string.Equals(target, "HIGH", StringComparison.OrdinalIgnoreCase))
             {
                 return "MEDIUM";
+            }
+
+            // RC-6: Cap gemini-3-flash-preview to MEDIUM max on DeepSmart and LOW max on SmartFast/TurboLite
+            if (IsFlashPreviewModel(spec.Model))
+            {
+                if (string.Equals(spec.ThinkingLevel, "MEDIUM", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (string.Equals(target, "HIGH", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return "MEDIUM";
+                    }
+                }
+                else
+                {
+                    if (string.Equals(target, "MEDIUM", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(target, "HIGH", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return "LOW";
+                    }
+                }
             }
 
             return target;
@@ -5444,9 +5689,38 @@ namespace DeskDiveTray
 
         private static int GetEffectiveAgentHedgeMs(ModelSpec spec, string effectiveThinking)
         {
-            if (spec == null || spec.HedgeDelayMs <= 0 || !IsLiteModel(spec.Model))
+            if (spec == null || spec.HedgeDelayMs <= 0)
             {
                 return 0;
+            }
+            if (!IsLiteModel(spec.Model) && !IsFlashPreviewModel(spec.Model))
+            {
+                return 0;
+            }
+            if (string.IsNullOrEmpty(effectiveThinking) ||
+                string.Equals(effectiveThinking, spec.ThinkingLevel, StringComparison.OrdinalIgnoreCase))
+            {
+                return spec.HedgeDelayMs;
+            }
+            if (IsFlashPreviewModel(spec.Model))
+            {
+                if (string.Equals(effectiveThinking, "MINIMAL", StringComparison.OrdinalIgnoreCase))
+                {
+                    return 3200;
+                }
+                if (string.Equals(effectiveThinking, "LOW", StringComparison.OrdinalIgnoreCase))
+                {
+                    return 4000;
+                }
+                if (string.Equals(effectiveThinking, "MEDIUM", StringComparison.OrdinalIgnoreCase))
+                {
+                    return 6500;
+                }
+                if (string.Equals(effectiveThinking, "HIGH", StringComparison.OrdinalIgnoreCase))
+                {
+                    return 7500;
+                }
+                return spec.HedgeDelayMs;
             }
             if (string.Equals(effectiveThinking, "MINIMAL", StringComparison.OrdinalIgnoreCase))
             {
@@ -5460,7 +5734,7 @@ namespace DeskDiveTray
             {
                 return LiteAgentHedgeMsHigh;
             }
-            return LiteAgentHedgeMsLow;
+            return spec.HedgeDelayMs;
         }
 
         private static int GetErrorPriority(int statusCode)
@@ -5787,7 +6061,17 @@ namespace DeskDiveTray
             {
                 return "LOW";
             }
+            if (model.IndexOf("3.5-flash-lite", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                string.Equals(target, "HIGH", StringComparison.OrdinalIgnoreCase))
+            {
+                return "MEDIUM";
+            }
             if (model.IndexOf("flash-lite-latest", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                string.Equals(target, "HIGH", StringComparison.OrdinalIgnoreCase))
+            {
+                return "MEDIUM";
+            }
+            if (IsFlashPreviewModel(model) &&
                 string.Equals(target, "HIGH", StringComparison.OrdinalIgnoreCase))
             {
                 return "MEDIUM";
@@ -5802,6 +6086,16 @@ namespace DeskDiveTray
             for (int i = 0; i < specs.Length; i++)
             {
                 names[i] = specs[i].Model;
+            }
+            return names;
+        }
+
+        internal static string[] GetSmartFastModelNamesForTest()
+        {
+            var names = new string[SmartFastChain.Length];
+            for (int i = 0; i < SmartFastChain.Length; i++)
+            {
+                names[i] = SmartFastChain[i].Model;
             }
             return names;
         }
@@ -6056,12 +6350,52 @@ namespace DeskDiveTray
             return hasPaidGemini || hasNonGeminiOrCli;
         }
 
+        private static bool IsCliBridgeCircuitOnCooldownSafe(
+            string strategy,
+            out string reasonCode,
+            out string noticeRu,
+            out int remainingSec)
+        {
+            reasonCode = string.Empty;
+            noticeRu = string.Empty;
+            remainingSec = 0;
+            if (string.IsNullOrEmpty(strategy)) return false;
+            if (!string.Equals(strategy, CliBridgeProvider.BridgeClaude, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(strategy, CliBridgeProvider.BridgeCodex, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            try
+            {
+                return CliBridgeProvider.IsBridgeOnCircuitCooldown(strategy, out reasonCode, out noticeRu, out remainingSec);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private bool HasLoggedInCliBridgeCached(UserSettings settings)
         {
+            if (settings == null) return false;
+            string cbR;
+            string cbN;
+            int cbS;
+            bool claudeEligible = settings.EnableClaudeCliBridge &&
+                                  !IsCliBridgeCircuitOnCooldownSafe(CliBridgeProvider.BridgeClaude, out cbR, out cbN, out cbS);
+            bool codexEligible = settings.EnableCodexCliBridge &&
+                                 !IsCliBridgeCircuitOnCooldownSafe(CliBridgeProvider.BridgeCodex, out cbR, out cbN, out cbS);
+            if (!claudeEligible && !codexEligible)
+            {
+                return false;
+            }
+
             ulong now = NativeMethods.GetTickCount64();
             lock (_cliProbeCacheLock)
             {
-                if (_cliProbeCacheTick != 0UL && now >= _cliProbeCacheTick && (now - _cliProbeCacheTick) < 60000UL)
+                if (_cliProbeCacheTick != 0UL && now >= _cliProbeCacheTick && (now - _cliProbeCacheTick) < 60000UL &&
+                    claudeEligible == _cliProbeCacheClaudeEligible &&
+                    codexEligible == _cliProbeCacheCodexEligible)
                 {
                     return _cliProbeCacheAnyLoggedIn;
                 }
@@ -6070,7 +6404,7 @@ namespace DeskDiveTray
             bool anyLoggedIn = false;
             try
             {
-                if (settings.EnableClaudeCliBridge)
+                if (claudeEligible)
                 {
                     CliBridgeStatus claude = CliBridgeProvider.ProbeClaudeCodeCli();
                     if (claude != null && claude.Installed && claude.LoggedIn)
@@ -6078,7 +6412,7 @@ namespace DeskDiveTray
                         anyLoggedIn = true;
                     }
                 }
-                if (!anyLoggedIn && settings.EnableCodexCliBridge)
+                if (!anyLoggedIn && codexEligible)
                 {
                     CliBridgeStatus codex = CliBridgeProvider.ProbeCodexCli();
                     if (codex != null && codex.Installed && codex.LoggedIn)
@@ -6093,6 +6427,8 @@ namespace DeskDiveTray
             {
                 _cliProbeCacheTick = NativeMethods.GetTickCount64();
                 _cliProbeCacheAnyLoggedIn = anyLoggedIn;
+                _cliProbeCacheClaudeEligible = claudeEligible;
+                _cliProbeCacheCodexEligible = codexEligible;
             }
             return anyLoggedIn;
         }
@@ -6302,6 +6638,18 @@ namespace DeskDiveTray
             catch { }
         }
 
+        private static bool IsGeminiTopHealthyFallbackKeySafe()
+        {
+            try
+            {
+                return ProviderRouter.IsGeminiTopHealthyFallbackKey();
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static Dictionary<string, object> TryProviderRouterTurnSafe(
             UserSettings settings,
             string systemPrompt,
@@ -6310,16 +6658,19 @@ namespace DeskDiveTray
             AiWorkload workload,
             bool includeGeminiKeys,
             int timeoutMs,
+            bool allowFastGeminiDefer,
             CancellationToken cancel,
             out string usedProviderAndModel,
             out long elapsedMs,
             out int httpStatus,
-            out string errorDetail)
+            out string errorDetail,
+            out bool deferredToFastGemini)
         {
             usedProviderAndModel = null;
             elapsedMs = 0;
             httpStatus = 0;
             errorDetail = string.Empty;
+            deferredToFastGemini = false;
             try
             {
                 return ProviderRouter.TryGenerateTurn(
@@ -6330,11 +6681,13 @@ namespace DeskDiveTray
                     workload,
                     includeGeminiKeys,
                     timeoutMs,
+                    allowFastGeminiDefer,
                     cancel,
                     out usedProviderAndModel,
                     out elapsedMs,
                     out httpStatus,
-                    out errorDetail);
+                    out errorDetail,
+                    out deferredToFastGemini);
             }
             catch (Exception ex)
             {
@@ -6474,7 +6827,7 @@ namespace DeskDiveTray
                 {
                     _demotedUntilMs[model] = nowMs + AsrPrimaryDemoteMs;
 
-                    if (!IsLiteModel(model) && !IsTranscribeModel(model))
+                    if (!IsLiteModel(model) && !IsFlashPreviewModel(model) && !IsTranscribeModel(model))
                     {
                         _consecutiveZeroErrors[model] = 0;
                         _cooldownUntilMs[model] = nowMs + DeepTimeoutCircuitBreakerMs;

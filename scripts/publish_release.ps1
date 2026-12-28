@@ -18,7 +18,7 @@ try {
     # 2. Run CLI verification gates unless skipped
     if (-not $SkipTests) {
         $env:DESKDIVE_ALLOW_CLI_TESTS = "1"
-        foreach ($flag in @("--test-v11-gates", "--test-v10-gates", "--test-ux")) {
+        foreach ($flag in @("--test-v13", "--test-v12-gates", "--test-v11-gates", "--test-v10-gates", "--test-ux")) {
             & (Join-Path $repoDir "DeskDiveTray.exe") $flag
             if ($LASTEXITCODE -ne 0) { throw "Gate suite failed: $flag" }
         }

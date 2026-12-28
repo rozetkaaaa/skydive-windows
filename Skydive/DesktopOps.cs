@@ -163,6 +163,28 @@ namespace DeskDiveTray
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO lpmi);
 
+        private const int DwmwaExtendedFrameBounds = 9;
+        private const int MaxSavedCaptures = 20;
+        private const long MaxClipboardPromoteImageBytes = 25L * 1024L * 1024L;
+        private const int MaxClipboardPromoteMaxDim = 4096;
+        private const long MaxClipboardPromoteMaxPixels = 16L * 1024L * 1024L;
+        private const int ClipboardImagePasteSettleMs = 180;
+        private const uint CfBitmap = 2u;
+        private const uint CfDib = 8u;
+
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
+        private static extern int DwmGetWindowRectAttribute(
+            IntPtr hwnd,
+            int dwAttribute,
+            out NativeMethods.RECT pvAttribute,
+            int cbAttribute);
+
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsClipboardFormatAvailable(uint format);
+
         private sealed class DiscoveredApp
         {
             public string DisplayNameLower;
@@ -6939,11 +6961,1075 @@ namespace DeskDiveTray
                     return GetLatestScreenshot();
                 }
 
+                if (act == "screenshot_to_clipboard" || act == "capture_screenshot")
+                {
+                    return CaptureScreenshotToClipboard(false);
+                }
+
+                if (act == "window_screenshot_to_clipboard")
+                {
+                    return CaptureScreenshotToClipboard(true);
+                }
+
+                if (act == "paste_clipboard_image" || act == "attach_screenshot")
+                {
+                    return PasteClipboardImage(false);
+                }
+
                 return "error: unknown_system_action: " + action;
             }
             catch (Exception ex)
             {
                 return "error: system_control: " + ex.Message;
+            }
+        }
+
+        public static string SystemControl(string action, int value, string arg)
+        {
+            return SystemControl(action, value);
+        }
+
+        // Captures active window (if activeWindowOnly && external) or primary screen via GDI,
+        // places genuine Windows Bitmap onto clipboard via STA worker, and saves PNG to %LOCALAPPDATA%\DeskDive\Captures\ (pruning >20).
+        public static string CaptureScreenshotToClipboard(bool activeWindowOnly)
+        {
+            try
+            {
+                int capX;
+                int capY;
+                int capW;
+                int capH;
+                if (!TryResolveScreenshotBounds(activeWindowOnly, out capX, out capY, out capW, out capH))
+                {
+                    return "error: screenshot_to_clipboard: failed_to_resolve_bounds";
+                }
+
+                System.Drawing.Bitmap bmp = null;
+                try
+                {
+                    bmp = new System.Drawing.Bitmap(capW, capH, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+                    using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(bmp))
+                    {
+                        g.CopyFromScreen(
+                            capX,
+                            capY,
+                            0,
+                            0,
+                            new System.Drawing.Size(capW, capH),
+                            System.Drawing.CopyPixelOperation.SourceCopy);
+                    }
+
+                    string savedPath = SaveCapturePngAndPrune(bmp);
+                    string safePath = SanitizeScreenshotPathForOutput(savedPath);
+                    if (string.IsNullOrEmpty(safePath))
+                    {
+                        safePath = "none";
+                    }
+
+                    System.Drawing.Bitmap staBmp = bmp;
+                    bmp = null;
+
+                    bool clipOk = false;
+                    bool completed = false;
+                    Exception clipErr = null;
+                    int bmpClaimedBySta = 0;
+                    int setCancelled = 0;
+
+                    try
+                    {
+                        lock (ClipboardLock)
+                        {
+                            completed = RunOnStaWorker(delegate()
+                            {
+                                if (Interlocked.CompareExchange(ref setCancelled, 0, 0) != 0)
+                                {
+                                    return;
+                                }
+                                if (Interlocked.CompareExchange(ref bmpClaimedBySta, 1, 0) != 0)
+                                {
+                                    return;
+                                }
+                                try
+                                {
+                                    for (int attempt = 0; attempt < 10; attempt++)
+                                    {
+                                        if (Interlocked.CompareExchange(ref setCancelled, 0, 0) != 0)
+                                        {
+                                            return;
+                                        }
+                                        try
+                                        {
+                                            System.Windows.Forms.Clipboard.SetImage(staBmp);
+                                            if (System.Windows.Forms.Clipboard.ContainsImage())
+                                            {
+                                                clipOk = true;
+                                                return;
+                                            }
+                                        }
+                                        catch
+                                        {
+                                            if (attempt == 9) throw;
+                                        }
+                                        Thread.Sleep(35);
+                                    }
+                                }
+                                finally
+                                {
+                                    try { staBmp.Dispose(); } catch { }
+                                }
+                            }, 2500, out clipErr);
+                            if (!completed)
+                            {
+                                Interlocked.Exchange(ref setCancelled, 1);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref setCancelled, 1);
+                        if (Interlocked.CompareExchange(ref bmpClaimedBySta, 1, 0) == 0)
+                        {
+                            try { staBmp.Dispose(); } catch { }
+                        }
+                    }
+
+                    if (!completed)
+                    {
+                        return "error: screenshot_to_clipboard: clipboard_timeout";
+                    }
+                    if (clipErr != null)
+                    {
+                        return "error: screenshot_to_clipboard: " + clipErr.Message;
+                    }
+                    if (!clipOk)
+                    {
+                        return "error: screenshot_to_clipboard: clipboard_set_image_failed";
+                    }
+
+                    TrayLogger.Log(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "SCREENSHOT_TO_CLIPBOARD ok window={0} size={1}x{2} path={3}",
+                        activeWindowOnly,
+                        capW,
+                        capH,
+                        SecurityPolicy.SanitizeWindowDescForLog(safePath)));
+
+                    return string.Format(
+                        CultureInfo.InvariantCulture,
+                        "screenshot_to_clipboard: ok size={0}x{1} path={2} clipboard_image=true",
+                        capW,
+                        capH,
+                        safePath);
+                }
+                finally
+                {
+                    if (bmp != null)
+                    {
+                        try { bmp.Dispose(); } catch { }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                return "error: screenshot_to_clipboard: " + ex.Message;
+            }
+        }
+
+        // Ensures clipboard holds a real Windows Bitmap (auto-promoting single safe image FileDropList OFF-STA after header-dimension guard -> fast STA Clipboard.SetImage),
+        // sends ctrl+v + 180ms Electron attach settle (+ optional enter).
+        public static string PasteClipboardImage(bool pressEnterAfter)
+        {
+            const string NoImageError =
+                "error: clipboard_has_no_image: в буфере нет картинки — сначала вызови pc_tool(action=\"screenshot_to_clipboard\")";
+
+            try
+            {
+                bool hasImage = false;
+                bool promotedFromDrop = false;
+                string candidateDropPath = null;
+                int imgW = 0;
+                int imgH = 0;
+                Exception err;
+                bool completed;
+
+                // Phase 1: ultra-fast read-only STA probe (ZERO file I/O or image decoding on StaWorkerThread)
+                lock (ClipboardLock)
+                {
+                    completed = RunOnStaWorker(delegate()
+                    {
+                        for (int attempt = 0; attempt < 10; attempt++)
+                        {
+                            hasImage = false;
+                            candidateDropPath = null;
+                            imgW = 0;
+                            imgH = 0;
+                            try
+                            {
+                                if (System.Windows.Forms.Clipboard.ContainsImage())
+                                {
+                                    hasImage = true;
+                                    using (System.Drawing.Image img = System.Windows.Forms.Clipboard.GetImage())
+                                    {
+                                        if (img != null)
+                                        {
+                                            imgW = img.Width;
+                                            imgH = img.Height;
+                                        }
+                                    }
+                                    if ((imgW <= 0 || imgH <= 0) && System.Windows.Clipboard.ContainsImage())
+                                    {
+                                        BitmapSource bs = System.Windows.Clipboard.GetImage();
+                                        if (bs != null)
+                                        {
+                                            imgW = bs.PixelWidth;
+                                            imgH = bs.PixelHeight;
+                                        }
+                                    }
+                                    return;
+                                }
+
+                                if (System.Windows.Forms.Clipboard.ContainsFileDropList())
+                                {
+                                    StringCollection dropList = System.Windows.Forms.Clipboard.GetFileDropList();
+                                    if (dropList != null && dropList.Count == 1)
+                                    {
+                                        candidateDropPath = dropList[0];
+                                    }
+                                    return;
+                                }
+
+                                if (System.Windows.Clipboard.ContainsImage())
+                                {
+                                    BitmapSource wpfImg = System.Windows.Clipboard.GetImage();
+                                    if (wpfImg != null && wpfImg.PixelWidth > 0 && wpfImg.PixelHeight > 0)
+                                    {
+                                        hasImage = true;
+                                        imgW = wpfImg.PixelWidth;
+                                        imgH = wpfImg.PixelHeight;
+                                        return;
+                                    }
+                                }
+
+                                return;
+                            }
+                            catch
+                            {
+                                if (attempt == 9) throw;
+                                Thread.Sleep(35);
+                            }
+                        }
+                    }, 1800, out err);
+                }
+
+                if (!completed) return "error: paste_clipboard_image: clipboard_timeout";
+                if (err != null) return "error: paste_clipboard_image: " + err.Message;
+
+                // Phase 2 (off-STA): validate policy, inspect image header dimensions BEFORE pixel decode (<=4096x4096 / <=16M px),
+                // decode into a fresh memory-backed Bitmap off-STA, then Phase 3: fast STA Clipboard.SetImage with post-timeout cancellation guard.
+                if (!hasImage && !string.IsNullOrWhiteSpace(candidateDropPath))
+                {
+                    System.Drawing.Bitmap preparedBmp = null;
+                    int promW = 0;
+                    int promH = 0;
+                    try
+                    {
+                        if (TryPrepareDropImageOffSta(candidateDropPath, out preparedBmp, out promW, out promH) &&
+                            preparedBmp != null)
+                        {
+                            System.Drawing.Bitmap staBmp = preparedBmp;
+                            preparedBmp = null;
+
+                            bool setOk = false;
+                            bool setCompleted = false;
+                            Exception setErr = null;
+                            int bmpClaimedBySta = 0;
+                            int setCancelled = 0;
+
+                            try
+                            {
+                                lock (ClipboardLock)
+                                {
+                                    setCompleted = RunOnStaWorker(delegate()
+                                    {
+                                        if (Interlocked.CompareExchange(ref setCancelled, 0, 0) != 0)
+                                        {
+                                            return;
+                                        }
+                                        if (Interlocked.CompareExchange(ref bmpClaimedBySta, 1, 0) != 0)
+                                        {
+                                            return;
+                                        }
+                                        try
+                                        {
+                                            for (int attempt = 0; attempt < 10; attempt++)
+                                            {
+                                                if (Interlocked.CompareExchange(ref setCancelled, 0, 0) != 0)
+                                                {
+                                                    return;
+                                                }
+                                                try
+                                                {
+                                                    System.Windows.Forms.Clipboard.SetImage(staBmp);
+                                                    if (System.Windows.Forms.Clipboard.ContainsImage())
+                                                    {
+                                                        setOk = true;
+                                                        return;
+                                                    }
+                                                }
+                                                catch
+                                                {
+                                                    if (attempt == 9) throw;
+                                                }
+                                                Thread.Sleep(35);
+                                            }
+                                        }
+                                        finally
+                                        {
+                                            try { staBmp.Dispose(); } catch { }
+                                        }
+                                    }, 1800, out setErr);
+                                    if (!setCompleted)
+                                    {
+                                        Interlocked.Exchange(ref setCancelled, 1);
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                Interlocked.Exchange(ref setCancelled, 1);
+                                if (Interlocked.CompareExchange(ref bmpClaimedBySta, 1, 0) == 0)
+                                {
+                                    try { staBmp.Dispose(); } catch { }
+                                }
+                            }
+
+                            if (!setCompleted) return "error: paste_clipboard_image: clipboard_timeout";
+                            if (setErr != null) return "error: paste_clipboard_image: " + setErr.Message;
+                            if (setOk)
+                            {
+                                hasImage = true;
+                                promotedFromDrop = true;
+                                imgW = promW;
+                                imgH = promH;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (preparedBmp != null)
+                        {
+                            try { preparedBmp.Dispose(); } catch { }
+                        }
+                    }
+                }
+
+                if (!hasImage) return NoImageError;
+
+                string pasteRes = SendHotkey("ctrl+v");
+                if (pasteRes != null &&
+                    (pasteRes.IndexOf("uipi_blocked", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     pasteRes.StartsWith("error:", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return pasteRes;
+                }
+
+                Thread.Sleep(ClipboardImagePasteSettleMs);
+
+                if (pressEnterAfter)
+                {
+                    string enterRes = SendHotkey("enter");
+                    if (enterRes != null &&
+                        (enterRes.IndexOf("uipi_blocked", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         enterRes.StartsWith("error:", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        return enterRes;
+                    }
+                }
+
+                TrayLogger.Log(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "PASTE_CLIPBOARD_IMAGE ok size={0}x{1} promoted_drop={2} enter={3}",
+                    imgW,
+                    imgH,
+                    promotedFromDrop,
+                    pressEnterAfter));
+
+                return string.Format(
+                    CultureInfo.InvariantCulture,
+                    "paste_clipboard_image: ok pasted={0}x{1}",
+                    imgW,
+                    imgH);
+            }
+            catch (Exception ex)
+            {
+                return "error: paste_clipboard_image: " + ex.Message;
+            }
+        }
+
+        private static bool TryResolveScreenshotBounds(bool activeWindowOnly, out int x, out int y, out int w, out int h)
+        {
+            x = 0;
+            y = 0;
+            w = 0;
+            h = 0;
+
+            int primX = 0;
+            int primY = 0;
+            int primW = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXSCREEN);
+            int primH = NativeMethods.GetSystemMetrics(NativeMethods.SM_CYSCREEN);
+            if (primW <= 0 || primH <= 0)
+            {
+                try
+                {
+                    System.Drawing.Rectangle pb = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
+                    primX = pb.X;
+                    primY = pb.Y;
+                    primW = pb.Width;
+                    primH = pb.Height;
+                }
+                catch { }
+            }
+
+            int virtX = NativeMethods.GetSystemMetrics(NativeMethods.SM_XVIRTUALSCREEN);
+            int virtY = NativeMethods.GetSystemMetrics(NativeMethods.SM_YVIRTUALSCREEN);
+            int virtW = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXVIRTUALSCREEN);
+            int virtH = NativeMethods.GetSystemMetrics(NativeMethods.SM_CYVIRTUALSCREEN);
+            if (virtW <= 0 || virtH <= 0)
+            {
+                virtX = primX;
+                virtY = primY;
+                virtW = primW;
+                virtH = primH;
+            }
+
+            if (activeWindowOnly)
+            {
+                IntPtr fgHwnd = NativeMethods.GetForegroundWindow();
+                if (fgHwnd != IntPtr.Zero &&
+                    NativeMethods.IsWindow(fgHwnd) &&
+                    NativeMethods.IsWindowVisible(fgHwnd) &&
+                    !IsOwnProcessWindow(fgHwnd) &&
+                    !NativeMethods.IsIconic(fgHwnd))
+                {
+                    NativeMethods.RECT winRect = new NativeMethods.RECT();
+                    bool gotRect = false;
+                    try
+                    {
+                        int hr = DwmGetWindowRectAttribute(
+                            fgHwnd,
+                            DwmwaExtendedFrameBounds,
+                            out winRect,
+                            Marshal.SizeOf(typeof(NativeMethods.RECT)));
+                        if (hr == 0 && winRect.Right > winRect.Left && winRect.Bottom > winRect.Top)
+                        {
+                            gotRect = true;
+                        }
+                    }
+                    catch
+                    {
+                        gotRect = false;
+                    }
+
+                    if (!gotRect)
+                    {
+                        gotRect = NativeMethods.GetWindowRect(fgHwnd, out winRect) &&
+                                  winRect.Right > winRect.Left &&
+                                  winRect.Bottom > winRect.Top;
+                    }
+
+                    if (gotRect)
+                    {
+                        int clLeft = Math.Max(virtX, winRect.Left);
+                        int clTop = Math.Max(virtY, winRect.Top);
+                        int clRight = Math.Min(virtX + virtW, winRect.Right);
+                        int clBottom = Math.Min(virtY + virtH, winRect.Bottom);
+                        int cw = clRight - clLeft;
+                        int ch = clBottom - clTop;
+                        if (cw >= 16 && ch >= 16)
+                        {
+                            x = clLeft;
+                            y = clTop;
+                            w = cw;
+                            h = ch;
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            if (primW > 0 && primH > 0)
+            {
+                x = primX;
+                y = primY;
+                w = primW;
+                h = primH;
+                return true;
+            }
+            return false;
+        }
+
+        private static string GetSkydiveCapturesDir()
+        {
+            string localAppData = string.Empty;
+            try
+            {
+                localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) ?? string.Empty;
+            }
+            catch { }
+            if (string.IsNullOrWhiteSpace(localAppData))
+            {
+                try
+                {
+                    localAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? string.Empty;
+                }
+                catch { }
+            }
+            if (string.IsNullOrWhiteSpace(localAppData)) return string.Empty;
+            return Path.Combine(Path.Combine(localAppData.Trim(), "DeskDive"), "Captures");
+        }
+
+        private static string SaveCapturePngAndPrune(System.Drawing.Bitmap bmp)
+        {
+            if (bmp == null) return string.Empty;
+            try
+            {
+                string capturesDir = GetSkydiveCapturesDir();
+                if (string.IsNullOrWhiteSpace(capturesDir) || IsUncPath(capturesDir))
+                {
+                    return string.Empty;
+                }
+                if (HasJunctionOrSymlinkInHierarchy(capturesDir))
+                {
+                    TrayLogger.Log("SCREENSHOT_CAPTURE_DIR_BLOCKED reason=reparse_junction_or_symlink");
+                    return string.Empty;
+                }
+
+                Directory.CreateDirectory(capturesDir);
+
+                if (HasJunctionOrSymlinkInHierarchy(capturesDir))
+                {
+                    TrayLogger.Log("SCREENSHOT_CAPTURE_DIR_BLOCKED reason=post_create_reparse");
+                    return string.Empty;
+                }
+
+                string canonicalDir;
+                string dirDeny;
+                if (!TryValidateScreenshotDirectory(capturesDir, out canonicalDir, out dirDeny))
+                {
+                    TrayLogger.Log("SCREENSHOT_CAPTURE_DIR_BLOCKED reason=" + (dirDeny ?? "unknown"));
+                    return string.Empty;
+                }
+
+                DateTime now = DateTime.Now;
+                string stamp = now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
+                string filePath = Path.Combine(canonicalDir, "skydive_cap_" + stamp + ".png");
+                if (File.Exists(filePath))
+                {
+                    string msStamp = now.ToString("fff", CultureInfo.InvariantCulture);
+                    filePath = Path.Combine(canonicalDir, "skydive_cap_" + stamp + "_" + msStamp + ".png");
+                    for (int seq = 1; seq <= 9 && File.Exists(filePath); seq++)
+                    {
+                        filePath = Path.Combine(
+                            canonicalDir,
+                            string.Format(CultureInfo.InvariantCulture, "skydive_cap_{0}_{1}_{2}.png", stamp, msStamp, seq));
+                    }
+                }
+
+                if (HasJunctionOrSymlinkInHierarchy(filePath))
+                {
+                    return string.Empty;
+                }
+
+                bmp.Save(filePath, System.Drawing.Imaging.ImageFormat.Png);
+
+                string canonicalSaved;
+                string savedDeny;
+                string finalPath = TryValidateScreenshotFile(filePath, canonicalDir, out canonicalSaved, out savedDeny)
+                    ? canonicalSaved
+                    : filePath;
+
+                PruneOldCaptureFiles(canonicalDir, finalPath, MaxSavedCaptures);
+                return finalPath;
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("SCREENSHOT_CAPTURE_SAVE_WARN err=" + ex.Message);
+                return string.Empty;
+            }
+        }
+
+        private static void PruneOldCaptureFiles(string canonicalDir, string keepPath, int maxFiles)
+        {
+            if (string.IsNullOrWhiteSpace(canonicalDir) || maxFiles <= 0) return;
+            try
+            {
+                var di = new DirectoryInfo(canonicalDir);
+                if (!di.Exists) return;
+
+                var files = new List<FileInfo>(32);
+                foreach (FileInfo fi in di.EnumerateFiles("*.png"))
+                {
+                    try
+                    {
+                        if (IsPathJunctionOrSymlink(fi.FullName)) continue;
+                        files.Add(fi);
+                    }
+                    catch { }
+                }
+
+                if (files.Count <= maxFiles) return;
+
+                files.Sort(delegate(FileInfo a, FileInfo b)
+                {
+                    DateTime wa = DateTime.MinValue;
+                    DateTime wb = DateTime.MinValue;
+                    try { wa = a.LastWriteTimeUtc; } catch { }
+                    try { wb = b.LastWriteTimeUtc; } catch { }
+                    int cmp = wb.CompareTo(wa);
+                    if (cmp != 0) return cmp;
+
+                    DateTime ca = DateTime.MinValue;
+                    DateTime cb = DateTime.MinValue;
+                    try { ca = a.CreationTimeUtc; } catch { }
+                    try { cb = b.CreationTimeUtc; } catch { }
+                    int cmpCreate = cb.CompareTo(ca);
+                    if (cmpCreate != 0) return cmpCreate;
+
+                    return string.Compare(b.Name, a.Name, StringComparison.OrdinalIgnoreCase);
+                });
+
+                for (int i = maxFiles; i < files.Count; i++)
+                {
+                    try
+                    {
+                        string delPath = files[i].FullName;
+                        if (!string.IsNullOrEmpty(keepPath) &&
+                            string.Equals(delPath, keepPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        if (IsPathJunctionOrSymlink(delPath)) continue;
+                        File.Delete(delPath);
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        private static bool IsAllowedClipboardImageExtension(string ext)
+        {
+            return string.Equals(ext, ".png", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(ext, ".jpg", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(ext, ".jpeg", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(ext, ".bmp", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool TryReadExactBytes(Stream stream, byte[] buffer, int offset, int count)
+        {
+            int total = 0;
+            while (total < count)
+            {
+                int read = stream.Read(buffer, offset + total, count - total);
+                if (read <= 0) return false;
+                total += read;
+            }
+            return true;
+        }
+
+        private static bool TryReadJpegHeaderDimensions(Stream stream, out int width, out int height)
+        {
+            width = 0;
+            height = 0;
+            try
+            {
+                stream.Position = 2L;
+                byte[] lenBuf = new byte[2];
+                byte[] sofBuf = new byte[5];
+
+                for (int seg = 0; seg < 256; seg++)
+                {
+                    int b = stream.ReadByte();
+                    if (b != 0xFF) return false;
+
+                    int padGuard = 0;
+                    while (b == 0xFF && padGuard < 64)
+                    {
+                        b = stream.ReadByte();
+                        padGuard++;
+                    }
+                    if (b < 0 || b == 0xFF) return false;
+
+                    // Standalone markers without length payload
+                    if (b == 0xD8 || b == 0x01 || (b >= 0xD0 && b <= 0xD7))
+                    {
+                        continue;
+                    }
+
+                    // EOI or SOS (dimensions must precede compressed scan)
+                    if (b == 0xD9 || b == 0xDA)
+                    {
+                        return false;
+                    }
+
+                    if (!TryReadExactBytes(stream, lenBuf, 0, 2)) return false;
+                    int segLen = (lenBuf[0] << 8) | lenBuf[1];
+                    if (segLen < 2) return false;
+
+                    bool isSof =
+                        b == 0xC0 || b == 0xC1 || b == 0xC2 || b == 0xC3 ||
+                        b == 0xC5 || b == 0xC6 || b == 0xC7 ||
+                        b == 0xC9 || b == 0xCA || b == 0xCB ||
+                        b == 0xCD || b == 0xCE || b == 0xCF;
+                    if (isSof)
+                    {
+                        if (segLen < 7) return false;
+                        if (!TryReadExactBytes(stream, sofBuf, 0, 5)) return false;
+                        int jh = (sofBuf[1] << 8) | sofBuf[2];
+                        int jw = (sofBuf[3] << 8) | sofBuf[4];
+                        if (jw > 0 && jh > 0)
+                        {
+                            width = jw;
+                            height = jh;
+                            return true;
+                        }
+                        return false;
+                    }
+
+                    long skip = (long)(segLen - 2);
+                    if (skip < 0L || stream.Position + skip > stream.Length) return false;
+                    stream.Seek(skip, SeekOrigin.Current);
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static bool TryReadImageHeaderViaWicFallback(Stream stream, out int width, out int height)
+        {
+            width = 0;
+            height = 0;
+            try
+            {
+                stream.Position = 0L;
+                BitmapDecoder decoder = BitmapDecoder.Create(
+                    stream,
+                    BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile,
+                    BitmapCacheOption.None);
+                if (decoder != null && decoder.Frames != null && decoder.Frames.Count > 0)
+                {
+                    BitmapFrame frame = decoder.Frames[0];
+                    if (frame != null && frame.PixelWidth > 0 && frame.PixelHeight > 0)
+                    {
+                        width = frame.PixelWidth;
+                        height = frame.PixelHeight;
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        // Zero-pixel-decode header inspection for PNG / BMP / JPEG (+ WIC DelayCreation fallback)
+        internal static bool TryReadImageHeaderDimensions(Stream stream, out int width, out int height)
+        {
+            width = 0;
+            height = 0;
+            if (stream == null || !stream.CanRead || !stream.CanSeek) return false;
+
+            try
+            {
+                stream.Position = 0L;
+                byte[] hdr = new byte[26];
+                int hdrLen = 0;
+                while (hdrLen < hdr.Length)
+                {
+                    int r = stream.Read(hdr, hdrLen, hdr.Length - hdrLen);
+                    if (r <= 0) break;
+                    hdrLen += r;
+                }
+                if (hdrLen < 4) return false;
+
+                // PNG signature + IHDR chunk (bytes 16..23)
+                if (hdr[0] == 0x89 && hdr[1] == 0x50 && hdr[2] == 0x4E && hdr[3] == 0x47)
+                {
+                    if (hdrLen >= 24 &&
+                        hdr[4] == 0x0D && hdr[5] == 0x0A && hdr[6] == 0x1A && hdr[7] == 0x0A &&
+                        hdr[12] == 0x49 && hdr[13] == 0x48 && hdr[14] == 0x44 && hdr[15] == 0x52)
+                    {
+                        uint pw = ((uint)hdr[16] << 24) | ((uint)hdr[17] << 16) | ((uint)hdr[18] << 8) | (uint)hdr[19];
+                        uint ph = ((uint)hdr[20] << 24) | ((uint)hdr[21] << 16) | ((uint)hdr[22] << 8) | (uint)hdr[23];
+                        if (pw > 0u && ph > 0u && pw <= (uint)int.MaxValue && ph <= (uint)int.MaxValue)
+                        {
+                            width = (int)pw;
+                            height = (int)ph;
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+
+                // BMP signature + BITMAPINFOHEADER / BITMAPCOREHEADER
+                if (hdr[0] == 0x42 && hdr[1] == 0x4D)
+                {
+                    if (hdrLen >= 22)
+                    {
+                        uint dibSize = (uint)hdr[14] | ((uint)hdr[15] << 8) | ((uint)hdr[16] << 16) | ((uint)hdr[17] << 24);
+                        if (dibSize >= 40u && hdrLen >= 26)
+                        {
+                            int bw = hdr[18] | (hdr[19] << 8) | (hdr[20] << 16) | (hdr[21] << 24);
+                            int bhRaw = hdr[22] | (hdr[23] << 8) | (hdr[24] << 16) | (hdr[25] << 24);
+                            if (bw > 0 && bhRaw != 0 && bhRaw != int.MinValue)
+                            {
+                                width = bw;
+                                height = bhRaw < 0 ? -bhRaw : bhRaw;
+                                return true;
+                            }
+                        }
+                        else if (dibSize == 12u)
+                        {
+                            int bw = hdr[18] | (hdr[19] << 8);
+                            int bh = hdr[20] | (hdr[21] << 8);
+                            if (bw > 0 && bh > 0)
+                            {
+                                width = bw;
+                                height = bh;
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+
+                // JPEG SOI + SOF marker scan
+                if (hdr[0] == 0xFF && hdr[1] == 0xD8)
+                {
+                    if (TryReadJpegHeaderDimensions(stream, out width, out height))
+                    {
+                        return true;
+                    }
+                }
+
+                // Fallback: WIC header-only metadata probe (DelayCreation + BitmapCacheOption.None = zero pixel decode)
+                return TryReadImageHeaderViaWicFallback(stream, out width, out height);
+            }
+            catch { }
+
+            return false;
+        }
+
+        private static bool TryExpandAndNormalizeLocalPath(string rawPath, out string fullPath)
+        {
+            fullPath = string.Empty;
+            if (string.IsNullOrWhiteSpace(rawPath)) return false;
+
+            string expanded = rawPath.Trim().Trim('"');
+            if (expanded.Length == 0 || IsUncPath(expanded)) return false;
+
+            if (expanded == "~")
+            {
+                expanded = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) ?? string.Empty;
+            }
+            else if (expanded.StartsWith("~\\", StringComparison.Ordinal) ||
+                     expanded.StartsWith("~/", StringComparison.Ordinal))
+            {
+                string userProf = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(userProf)) return false;
+                expanded = Path.Combine(userProf, expanded.Substring(2));
+            }
+
+            for (int expPass = 0; expPass < 3 && expanded.IndexOf('%') >= 0; expPass++)
+            {
+                string nextExpanded;
+                try
+                {
+                    nextExpanded = Environment.ExpandEnvironmentVariables(expanded);
+                }
+                catch
+                {
+                    return false;
+                }
+                if (string.Equals(nextExpanded, expanded, StringComparison.Ordinal))
+                {
+                    break;
+                }
+                expanded = nextExpanded;
+                if (IsUncPath(expanded)) return false;
+            }
+
+            if (expanded.IndexOf('%') >= 0)
+            {
+                try
+                {
+                    string checkStillExpanding = Environment.ExpandEnvironmentVariables(expanded);
+                    if (!string.Equals(checkStillExpanding, expanded, StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(expanded) || IsUncPath(expanded)) return false;
+
+            try
+            {
+                string resolved = Path.GetFullPath(expanded);
+                if (string.IsNullOrWhiteSpace(resolved) || IsUncPath(resolved)) return false;
+                fullPath = resolved;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // Off-STA validation + zero-pixel-decode header dimension check (<=4096x4096 / <=16M px) + memory-backed Bitmap preparation
+        internal static bool TryPrepareDropImageOffSta(string rawDropPath, out System.Drawing.Bitmap preparedBmp, out int width, out int height)
+        {
+            preparedBmp = null;
+            width = 0;
+            height = 0;
+
+            string fullDropPath;
+            if (!TryExpandAndNormalizeLocalPath(rawDropPath, out fullDropPath)) return false;
+            if (HasJunctionOrSymlinkInHierarchy(fullDropPath))
+            {
+                TrayLogger.Log("PASTE_DROP_PROMOTE_BLOCKED reason=reparse_junction_or_symlink");
+                return false;
+            }
+
+            string rawExt = string.Empty;
+            try { rawExt = Path.GetExtension(fullDropPath) ?? string.Empty; } catch { return false; }
+            if (!IsAllowedClipboardImageExtension(rawExt)) return false;
+
+            string canonicalPath;
+            string denyReason;
+            if (!SecurityPolicy.ValidateFilePathPolicy(fullDropPath, false, out canonicalPath, out denyReason))
+            {
+                TrayLogger.Log("PASTE_DROP_PROMOTE_BLOCKED reason=" + (denyReason ?? "policy_denied"));
+                return false;
+            }
+            if (string.IsNullOrWhiteSpace(canonicalPath) || HasJunctionOrSymlinkInHierarchy(canonicalPath))
+            {
+                return false;
+            }
+
+            string canonExt = string.Empty;
+            try { canonExt = Path.GetExtension(canonicalPath) ?? string.Empty; } catch { return false; }
+            if (!IsAllowedClipboardImageExtension(canonExt)) return false;
+
+            try
+            {
+                if (!File.Exists(canonicalPath)) return false;
+                var fi = new FileInfo(canonicalPath);
+                if (fi.Length <= 0L || fi.Length > MaxClipboardPromoteImageBytes)
+                {
+                    TrayLogger.Log("PASTE_DROP_PROMOTE_BLOCKED reason=file_size_out_of_bounds bytes=" + fi.Length);
+                    return false;
+                }
+
+                using (var fs = new FileStream(canonicalPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (fs.Length <= 0L || fs.Length > MaxClipboardPromoteImageBytes)
+                    {
+                        TrayLogger.Log("PASTE_DROP_PROMOTE_BLOCKED reason=stream_size_out_of_bounds bytes=" + fs.Length);
+                        return false;
+                    }
+
+                    int hdrW;
+                    int hdrH;
+                    if (!TryReadImageHeaderDimensions(fs, out hdrW, out hdrH))
+                    {
+                        TrayLogger.Log("PASTE_DROP_PROMOTE_BLOCKED reason=unreadable_image_header");
+                        return false;
+                    }
+
+                    long hdrPixels = (long)hdrW * (long)hdrH;
+                    if (hdrW > MaxClipboardPromoteMaxDim ||
+                        hdrH > MaxClipboardPromoteMaxDim ||
+                        hdrPixels > MaxClipboardPromoteMaxPixels)
+                    {
+                        TrayLogger.Log(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "PASTE_DROP_PROMOTE_BLOCKED reason=header_dimensions_exceed_limit size={0}x{1} px={2}",
+                            hdrW,
+                            hdrH,
+                            hdrPixels));
+                        return false;
+                    }
+
+                    fs.Position = 0L;
+                    using (System.Drawing.Image loaded = System.Drawing.Image.FromStream(fs, false, false))
+                    {
+                        if (loaded == null || loaded.Width <= 0 || loaded.Height <= 0)
+                        {
+                            return false;
+                        }
+                        if (loaded.Width > MaxClipboardPromoteMaxDim ||
+                            loaded.Height > MaxClipboardPromoteMaxDim ||
+                            ((long)loaded.Width * (long)loaded.Height) > MaxClipboardPromoteMaxPixels)
+                        {
+                            TrayLogger.Log(string.Format(
+                                CultureInfo.InvariantCulture,
+                                "PASTE_DROP_PROMOTE_BLOCKED reason=decoded_dimensions_exceed_limit size={0}x{1}",
+                                loaded.Width,
+                                loaded.Height));
+                            return false;
+                        }
+
+                        var bmp = new System.Drawing.Bitmap(
+                            loaded.Width,
+                            loaded.Height,
+                            System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+                        try
+                        {
+                            using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(bmp))
+                            {
+                                g.Clear(System.Drawing.Color.White);
+                                g.DrawImage(loaded, 0, 0, loaded.Width, loaded.Height);
+                            }
+
+                            preparedBmp = bmp;
+                            width = bmp.Width;
+                            height = bmp.Height;
+                            bmp = null;
+                            return true;
+                        }
+                        finally
+                        {
+                            if (bmp != null)
+                            {
+                                try { bmp.Dispose(); } catch { }
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("PASTE_DROP_PROMOTE_WARN err=" + ex.Message);
+            }
+
+            return false;
+        }
+
+        // Zero-lock Win32 check for CF_BITMAP (2) / CF_DIB (8) without OpenClipboard or STA hopping
+        internal static bool IsClipboardImageAvailableFast()
+        {
+            try
+            {
+                return IsClipboardFormatAvailable(CfBitmap) || IsClipboardFormatAvailable(CfDib);
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -6959,8 +8045,11 @@ namespace DeskDiveTray
 
                 bool completed = RunOnStaWorker(delegate()
                 {
-                    for (int attempt = 0; attempt < 3; attempt++)
+                    for (int attempt = 0; attempt < 10; attempt++)
                     {
+                        hasImage = false;
+                        width = 0;
+                        height = 0;
                         try
                         {
                             hasImage = System.Windows.Forms.Clipboard.ContainsImage();
@@ -6991,11 +8080,11 @@ namespace DeskDiveTray
                         }
                         catch
                         {
-                            if (attempt == 2) throw;
-                            Thread.Sleep(20);
+                            if (attempt == 9) throw;
+                            Thread.Sleep(35);
                         }
                     }
-                }, 1200, out err);
+                }, 1800, out err);
 
                 if (!completed) return "error: clipboard_image_info: timeout";
                 if (err != null) return "error: clipboard_image_info: " + err.Message;
@@ -7008,14 +8097,20 @@ namespace DeskDiveTray
             }
         }
 
-        // Safe read-only newest PNG/JPG lookup in Pictures\Screenshots and OneDrive\Pictures\Screenshots
+        // Safe read-only newest PNG/JPG lookup in %LOCALAPPDATA%\DeskDive\Captures, Pictures\Screenshots and OneDrive\Pictures\Screenshots
         // Hardened against NTFS junctions/symlinks, secret directory escapes, and control/bidi spoofing
         public static string GetLatestScreenshot()
         {
             try
             {
-                var dirs = new List<string>(6);
+                var dirs = new List<string>(10);
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                string capturesDir = GetSkydiveCapturesDir();
+                if (!string.IsNullOrEmpty(capturesDir))
+                {
+                    TryAddScreenshotDirCandidate(capturesDir, dirs, seen);
+                }
 
                 string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
                 if (!string.IsNullOrEmpty(userProfile))
@@ -7134,13 +8229,17 @@ namespace DeskDiveTray
                         if (ageSec < 0.0) ageSec = 0.0;
                         long ageSecRounded = (long)Math.Round(ageSec);
                         long kb = bestLength > 0L ? Math.Max(1L, (bestLength + 512L) / 1024L) : 0L;
+                        string staleSuffix = ageSec > 120.0
+                            ? " [STALE >2m: проверь clipboard_image_info или сделай screenshot_to_clipboard]"
+                            : string.Empty;
 
                         return string.Format(
                             CultureInfo.InvariantCulture,
-                            "latest_screenshot: {0} ({1}s ago, {2} KB)",
+                            "latest_screenshot: {0} ({1}s ago, {2} KB){3}",
                             safePath,
                             ageSecRounded,
-                            kb);
+                            kb,
+                            staleSuffix);
                     }
                     catch { }
                 }
@@ -7230,10 +8329,26 @@ namespace DeskDiveTray
             if (string.IsNullOrWhiteSpace(canonicalDir)) return false;
             string norm = canonicalDir.Replace('/', '\\').TrimEnd('\\').ToLowerInvariant();
             if (norm.Length < 10) return false;
-            return norm.EndsWith(@"\pictures\screenshots", StringComparison.Ordinal) ||
-                   norm.EndsWith(@"\рисунки\screenshots", StringComparison.Ordinal) ||
-                   norm.EndsWith(@"\pictures\снимки экрана", StringComparison.Ordinal) ||
-                   norm.EndsWith(@"\рисунки\снимки экрана", StringComparison.Ordinal);
+            if (norm.EndsWith(@"\pictures\screenshots", StringComparison.Ordinal) ||
+                norm.EndsWith(@"\рисунки\screenshots", StringComparison.Ordinal) ||
+                norm.EndsWith(@"\pictures\снимки экрана", StringComparison.Ordinal) ||
+                norm.EndsWith(@"\рисунки\снимки экрана", StringComparison.Ordinal) ||
+                norm.EndsWith(@"\appdata\local\deskdive\captures", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            string capturesDir = GetSkydiveCapturesDir();
+            if (!string.IsNullOrWhiteSpace(capturesDir))
+            {
+                string normCaptures = capturesDir.Replace('/', '\\').TrimEnd('\\').ToLowerInvariant();
+                if (string.Equals(norm, normCaptures, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         internal static bool TryValidateScreenshotDirectory(string rawDir, out string canonicalDir, out string denyReason)
@@ -7246,12 +8361,18 @@ namespace DeskDiveTray
                 denyReason = "empty_dir";
                 return false;
             }
-            if (HasJunctionOrSymlinkInHierarchy(rawDir))
+            string fullDir;
+            if (!TryExpandAndNormalizeLocalPath(rawDir, out fullDir))
+            {
+                denyReason = "invalid_or_unc_dir";
+                return false;
+            }
+            if (HasJunctionOrSymlinkInHierarchy(fullDir))
             {
                 denyReason = "reparse_junction_or_symlink";
                 return false;
             }
-            if (!SecurityPolicy.ValidateFilePathPolicy(rawDir, false, out canonicalDir, out denyReason))
+            if (!SecurityPolicy.ValidateFilePathPolicy(fullDir, false, out canonicalDir, out denyReason))
             {
                 return false;
             }
@@ -7280,12 +8401,18 @@ namespace DeskDiveTray
                 denyReason = "empty_file_or_dir";
                 return false;
             }
-            if (HasJunctionOrSymlinkInHierarchy(rawFilePath))
+            string fullFilePath;
+            if (!TryExpandAndNormalizeLocalPath(rawFilePath, out fullFilePath))
+            {
+                denyReason = "invalid_or_unc_file";
+                return false;
+            }
+            if (HasJunctionOrSymlinkInHierarchy(fullFilePath))
             {
                 denyReason = "file_reparse_junction_or_symlink";
                 return false;
             }
-            if (!SecurityPolicy.ValidateFilePathPolicy(rawFilePath, false, out canonicalFile, out denyReason))
+            if (!SecurityPolicy.ValidateFilePathPolicy(fullFilePath, false, out canonicalFile, out denyReason))
             {
                 return false;
             }

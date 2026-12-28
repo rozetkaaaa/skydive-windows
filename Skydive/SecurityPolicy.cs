@@ -44,12 +44,63 @@ namespace DeskDiveTray
             @"(?i)\b(Bearer\s+)[0-9A-Za-z\-._~+/]+=*",
             RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
+        private static readonly Regex SlackTokenRegex = new Regex(
+            @"(?<![0-9A-Za-z_\-])xox[baprs]-[0-9A-Za-z\-]{8,}(?![0-9A-Za-z\-])",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        private static readonly Regex TelegramBotTokenRegex = new Regex(
+            @"(?i)(?:(?<![0-9A-Za-z_\-])|(?<=\bbot))\d{8,12}:[A-Za-z0-9_\-]{30,}(?![A-Za-z0-9_\-])",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        private static readonly Regex JwtTokenRegex = new Regex(
+            @"(?<![0-9A-Za-z_\-])eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}(?![A-Za-z0-9_\-])",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
         private static readonly Regex KeyHeaderOrEnvRegex = new Regex(
-            @"(?i)\b((?:x-goog-api-key|gemini_api_key|api[_-]?key)\s*[:=]\s*)[^\s,;""']+",
+            @"(?i)(?<![а-яёa-z0-9_])((?:x-goog-api-key|gemini_api_key|api[_-]?key|api[_-]?secret|client[_-]?secret|secret[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|password|passcode|парол[ьяею])\s*[:=]\s*)[^\s,;""']+",
             RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
         private static readonly Regex QuerySecretParamRegex = new Regex(
             @"(?i)([?&](?:key|api_key|apikey|token|access_token|auth|sig|tl|marl)=)[^&\s""']+",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        // v13 R1/RC-8 Russian & English OTP/2FA and spoken password/PIN scrubbers (ReDoS-safe linear character classes)
+        private static readonly Regex OtpAfterLabelRegex = new Regex(
+            @"(?i)(?<![а-яёa-z0-9])(" +
+            @"(?:код(?:а|ом|у)?\s+(?:из\s+(?:смс|с\s+м\s+с|sms|эсэмэс)|(?:для\s+)?подтверждения|доступа|безопасности|верификации|авторизации|входа|активации|2fa|2фа|otp)" +
+            @"|одноразов(?:ый|ого|ым)\s+код(?:а|ом)?" +
+            @"|проверочн(?:ый|ого|ым)\s+код(?:а|ом)?" +
+            @"|(?:смс|sms|эсэмэс)[\s\-]+код(?:а|ом)?" +
+            @"|(?:смс|sms|эсэмэс)\s+(?:с\s+)?код(?:ом|а)?" +
+            @"|(?:2fa|2фа|otp|totp)(?:[\s\-]+(?:код|code))?" +
+            @"|(?:verification|security|one[\s\-]?time|auth|access)\s+code)" +
+            @"(?:\s+(?:это|is|equals))?\s*[:=\-\u2013\u2014]?\s*)" +
+            @"(?:\d{4,8}|\d{2,3}[\s\-]\d{2,3}(?:[\s\-]\d{2,3})?)(?![а-яёa-z0-9])",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        private static readonly Regex OtpSplitLabelRegex = new Regex(
+            @"(?i)(?<![а-яёa-z0-9])(код(?:а|у)?\s*[:=\-\u2013\u2014]?\s+)" +
+            @"(?:\d{4,8}|\d{2,3}[\s\-]\d{2,3}(?:[\s\-]\d{2,3})?)" +
+            @"(\s+(?:(?:это\s+)?(?:из\s+(?:смс|с\s+м\s+с|sms|эсэмэс)|(?:для\s+)?подтверждения|доступа|безопасности|верификации|авторизации|входа|активации)))(?![а-яёa-z0-9])",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        private static readonly Regex OtpBeforeLabelRegex = new Regex(
+            @"(?i)(?<![а-яёa-z0-9])(?:\d{4,8}|\d{2,3}[\s\-]\d{2,3}(?:[\s\-]\d{2,3})?)" +
+            @"(\s*[,:\-\u2013\u2014]?\s+(?:(?:это\s+)?(?:мой\s+|наш\s+)?)?" +
+            @"(?:из\s+(?:смс|с\s+м\s+с|sms|эсэмэс)" +
+            @"|код(?:а|ом)?\s+(?:из\s+(?:смс|с\s+м\s+с|sms|эсэмэс)|(?:для\s+)?подтверждения|доступа|безопасности|верификации|авторизации|входа|2fa|2фа|otp)" +
+            @"|одноразов(?:ый|ого)\s+код" +
+            @"|(?:смс|sms|эсэмэс)[\s\-]?код" +
+            @"|(?:2fa|2фа|otp|totp)(?:[\s\-]+(?:код|code))?" +
+            @"|(?:verification|security|one[\s\-]?time)\s+code))(?![а-яёa-z0-9])",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        private static readonly Regex LeadingPasswordOrPinRegex = new Regex(
+            @"(?i)(?<![а-яёa-z0-9])((?:парол[ьяею]|пин[\s\-]?код|pin[\s\-]?code|password|passcode)(?:\s+(?:это|is))?\s*[:=\-\u2013\u2014]\s*(?:(?:это|is)\s+)?|(?:парол[ьяею]|пин[\s\-]?код|pin[\s\-]?code|password|passcode)\s+(?:(?:это|is)\s+)?(?=[A-Za-z0-9_\-!@#$%^&*]*\d))[^\s,;""']+",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+        private static readonly Regex TrailingPasswordOrPinRegex = new Regex(
+            @"(?i)(?<![а-яёa-z0-9])(?:[0-9]{3,16}|[A-Za-z_\-!@#$%^&*]+[0-9][A-Za-z0-9_\-!@#$%^&*]{0,63}|[0-9]+[A-Za-z_\-!@#$%^&*][A-Za-z0-9_\-!@#$%^&*]{1,63})(\s*[,:\-\u2013\u2014]?\s+(?:это\s+)?(?:(?:мой|мои|наш|новый|старый|текущий|my|the)\s+)?(?:парол[ьяею]|password|passcode|пин[\s\-]?код|pin[\s\-]?code))(?![а-яёa-z0-9])",
             RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
         // Prompt injection marker scrubbing
@@ -518,13 +569,54 @@ namespace DeskDiveTray
             {
                 s = BearerTokenRegex.Replace(s, "$1[REDACTED_TOKEN]");
             }
-            if (s.IndexOf("key", StringComparison.OrdinalIgnoreCase) >= 0)
+            if (s.IndexOf("xox", StringComparison.Ordinal) >= 0)
+            {
+                s = SlackTokenRegex.Replace(s, "[REDACTED_TOKEN]");
+            }
+            if (s.IndexOf(':') >= 0)
+            {
+                s = TelegramBotTokenRegex.Replace(s, "[REDACTED_TOKEN]");
+            }
+            if (s.IndexOf("eyJ", StringComparison.Ordinal) >= 0)
+            {
+                s = JwtTokenRegex.Replace(s, "[REDACTED_JWT]");
+            }
+            if (s.IndexOf("key", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("secret", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("token", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("pass", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("парол", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 s = KeyHeaderOrEnvRegex.Replace(s, "$1[REDACTED_API_KEY]");
             }
             if (s.IndexOf('?') >= 0 || s.IndexOf('&') >= 0)
             {
                 s = QuerySecretParamRegex.Replace(s, "$1[REDACTED]");
+            }
+            if (HasAnyAsciiDigit(s))
+            {
+                if (s.IndexOf("код", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    s.IndexOf("смс", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    s.IndexOf("sms", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    s.IndexOf("2fa", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    s.IndexOf("2фа", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    s.IndexOf("otp", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    s.IndexOf("code", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    s.IndexOf("эсэмэс", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    s = OtpAfterLabelRegex.Replace(s, "$1[REDACTED_OTP]");
+                    s = OtpSplitLabelRegex.Replace(s, "$1[REDACTED_OTP]$2");
+                    s = OtpBeforeLabelRegex.Replace(s, "[REDACTED_OTP]$1");
+                }
+                if (s.IndexOf("парол", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    s.IndexOf("password", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    s.IndexOf("passcode", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    s.IndexOf("пин", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    s.IndexOf("pin", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    s = LeadingPasswordOrPinRegex.Replace(s, "$1[REDACTED_SECRET]");
+                    s = TrailingPasswordOrPinRegex.Replace(s, "[REDACTED_SECRET]$1");
+                }
             }
 
             if (stripNewlines)
@@ -553,6 +645,20 @@ namespace DeskDiveTray
             }
 
             return s;
+        }
+
+        private static bool HasAnyAsciiDigit(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c >= '0' && c <= '9')
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         public static string GeneratePromptNonce()
@@ -1006,13 +1112,26 @@ namespace DeskDiveTray
             return IsAsciiLetter(path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/');
         }
 
-        private static bool HasReparsePointInHierarchy(string fullPath)
+        public static bool HasReparsePointInHierarchy(string fullPath)
         {
             if (string.IsNullOrWhiteSpace(fullPath)) return true;
 
-            string cur = fullPath.TrimEnd('\\', '/');
+            string cur = fullPath.Trim();
+            try
+            {
+                if (!Path.IsPathRooted(cur))
+                {
+                    cur = Path.GetFullPath(cur);
+                }
+            }
+            catch
+            {
+                return true;
+            }
+
+            cur = cur.TrimEnd('\\', '/');
             int guard = 0;
-            while (!string.IsNullOrEmpty(cur) && cur.Length > 3 && guard < 64)
+            while (!string.IsNullOrEmpty(cur) && cur.Length > 3 && guard < 128)
             {
                 guard++;
                 if (IsReparsePointPath(cur))
@@ -1040,6 +1159,11 @@ namespace DeskDiveTray
                     break;
                 }
                 cur = parentTrim;
+            }
+
+            if (guard >= 128)
+            {
+                return true;
             }
 
             return false;

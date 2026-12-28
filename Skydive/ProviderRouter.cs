@@ -80,19 +80,12 @@ namespace DeskDiveTray
             }
 
             string normProvider = (provider ?? string.Empty).Trim().ToLowerInvariant();
-            string normTier = (tier ?? string.Empty).Trim().ToLowerInvariant();
 
             if (normProvider == ProviderVault.ProviderGemini)
             {
-                if (normTier == "paid")
-                {
-                    if (workload == AiWorkload.VoiceFastAction)
-                    {
-                        return "gemini-3.5-flash";
-                    }
-                    return "gemini-3.8-flash";
-                }
-                return "gemini-3.5-flash-lite";
+                // Skydive v13: live-benchmarked gemini-3-flash-preview (fast + 4-tool batching)
+                // across paid/free/unknown tiers for VoiceFastAction, DeepVisionGround, and TextSummary.
+                return "gemini-3-flash-preview";
             }
 
             if (normProvider == ProviderVault.ProviderOpenAi)
@@ -135,11 +128,11 @@ namespace DeskDiveTray
 
             if (normProvider == CliBridgeProvider.BridgeCodex)
             {
-                if (workload == AiWorkload.DeepVisionGround)
+                if (workload == AiWorkload.VoiceFastAction)
                 {
-                    return "gpt-5.1";
+                    return "gpt-6.2-astra";
                 }
-                return "gpt-5-mini";
+                return "gpt-6.3-astra";
             }
 
             // Custom OpenAI-compatible default (e.g. DeepSeek / Ollama when ModelOverride not specified)
@@ -148,33 +141,130 @@ namespace DeskDiveTray
 
         public static string GetActiveBrainBadgeText(UserSettings settings)
         {
-            string strategy = NormalizeStrategy(settings != null ? settings.ActiveProviderStrategy : "auto");
+            return GetEffectiveActiveBrainBadgeText(settings, string.Empty);
+        }
 
+        public static string GetEffectiveActiveBrainBadgeText(UserSettings settings, string lastActualModel)
+        {
+            string strategy = NormalizeStrategy(settings != null ? settings.ActiveProviderStrategy : "auto");
+            bool claudeEnabled = settings == null || settings.EnableClaudeCliBridge;
+            bool codexEnabled = settings == null || settings.EnableCodexCliBridge;
+
+            string clReason;
+            string clNotice;
+            int clRem;
+            bool claudeTripped = CliBridgeProvider.IsBridgeOnCircuitCooldown(
+                CliBridgeProvider.BridgeClaude, out clReason, out clNotice, out clRem);
+
+            string cxReason;
+            string cxNotice;
+            int cxRem;
+            bool codexTripped = CliBridgeProvider.IsBridgeOnCircuitCooldown(
+                CliBridgeProvider.BridgeCodex, out cxReason, out cxNotice, out cxRem);
+
+            string actualTrim = SanitizeModelLabelForBadge(lastActualModel);
+            bool actualIsTrippedClaude = claudeTripped && IsModelFromBridge(actualTrim, CliBridgeProvider.BridgeClaude);
+            bool actualIsTrippedCodex = codexTripped && IsModelFromBridge(actualTrim, CliBridgeProvider.BridgeCodex);
+
+            // 1. Truthful runtime view: if a live model actually served (and isn't stale from a now-tripped CLI),
+            //    render the real served brain immediately (marking reserve failover honestly).
+            if (!string.IsNullOrEmpty(actualTrim) && !actualIsTrippedClaude && !actualIsTrippedCodex)
+            {
+                bool isReserve = false;
+                if (strategy == CliBridgeProvider.BridgeClaude)
+                {
+                    isReserve = claudeTripped || !IsModelFromBridge(actualTrim, CliBridgeProvider.BridgeClaude);
+                }
+                else if (strategy == CliBridgeProvider.BridgeCodex)
+                {
+                    isReserve = codexTripped || !IsModelFromBridge(actualTrim, CliBridgeProvider.BridgeCodex);
+                }
+                else if (IsApiProviderName(strategy))
+                {
+                    isReserve = !IsActualModelFromStrategy(actualTrim, strategy);
+                }
+
+                string servedBadge = FormatServedModelBadge(actualTrim, isReserve);
+                if (!string.IsNullOrEmpty(servedBadge))
+                {
+                    return ClampBadgeLength(servedBadge);
+                }
+            }
+
+            // 2. Explicit Claude CLI strategy: NEVER lie "Claude Sonnet 5.6" when Claude is circuit-tripped or disabled!
             if (strategy == CliBridgeProvider.BridgeClaude)
             {
-                string preferred = settings != null ? (settings.PreferredSmartModel ?? string.Empty).Trim() : string.Empty;
-                if (!string.IsNullOrEmpty(preferred) && IsModelCompatibleWithProvider(preferred, CliBridgeProvider.BridgeClaude))
+                if (claudeEnabled && !claudeTripped)
                 {
-                    return FormatClaudeCliBadge(preferred);
+                    string preferred = ResolveEffectiveCliModelOverride(CliBridgeProvider.BridgeClaude, settings, AiWorkload.DeepVisionGround);
+                    if (!string.IsNullOrEmpty(preferred))
+                    {
+                        return ClampBadgeLength(FormatClaudeCliBadge(preferred));
+                    }
+                    return "Claude Sonnet 5.6";
                 }
-                return "Claude Sonnet 5.6";
-            }
-            if (strategy == CliBridgeProvider.BridgeCodex)
-            {
-                return "Codex CLI";
+
+                return ClampBadgeLength(ResolveCliFailoverBadge(
+                    settings,
+                    CliBridgeProvider.BridgeClaude,
+                    claudeTripped,
+                    claudeEnabled,
+                    codexEnabled,
+                    claudeTripped,
+                    codexTripped));
             }
 
+            // 3. Explicit Codex CLI strategy
+            if (strategy == CliBridgeProvider.BridgeCodex)
+            {
+                if (codexEnabled && !codexTripped)
+                {
+                    string preferred = ResolveEffectiveCliModelOverride(CliBridgeProvider.BridgeCodex, settings, AiWorkload.DeepVisionGround);
+                    return ClampBadgeLength(FormatCodexCliBadge(preferred, false));
+                }
+
+                return ClampBadgeLength(ResolveCliFailoverBadge(
+                    settings,
+                    CliBridgeProvider.BridgeCodex,
+                    codexTripped,
+                    claudeEnabled,
+                    codexEnabled,
+                    claudeTripped,
+                    codexTripped));
+            }
+
+            // 4. Auto or explicit API provider strategy
             string preferredProvider = strategy == "auto" ? string.Empty : strategy;
             List<ProviderKeyEntry> keys = ProviderVault.GetAllActiveHealthyKeysOrdered(preferredProvider, string.Empty);
             if (keys != null && keys.Count > 0)
             {
-                return FormatBadgeForEntry(keys[0]);
+                for (int i = 0; i < keys.Count; i++)
+                {
+                    ProviderKeyEntry entry = keys[i];
+                    if (entry == null || !entry.Enabled) continue;
+                    string prov = (entry.Provider ?? string.Empty).Trim().ToLowerInvariant();
+                    if (prov == ProviderVault.ProviderGemini)
+                    {
+                        if (!IsGeminiEntryHealthyForAnyModel(entry)) continue;
+                    }
+                    else if (!IsNonGeminiEntryHealthy(entry, prov))
+                    {
+                        continue;
+                    }
+                    bool isReserve = IsApiProviderName(strategy) &&
+                                     !string.Equals(entry.Provider, strategy, StringComparison.OrdinalIgnoreCase);
+                    return ClampBadgeLength(FormatBadgeForEntry(entry, isReserve));
+                }
             }
 
-            bool claudeEnabled = settings == null || settings.EnableClaudeCliBridge;
-            bool codexEnabled = settings == null || settings.EnableCodexCliBridge;
+            if (HasHealthyGeminiApiKeyAvailable())
+            {
+                bool isReserve = IsApiProviderName(strategy) &&
+                                 !string.Equals(strategy, ProviderVault.ProviderGemini, StringComparison.OrdinalIgnoreCase);
+                return isReserve ? "Gemini 3 Flash (резерв)" : "Gemini 3 Flash";
+            }
 
-            if (claudeEnabled)
+            if (claudeEnabled && !claudeTripped)
             {
                 CliBridgeStatus claudeSt = CliBridgeProvider.GetCachedOrProbeStatus(CliBridgeProvider.BridgeClaude, false);
                 if (claudeSt != null && claudeSt.Installed)
@@ -182,7 +272,7 @@ namespace DeskDiveTray
                     return "Claude CLI";
                 }
             }
-            if (codexEnabled)
+            if (codexEnabled && !codexTripped)
             {
                 CliBridgeStatus codexSt = CliBridgeProvider.GetCachedOrProbeStatus(CliBridgeProvider.BridgeCodex, false);
                 if (codexSt != null && codexSt.Installed)
@@ -191,7 +281,165 @@ namespace DeskDiveTray
                 }
             }
 
+            if (claudeTripped && claudeEnabled && !codexEnabled)
+            {
+                return "Claude недоступен";
+            }
+            if (codexTripped && codexEnabled && !claudeEnabled)
+            {
+                return "Codex недоступен";
+            }
+
             return "ИИ не настроен";
+        }
+
+        public static string GetActiveFailoverNoticeRu(UserSettings settings, string lastActualModel)
+        {
+            string strategy = NormalizeStrategy(settings != null ? settings.ActiveProviderStrategy : "auto");
+            bool claudeEnabled = settings == null || settings.EnableClaudeCliBridge;
+            bool codexEnabled = settings == null || settings.EnableCodexCliBridge;
+
+            string clReason;
+            string clNotice;
+            int clRem;
+            bool claudeTripped = CliBridgeProvider.IsBridgeOnCircuitCooldown(
+                CliBridgeProvider.BridgeClaude, out clReason, out clNotice, out clRem);
+
+            string cxReason;
+            string cxNotice;
+            int cxRem;
+            bool codexTripped = CliBridgeProvider.IsBridgeOnCircuitCooldown(
+                CliBridgeProvider.BridgeCodex, out cxReason, out cxNotice, out cxRem);
+
+            string actualTrim = SanitizeModelLabelForBadge(lastActualModel);
+            string effectiveBadge = GetEffectiveActiveBrainBadgeText(settings, actualTrim);
+            string fallbackTarget = StripReserveSuffix(effectiveBadge);
+
+            if (strategy == CliBridgeProvider.BridgeClaude)
+            {
+                if (claudeTripped)
+                {
+                    return FormatCompactCliFailoverNoticeRu(
+                        CliBridgeProvider.BridgeClaude,
+                        clReason,
+                        clNotice,
+                        fallbackTarget,
+                        "Claude недоступен");
+                }
+                if (!string.IsNullOrEmpty(actualTrim) && !IsModelFromBridge(actualTrim, CliBridgeProvider.BridgeClaude))
+                {
+                    string served = FormatServedModelBadge(actualTrim, false);
+                    if (!string.IsNullOrEmpty(served))
+                    {
+                        return FitCompactFailoverNoticeRu("Claude CLI: сбой", "Claude: сбой", served);
+                    }
+                }
+                return string.Empty;
+            }
+
+            if (strategy == CliBridgeProvider.BridgeCodex)
+            {
+                if (codexTripped)
+                {
+                    return FormatCompactCliFailoverNoticeRu(
+                        CliBridgeProvider.BridgeCodex,
+                        cxReason,
+                        cxNotice,
+                        fallbackTarget,
+                        "Codex недоступен");
+                }
+                if (!string.IsNullOrEmpty(actualTrim) && !IsModelFromBridge(actualTrim, CliBridgeProvider.BridgeCodex))
+                {
+                    string served = FormatServedModelBadge(actualTrim, false);
+                    if (!string.IsNullOrEmpty(served))
+                    {
+                        return FitCompactFailoverNoticeRu("Codex CLI: сбой", "Codex: сбой", served);
+                    }
+                }
+                return string.Empty;
+            }
+
+            if (IsApiProviderName(strategy))
+            {
+                if (!string.IsNullOrEmpty(actualTrim) && !IsActualModelFromStrategy(actualTrim, strategy))
+                {
+                    string served = FormatServedModelBadge(actualTrim, false);
+                    if (!string.IsNullOrEmpty(served))
+                    {
+                        return FitCompactFailoverNoticeRu("Резерв", "Резерв", served);
+                    }
+                }
+                return string.Empty;
+            }
+
+            // strategy == "auto"
+            if (claudeTripped && claudeEnabled)
+            {
+                return FormatCompactCliFailoverNoticeRu(
+                    CliBridgeProvider.BridgeClaude,
+                    clReason,
+                    clNotice,
+                    fallbackTarget,
+                    "Claude недоступен");
+            }
+            if (codexTripped && codexEnabled)
+            {
+                return FormatCompactCliFailoverNoticeRu(
+                    CliBridgeProvider.BridgeCodex,
+                    cxReason,
+                    cxNotice,
+                    fallbackTarget,
+                    "Codex недоступен");
+            }
+
+            return string.Empty;
+        }
+
+        internal static bool IsGeminiTopHealthyFallbackKey()
+        {
+            try
+            {
+                List<ProviderKeyEntry> keys = ProviderVault.GetAllActiveHealthyKeysOrdered(string.Empty, string.Empty);
+                bool sawAnyVaultGeminiEntry = false;
+
+                if (keys != null)
+                {
+                    for (int i = 0; i < keys.Count; i++)
+                    {
+                        ProviderKeyEntry entry = keys[i];
+                        if (entry == null || !entry.Enabled) continue;
+
+                        string prov = (entry.Provider ?? string.Empty).Trim().ToLowerInvariant();
+                        if (prov == ProviderVault.ProviderGemini)
+                        {
+                            sawAnyVaultGeminiEntry = true;
+                            if (IsGeminiEntryHealthyForStandardChain(entry))
+                            {
+                                return true;
+                            }
+                            continue;
+                        }
+
+                        if (IsNonGeminiEntryHealthy(entry, prov))
+                        {
+                            // A higher-priority enabled healthy non-Gemini vault API key outranks Gemini
+                            return false;
+                        }
+                    }
+                }
+
+                if (sawAnyVaultGeminiEntry)
+                {
+                    // Vault has enabled Gemini key(s), all cooled down across the 3 standard models
+                    return false;
+                }
+
+                return !string.IsNullOrEmpty(ProviderVault.GetPrimaryGeminiKey());
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public static Dictionary<string, object> TryGenerateTurn(
@@ -208,10 +456,45 @@ namespace DeskDiveTray
             out int httpStatus,
             out string errorDetail)
         {
+            bool deferredToFastGemini;
+            return TryGenerateTurn(
+                settings,
+                systemPrompt,
+                geminiContents,
+                geminiTools,
+                workload,
+                includeGeminiKeys,
+                timeoutMs,
+                true,
+                cancel,
+                out usedProviderAndModel,
+                out elapsedMs,
+                out httpStatus,
+                out errorDetail,
+                out deferredToFastGemini);
+        }
+
+        public static Dictionary<string, object> TryGenerateTurn(
+            UserSettings settings,
+            string systemPrompt,
+            List<object> geminiContents,
+            List<object> geminiTools,
+            AiWorkload workload,
+            bool includeGeminiKeys,
+            int timeoutMs,
+            bool allowFastGeminiDefer,
+            CancellationToken cancel,
+            out string usedProviderAndModel,
+            out long elapsedMs,
+            out int httpStatus,
+            out string errorDetail,
+            out bool deferredToFastGemini)
+        {
             usedProviderAndModel = string.Empty;
             elapsedMs = 0;
             httpStatus = 0;
             errorDetail = string.Empty;
+            deferredToFastGemini = false;
 
             var totalSw = Stopwatch.StartNew();
             if (cancel.IsCancellationRequested)
@@ -233,64 +516,82 @@ namespace DeskDiveTray
             int lastHttp = 0;
 
             // 1. If user explicitly selected a local CLI subscription bridge, invoke it FIRST
+            //    (with 0ms circuit-breaker bypass; RC-3 unified priority prefers fast healthy API keys
+            //     in Step 2 / Gemini REST before falling back to a secondary CLI bridge in Step 3)
             if (strategy == CliBridgeProvider.BridgeClaude && claudeCliEnabled)
             {
                 triedClaudeCli = true;
-                Dictionary<string, object> cliResp = TryRunCliBridge(
-                    CliBridgeProvider.BridgeClaude,
-                    settings,
-                    systemPrompt,
-                    geminiContents,
-                    geminiTools,
-                    workload,
-                    effectiveTimeout,
-                    cancel,
-                    out usedProviderAndModel,
-                    out lastErr);
-                if (cliResp != null)
+                string clSkipErr;
+                if (IsCliBridgeCircuitTrippedAndLogSkip(CliBridgeProvider.BridgeClaude, out clSkipErr))
                 {
-                    totalSw.Stop();
-                    elapsedMs = totalSw.ElapsedMilliseconds;
-                    httpStatus = 200;
-                    errorDetail = string.Empty;
-                    return cliResp;
+                    lastErr = clSkipErr;
                 }
-                if (cancel.IsCancellationRequested)
+                else
                 {
-                    totalSw.Stop();
-                    elapsedMs = totalSw.ElapsedMilliseconds;
-                    errorDetail = "cancelled";
-                    return null;
+                    Dictionary<string, object> cliResp = TryRunCliBridge(
+                        CliBridgeProvider.BridgeClaude,
+                        settings,
+                        systemPrompt,
+                        geminiContents,
+                        geminiTools,
+                        workload,
+                        effectiveTimeout,
+                        cancel,
+                        out usedProviderAndModel,
+                        out lastErr);
+                    if (cliResp != null)
+                    {
+                        totalSw.Stop();
+                        elapsedMs = totalSw.ElapsedMilliseconds;
+                        httpStatus = 200;
+                        errorDetail = string.Empty;
+                        return cliResp;
+                    }
+                    if (cancel.IsCancellationRequested)
+                    {
+                        totalSw.Stop();
+                        elapsedMs = totalSw.ElapsedMilliseconds;
+                        errorDetail = "cancelled";
+                        return null;
+                    }
                 }
             }
             else if (strategy == CliBridgeProvider.BridgeCodex && codexCliEnabled)
             {
                 triedCodexCli = true;
-                Dictionary<string, object> cliResp = TryRunCliBridge(
-                    CliBridgeProvider.BridgeCodex,
-                    settings,
-                    systemPrompt,
-                    geminiContents,
-                    geminiTools,
-                    workload,
-                    effectiveTimeout,
-                    cancel,
-                    out usedProviderAndModel,
-                    out lastErr);
-                if (cliResp != null)
+                string cxSkipErr;
+                if (IsCliBridgeCircuitTrippedAndLogSkip(CliBridgeProvider.BridgeCodex, out cxSkipErr))
                 {
-                    totalSw.Stop();
-                    elapsedMs = totalSw.ElapsedMilliseconds;
-                    httpStatus = 200;
-                    errorDetail = string.Empty;
-                    return cliResp;
+                    lastErr = cxSkipErr;
                 }
-                if (cancel.IsCancellationRequested)
+                else
                 {
-                    totalSw.Stop();
-                    elapsedMs = totalSw.ElapsedMilliseconds;
-                    errorDetail = "cancelled";
-                    return null;
+                    Dictionary<string, object> cliResp = TryRunCliBridge(
+                        CliBridgeProvider.BridgeCodex,
+                        settings,
+                        systemPrompt,
+                        geminiContents,
+                        geminiTools,
+                        workload,
+                        effectiveTimeout,
+                        cancel,
+                        out usedProviderAndModel,
+                        out lastErr);
+                    if (cliResp != null)
+                    {
+                        totalSw.Stop();
+                        elapsedMs = totalSw.ElapsedMilliseconds;
+                        httpStatus = 200;
+                        errorDetail = string.Empty;
+                        return cliResp;
+                    }
+                    if (cancel.IsCancellationRequested)
+                    {
+                        totalSw.Stop();
+                        elapsedMs = totalSw.ElapsedMilliseconds;
+                        errorDetail = "cancelled";
+                        return null;
+                    }
                 }
             }
 
@@ -372,62 +673,126 @@ namespace DeskDiveTray
                 }
             }
 
+            // RC-3 / S2-1 unified priority: when an explicit primary CLI (claude_cli/codex_cli) just failed or was
+            // circuit-tripped AND caller handles Gemini REST next (allowFastGeminiDefer && !includeGeminiKeys) AND
+            // a fast healthy Gemini API key is available, defer immediately (0ms) to Gemini REST instead of blocking
+            // Step 1 on a cold probe+boot of the secondary CLI bridge. When allowFastGeminiDefer == false (e.g. Step 3
+            // after Gemini exhausted RPD) OR NO healthy Gemini API key exists (zero-API-key mode), proceed to Step 3!
+            bool isExplicitCliStrategy =
+                strategy == CliBridgeProvider.BridgeClaude ||
+                strategy == CliBridgeProvider.BridgeCodex;
+            if (allowFastGeminiDefer &&
+                !cancel.IsCancellationRequested &&
+                isExplicitCliStrategy &&
+                !includeGeminiKeys &&
+                HasHealthyGeminiApiKeyAvailable())
+            {
+                deferredToFastGemini = true;
+                totalSw.Stop();
+                elapsedMs = totalSw.ElapsedMilliseconds;
+                httpStatus = lastHttp;
+                errorDetail = string.IsNullOrEmpty(lastErr)
+                    ? "cli_deferred_to_fast_gemini"
+                    : SecurityPolicy.ScrubSecretsForLog(lastErr);
+                TrayLogger.Log(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "ROUTER_CLI_DEFER_FAST_GEMINI strategy={0} ms={1}",
+                    strategy,
+                    elapsedMs));
+                return null;
+            }
+
             // 3. Automatic zero-API-key / quota-exhaustion failover to official local CLI subscription bridges
+            //    (0ms circuit-breaker bypass checked BEFORE any probe or process launch!)
             if (!cancel.IsCancellationRequested && claudeCliEnabled && !triedClaudeCli)
             {
-                CliBridgeStatus st = CliBridgeProvider.GetCachedOrProbeStatus(CliBridgeProvider.BridgeClaude, true);
-                if (st != null && st.Installed && st.LoggedIn)
+                triedClaudeCli = true;
+                string clSkipErr;
+                if (IsCliBridgeCircuitTrippedAndLogSkip(CliBridgeProvider.BridgeClaude, out clSkipErr))
                 {
-                    string cliErr;
-                    Dictionary<string, object> cliResp = TryRunCliBridge(
-                        CliBridgeProvider.BridgeClaude,
-                        settings,
-                        systemPrompt,
-                        geminiContents,
-                        geminiTools,
-                        workload,
-                        effectiveTimeout,
-                        cancel,
-                        out usedProviderAndModel,
-                        out cliErr);
-                    if (cliResp != null)
+                    if (string.IsNullOrEmpty(lastErr)) lastErr = clSkipErr;
+                }
+                else
+                {
+                    CliBridgeStatus st = CliBridgeProvider.GetCachedOrProbeStatus(CliBridgeProvider.BridgeClaude, true);
+                    if (st != null && st.Installed && st.LoggedIn)
                     {
-                        totalSw.Stop();
-                        elapsedMs = totalSw.ElapsedMilliseconds;
-                        httpStatus = 200;
-                        errorDetail = string.Empty;
-                        return cliResp;
+                        string cliErr;
+                        Dictionary<string, object> cliResp = TryRunCliBridge(
+                            CliBridgeProvider.BridgeClaude,
+                            settings,
+                            systemPrompt,
+                            geminiContents,
+                            geminiTools,
+                            workload,
+                            effectiveTimeout,
+                            cancel,
+                            out usedProviderAndModel,
+                            out cliErr);
+                        if (cliResp != null)
+                        {
+                            totalSw.Stop();
+                            elapsedMs = totalSw.ElapsedMilliseconds;
+                            httpStatus = 200;
+                            errorDetail = string.Empty;
+                            if (strategy == CliBridgeProvider.BridgeCodex)
+                            {
+                                TrayLogger.Log(string.Format(
+                                    CultureInfo.InvariantCulture,
+                                    "ROUTER_CLI_FAILOVER from=codex_cli to=claude_cli brain={0} ms={1}",
+                                    usedProviderAndModel ?? CliBridgeProvider.BridgeClaude,
+                                    elapsedMs));
+                            }
+                            return cliResp;
+                        }
+                        if (!string.IsNullOrEmpty(cliErr)) lastErr = cliErr;
                     }
-                    if (!string.IsNullOrEmpty(cliErr)) lastErr = cliErr;
                 }
             }
 
             if (!cancel.IsCancellationRequested && codexCliEnabled && !triedCodexCli)
             {
-                CliBridgeStatus st = CliBridgeProvider.GetCachedOrProbeStatus(CliBridgeProvider.BridgeCodex, true);
-                if (st != null && st.Installed && st.LoggedIn)
+                triedCodexCli = true;
+                string cxSkipErr;
+                if (IsCliBridgeCircuitTrippedAndLogSkip(CliBridgeProvider.BridgeCodex, out cxSkipErr))
                 {
-                    string cliErr;
-                    Dictionary<string, object> cliResp = TryRunCliBridge(
-                        CliBridgeProvider.BridgeCodex,
-                        settings,
-                        systemPrompt,
-                        geminiContents,
-                        geminiTools,
-                        workload,
-                        effectiveTimeout,
-                        cancel,
-                        out usedProviderAndModel,
-                        out cliErr);
-                    if (cliResp != null)
+                    if (string.IsNullOrEmpty(lastErr)) lastErr = cxSkipErr;
+                }
+                else
+                {
+                    CliBridgeStatus st = CliBridgeProvider.GetCachedOrProbeStatus(CliBridgeProvider.BridgeCodex, true);
+                    if (st != null && st.Installed && st.LoggedIn)
                     {
-                        totalSw.Stop();
-                        elapsedMs = totalSw.ElapsedMilliseconds;
-                        httpStatus = 200;
-                        errorDetail = string.Empty;
-                        return cliResp;
+                        string cliErr;
+                        Dictionary<string, object> cliResp = TryRunCliBridge(
+                            CliBridgeProvider.BridgeCodex,
+                            settings,
+                            systemPrompt,
+                            geminiContents,
+                            geminiTools,
+                            workload,
+                            effectiveTimeout,
+                            cancel,
+                            out usedProviderAndModel,
+                            out cliErr);
+                        if (cliResp != null)
+                        {
+                            totalSw.Stop();
+                            elapsedMs = totalSw.ElapsedMilliseconds;
+                            httpStatus = 200;
+                            errorDetail = string.Empty;
+                            if (strategy == CliBridgeProvider.BridgeClaude)
+                            {
+                                TrayLogger.Log(string.Format(
+                                    CultureInfo.InvariantCulture,
+                                    "ROUTER_CLI_FAILOVER from=claude_cli to=codex_cli brain={0} ms={1}",
+                                    usedProviderAndModel ?? CliBridgeProvider.BridgeCodex,
+                                    elapsedMs));
+                            }
+                            return cliResp;
+                        }
+                        if (!string.IsNullOrEmpty(cliErr)) lastErr = cliErr;
                     }
-                    if (!string.IsNullOrEmpty(cliErr)) lastErr = cliErr;
                 }
             }
 
@@ -583,10 +948,20 @@ namespace DeskDiveTray
                 var cliSw = Stopwatch.StartNew();
                 CliBridgeStatus st = CliBridgeProvider.ProbeClaudeCodeCli();
                 cliSw.Stop();
-                result.Ok = st.Installed && st.LoggedIn;
-                result.Tier = st.LoggedIn ? "subscription" : "unknown";
                 result.Model = SelectSmartModelForProvider(prov, "subscription", AiWorkload.DeepVisionGround, entry.ModelOverride);
                 result.LatencyMs = cliSw.ElapsedMilliseconds;
+                string cdReason;
+                string cdNotice;
+                int cdRem;
+                if (CliBridgeProvider.IsBridgeOnCircuitCooldown(prov, out cdReason, out cdNotice, out cdRem))
+                {
+                    result.Ok = false;
+                    result.Tier = st.LoggedIn ? "subscription" : "unknown";
+                    result.MessageRu = BuildFriendlyCliCircuitNoticeRu(prov, cdReason, cdNotice);
+                    return result;
+                }
+                result.Ok = st.Installed && st.LoggedIn;
+                result.Tier = st.LoggedIn ? "subscription" : "unknown";
                 result.MessageRu = st.SummaryRu;
                 return result;
             }
@@ -596,10 +971,20 @@ namespace DeskDiveTray
                 var cliSw = Stopwatch.StartNew();
                 CliBridgeStatus st = CliBridgeProvider.ProbeCodexCli();
                 cliSw.Stop();
-                result.Ok = st.Installed && st.LoggedIn;
-                result.Tier = st.LoggedIn ? "subscription" : "unknown";
                 result.Model = SelectSmartModelForProvider(prov, "subscription", AiWorkload.DeepVisionGround, entry.ModelOverride);
                 result.LatencyMs = cliSw.ElapsedMilliseconds;
+                string cdReason;
+                string cdNotice;
+                int cdRem;
+                if (CliBridgeProvider.IsBridgeOnCircuitCooldown(prov, out cdReason, out cdNotice, out cdRem))
+                {
+                    result.Ok = false;
+                    result.Tier = st.LoggedIn ? "subscription" : "unknown";
+                    result.MessageRu = BuildFriendlyCliCircuitNoticeRu(prov, cdReason, cdNotice);
+                    return result;
+                }
+                result.Ok = st.Installed && st.LoggedIn;
+                result.Tier = st.LoggedIn ? "subscription" : "unknown";
                 result.MessageRu = st.SummaryRu;
                 return result;
             }
@@ -1037,7 +1422,7 @@ namespace DeskDiveTray
             if (model.IndexOf("gemini-3", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 var thinkCfg = new Dictionary<string, object>(1, StringComparer.Ordinal);
-                thinkCfg["thinkingLevel"] = workload == AiWorkload.DeepVisionGround ? "HIGH" : "LOW";
+                thinkCfg["thinkingLevel"] = workload == AiWorkload.DeepVisionGround ? "MEDIUM" : "LOW";
                 genCfg["thinkingConfig"] = thinkCfg;
             }
             bodyObj["generationConfig"] = genCfg;
@@ -1427,6 +1812,19 @@ namespace DeskDiveTray
             out string usedProviderAndModel,
             out string errorDetail)
         {
+            usedProviderAndModel = string.Empty;
+            errorDetail = string.Empty;
+
+            // Defense-in-depth 0ms circuit-breaker guard before invoking CliBridgeProvider
+            string cdReason;
+            string cdNotice;
+            int cdRemSec;
+            if (CliBridgeProvider.IsBridgeOnCircuitCooldown(bridgeName, out cdReason, out cdNotice, out cdRemSec))
+            {
+                errorDetail = FormatCliCircuitSkipError(bridgeName, cdReason);
+                return null;
+            }
+
             string modelOverride = ResolveEffectiveCliModelOverride(bridgeName, settings, workload);
             long cliMs;
             Dictionary<string, object> resp = CliBridgeProvider.TryExecuteTurn(
@@ -1444,9 +1842,56 @@ namespace DeskDiveTray
             return resp;
         }
 
+        private static bool IsCliBridgeCircuitTrippedAndLogSkip(string bridgeName, out string skipErrorDetail)
+        {
+            skipErrorDetail = string.Empty;
+            string cdReason;
+            string cdNotice;
+            int cdRemSec;
+            if (!CliBridgeProvider.IsBridgeOnCircuitCooldown(bridgeName, out cdReason, out cdNotice, out cdRemSec))
+            {
+                return false;
+            }
+
+            string safeReason = string.IsNullOrWhiteSpace(cdReason)
+                ? "tripped"
+                : SecurityPolicy.ScrubSecretsForLog(TrimForLog(cdReason, 64));
+            skipErrorDetail = FormatCliCircuitSkipError(bridgeName, safeReason);
+
+            TrayLogger.Log(string.Format(
+                CultureInfo.InvariantCulture,
+                "ROUTER_CLI_CIRCUIT_SKIP bridge={0} reason={1} rem_s={2}",
+                bridgeName ?? string.Empty,
+                safeReason,
+                cdRemSec));
+            return true;
+        }
+
+        private static string FormatCliCircuitSkipError(string bridgeName, string reasonCode)
+        {
+            string b = string.IsNullOrWhiteSpace(bridgeName) ? "cli" : bridgeName.Trim().ToLowerInvariant();
+            string r = string.IsNullOrWhiteSpace(reasonCode) ? "tripped" : reasonCode.Trim().ToLowerInvariant();
+            return "cli_circuit_open:" + b + ":" + r;
+        }
+
         private static string ResolveEffectiveCliModelOverride(string bridgeName, UserSettings settings, AiWorkload workload)
         {
             if (settings == null || string.IsNullOrWhiteSpace(bridgeName)) return string.Empty;
+            string normBridge = bridgeName.Trim().ToLowerInvariant();
+
+            if (normBridge == CliBridgeProvider.BridgeClaude &&
+                !string.IsNullOrWhiteSpace(settings.PreferredClaudeCliModel) &&
+                IsModelCompatibleWithProvider(settings.PreferredClaudeCliModel.Trim(), normBridge))
+            {
+                return settings.PreferredClaudeCliModel.Trim();
+            }
+            if (normBridge == CliBridgeProvider.BridgeCodex &&
+                !string.IsNullOrWhiteSpace(settings.PreferredCodexCliModel) &&
+                IsModelCompatibleWithProvider(settings.PreferredCodexCliModel.Trim(), normBridge))
+            {
+                return settings.PreferredCodexCliModel.Trim();
+            }
+
             string preferred = workload == AiWorkload.VoiceFastAction
                 ? settings.PreferredFastModel
                 : settings.PreferredSmartModel;
@@ -1455,7 +1900,7 @@ namespace DeskDiveTray
                 preferred = settings.PreferredSmartModel;
             }
             if (!string.IsNullOrWhiteSpace(preferred) &&
-                IsModelCompatibleWithProvider(preferred.Trim(), bridgeName))
+                IsModelCompatibleWithProvider(preferred.Trim(), normBridge))
             {
                 return preferred.Trim();
             }
@@ -1470,6 +1915,563 @@ namespace DeskDiveTray
             if (m.IndexOf("haiku", StringComparison.Ordinal) >= 0) return "Claude Haiku";
             if (m.IndexOf("sonnet", StringComparison.Ordinal) >= 0) return "Claude Sonnet";
             return "Claude CLI";
+        }
+
+        private static string FormatCodexCliBadge(string model, bool isReserve)
+        {
+            string m = (model ?? string.Empty).Trim().ToLowerInvariant();
+            string label;
+            if (m.IndexOf("6.3", StringComparison.Ordinal) >= 0) label = "Codex GPT-6.3 Astra";
+            else if (m.IndexOf("6.2", StringComparison.Ordinal) >= 0) label = "Codex GPT-6.2 Astra";
+            else if (m.IndexOf("5.1", StringComparison.Ordinal) >= 0) label = "Codex GPT-5.1";
+            else if (m.IndexOf("5-mini", StringComparison.Ordinal) >= 0) label = "Codex GPT-5 Mini";
+            else if (string.IsNullOrEmpty(m)) label = "Codex GPT-6.3 Astra";
+            else label = "Codex CLI";
+            return isReserve ? (label + " (резерв)") : label;
+        }
+
+        private static string ResolveCliFailoverBadge(
+            UserSettings settings,
+            string primaryBridge,
+            bool primaryTripped,
+            bool claudeEnabled,
+            bool codexEnabled,
+            bool claudeTripped,
+            bool codexTripped)
+        {
+            bool primaryIsClaude = string.Equals(primaryBridge, CliBridgeProvider.BridgeClaude, StringComparison.OrdinalIgnoreCase);
+            string peerBridge = primaryIsClaude ? CliBridgeProvider.BridgeCodex : CliBridgeProvider.BridgeClaude;
+            bool peerEnabled = primaryIsClaude ? codexEnabled : claudeEnabled;
+            bool peerTripped = primaryIsClaude ? codexTripped : claudeTripped;
+
+            // RC-3 / S2-1 unified priority: MUST match runtime failover order!
+            // 1. Healthy API keys in vault (fast Gemini 3 Flash / OpenAI / Anthropic / OpenRouter / Custom)
+            List<ProviderKeyEntry> keys = ProviderVault.GetAllActiveHealthyKeysOrdered(string.Empty, string.Empty);
+            if (keys != null && keys.Count > 0)
+            {
+                for (int i = 0; i < keys.Count; i++)
+                {
+                    ProviderKeyEntry entry = keys[i];
+                    if (entry == null || !entry.Enabled) continue;
+                    string prov = (entry.Provider ?? string.Empty).Trim().ToLowerInvariant();
+                    if (prov == ProviderVault.ProviderGemini)
+                    {
+                        if (!IsGeminiEntryHealthyForStandardChain(entry)) continue;
+                    }
+                    else if (!IsNonGeminiEntryHealthy(entry, prov))
+                    {
+                        continue;
+                    }
+                    return FormatBadgeForEntry(entry, true);
+                }
+            }
+
+            // 2. Legacy/env Gemini API key fallback
+            if (HasHealthyGeminiApiKeyAvailable())
+            {
+                return "Gemini 3 Flash (резерв)";
+            }
+
+            // 3. Zero-API-key subscription-only failover: healthy verified peer CLI subscription
+            CliBridgeStatus peerSt = null;
+            if (peerEnabled && !peerTripped)
+            {
+                peerSt = CliBridgeProvider.GetCachedOrProbeStatus(peerBridge, false);
+                if (peerSt != null && peerSt.Installed && peerSt.LoggedIn)
+                {
+                    if (primaryIsClaude)
+                    {
+                        string cxPref = ResolveEffectiveCliModelOverride(CliBridgeProvider.BridgeCodex, settings, AiWorkload.DeepVisionGround);
+                        return FormatCodexCliBadge(cxPref, true);
+                    }
+                    string clPref = ResolveEffectiveCliModelOverride(CliBridgeProvider.BridgeClaude, settings, AiWorkload.DeepVisionGround);
+                    return FormatClaudeCliBadge(string.IsNullOrEmpty(clPref) ? "claude-sonnet-5-6" : clPref) + " (резерв)";
+                }
+            }
+
+            // 4. Installed (not yet probed) peer CLI bridge (only when NO healthy API key exists)
+            if (peerSt != null && peerSt.Installed)
+            {
+                return primaryIsClaude ? "Codex CLI (резерв)" : "Claude CLI (резерв)";
+            }
+
+            // 5. No fallback available: NEVER lie that the tripped bridge is active!
+            if (primaryTripped)
+            {
+                return primaryIsClaude ? "Claude недоступен" : "Codex недоступен";
+            }
+            return "ИИ не настроен";
+        }
+
+        private static bool IsGeminiEntryHealthyForStandardChain(ProviderKeyEntry entry)
+        {
+            if (entry == null || !entry.Enabled || string.IsNullOrWhiteSpace(entry.ApiKey))
+            {
+                return false;
+            }
+            if (string.IsNullOrEmpty(entry.Id))
+            {
+                return true;
+            }
+            return !ProviderVault.IsKeyModelOnCooldown(entry.Id, "gemini-3-flash-preview") ||
+                   !ProviderVault.IsKeyModelOnCooldown(entry.Id, "gemini-3.1-flash-lite") ||
+                   !ProviderVault.IsKeyModelOnCooldown(entry.Id, "gemini-3.5-flash-lite");
+        }
+
+        private static bool IsGeminiEntryHealthyForAnyModel(ProviderKeyEntry entry)
+        {
+            if (entry == null || !entry.Enabled || string.IsNullOrWhiteSpace(entry.ApiKey))
+            {
+                return false;
+            }
+            if (string.IsNullOrEmpty(entry.Id))
+            {
+                return true;
+            }
+            if (!string.IsNullOrWhiteSpace(entry.ModelOverride) &&
+                !ProviderVault.IsKeyModelOnCooldown(entry.Id, entry.ModelOverride.Trim()))
+            {
+                return true;
+            }
+            return IsGeminiEntryHealthyForStandardChain(entry);
+        }
+
+        private static bool IsNonGeminiEntryHealthy(ProviderKeyEntry entry, string normalizedProvider)
+        {
+            if (entry == null || !entry.Enabled)
+            {
+                return false;
+            }
+            if (normalizedProvider != ProviderVault.ProviderCustom && string.IsNullOrWhiteSpace(entry.ApiKey))
+            {
+                return false;
+            }
+            if (string.IsNullOrEmpty(entry.Id))
+            {
+                return true;
+            }
+            string fastModel = SelectSmartModelForProvider(normalizedProvider, entry.DetectedTier, AiWorkload.VoiceFastAction, entry.ModelOverride);
+            string deepModel = SelectSmartModelForProvider(normalizedProvider, entry.DetectedTier, AiWorkload.DeepVisionGround, entry.ModelOverride);
+            return !ProviderVault.IsKeyModelOnCooldown(entry.Id, fastModel) ||
+                   !ProviderVault.IsKeyModelOnCooldown(entry.Id, deepModel);
+        }
+
+        private static string ResolveTopUncooledGeminiModel(ProviderKeyEntry entry)
+        {
+            string[] chain = new string[]
+            {
+                "gemini-3-flash-preview",
+                "gemini-3.1-flash-lite",
+                "gemini-3.5-flash-lite"
+            };
+            if (entry != null && !string.IsNullOrEmpty(entry.Id))
+            {
+                for (int i = 0; i < chain.Length; i++)
+                {
+                    if (!ProviderVault.IsKeyModelOnCooldown(entry.Id, chain[i]))
+                    {
+                        return chain[i];
+                    }
+                }
+            }
+            return chain[0];
+        }
+
+        private static bool HasHealthyGeminiApiKeyAvailable()
+        {
+            try
+            {
+                List<ProviderKeyEntry> gemKeys = ProviderVault.GetActiveHealthyKeys(ProviderVault.ProviderGemini, string.Empty);
+                if (gemKeys != null && gemKeys.Count > 0)
+                {
+                    for (int i = 0; i < gemKeys.Count; i++)
+                    {
+                        if (IsGeminiEntryHealthyForStandardChain(gemKeys[i]))
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                return !string.IsNullOrEmpty(ProviderVault.GetPrimaryGeminiKey());
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string SanitizeModelLabelForBadge(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+            string s = raw.Trim();
+            if (s.IndexOf("AIza", StringComparison.Ordinal) >= 0 ||
+                s.IndexOf("sk-", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return string.Empty;
+            }
+            s = s.Replace("\r", " ").Replace("\n", " ").Trim();
+            if (s.Length > 96)
+            {
+                s = s.Substring(0, 96);
+            }
+            return s;
+        }
+
+        private static bool IsModelFromBridge(string model, string bridgeName)
+        {
+            if (string.IsNullOrWhiteSpace(model) || string.IsNullOrWhiteSpace(bridgeName)) return false;
+            string m = model.Trim().ToLowerInvariant();
+            string b = bridgeName.Trim().ToLowerInvariant();
+
+            if (b == CliBridgeProvider.BridgeClaude)
+            {
+                return m.StartsWith("claude_cli:", StringComparison.Ordinal) ||
+                       m == CliBridgeProvider.BridgeClaude ||
+                       m.StartsWith("claude-", StringComparison.Ordinal) ||
+                       m == "sonnet" || m == "haiku" || m == "opus";
+            }
+            if (b == CliBridgeProvider.BridgeCodex)
+            {
+                return m.StartsWith("codex_cli:", StringComparison.Ordinal) ||
+                       m == CliBridgeProvider.BridgeCodex ||
+                       m.StartsWith("codex", StringComparison.Ordinal) ||
+                       m.IndexOf("astra", StringComparison.Ordinal) >= 0;
+            }
+            return false;
+        }
+
+        private static bool IsActualModelFromStrategy(string model, string strategy)
+        {
+            if (string.IsNullOrWhiteSpace(model) || string.IsNullOrWhiteSpace(strategy)) return false;
+            string m = model.Trim().ToLowerInvariant();
+            string s = strategy.Trim().ToLowerInvariant();
+
+            if (s == CliBridgeProvider.BridgeClaude || s == CliBridgeProvider.BridgeCodex)
+            {
+                return IsModelFromBridge(m, s);
+            }
+            if (s == ProviderVault.ProviderGemini)
+            {
+                return m.StartsWith("gemini", StringComparison.Ordinal) ||
+                       m.StartsWith("live:", StringComparison.Ordinal);
+            }
+            if (s == ProviderVault.ProviderOpenAi)
+            {
+                if (m.StartsWith("openai:", StringComparison.Ordinal)) return true;
+                if (m.StartsWith("codex_cli:", StringComparison.Ordinal) || m.IndexOf("astra", StringComparison.Ordinal) >= 0) return false;
+                return m.StartsWith("gpt-", StringComparison.Ordinal) ||
+                       m.StartsWith("o1", StringComparison.Ordinal) ||
+                       m.StartsWith("o3", StringComparison.Ordinal) ||
+                       m.StartsWith("o4", StringComparison.Ordinal);
+            }
+            if (s == ProviderVault.ProviderAnthropic)
+            {
+                return m.StartsWith("anthropic:", StringComparison.Ordinal);
+            }
+            if (s == ProviderVault.ProviderOpenRouter)
+            {
+                return m.StartsWith("openrouter:", StringComparison.Ordinal);
+            }
+            if (s == ProviderVault.ProviderCustom)
+            {
+                return m.StartsWith("custom:", StringComparison.Ordinal) ||
+                       m.StartsWith("deepseek", StringComparison.Ordinal);
+            }
+            return true;
+        }
+
+        private static string FormatServedModelBadge(string actualModel, bool isReserve)
+        {
+            if (string.IsNullOrWhiteSpace(actualModel)) return string.Empty;
+            string raw = actualModel.Trim();
+            string prefix = string.Empty;
+            string modelPart = raw;
+
+            int colonIdx = raw.IndexOf(':');
+            if (colonIdx > 0 && colonIdx < raw.Length - 1)
+            {
+                prefix = raw.Substring(0, colonIdx).Trim().ToLowerInvariant();
+                modelPart = raw.Substring(colonIdx + 1).Trim();
+            }
+
+            string m = modelPart.ToLowerInvariant();
+            string label;
+
+            if (prefix == CliBridgeProvider.BridgeClaude || (string.IsNullOrEmpty(prefix) && m.StartsWith("claude-", StringComparison.Ordinal)))
+            {
+                label = FormatClaudeCliBadge(modelPart);
+            }
+            else if (prefix == CliBridgeProvider.BridgeCodex || m.IndexOf("astra", StringComparison.Ordinal) >= 0)
+            {
+                label = FormatCodexCliBadge(modelPart, false);
+            }
+            else if (prefix == "live")
+            {
+                label = "Gemini Live";
+            }
+            else if (prefix == ProviderVault.ProviderGemini || m.StartsWith("gemini", StringComparison.Ordinal))
+            {
+                if (m.IndexOf("3.1-flash-lite", StringComparison.Ordinal) >= 0) label = "Gemini 3.1 Lite";
+                else if (m.IndexOf("3.5-flash-lite", StringComparison.Ordinal) >= 0) label = "Gemini 3.5 Lite";
+                else if (m.IndexOf("3-flash", StringComparison.Ordinal) >= 0) label = "Gemini 3 Flash";
+                else if (m.IndexOf("3.8-flash", StringComparison.Ordinal) >= 0) label = "Gemini 3.8 Flash";
+                else if (m.IndexOf("3.5-flash", StringComparison.Ordinal) >= 0) label = "Gemini 3.5 Flash";
+                else if (m.IndexOf("2.5-pro", StringComparison.Ordinal) >= 0) label = "Gemini 2.5 Pro";
+                else if (m.IndexOf("2.5-flash", StringComparison.Ordinal) >= 0) label = "Gemini 2.5 Flash";
+                else label = "Gemini";
+            }
+            else if (prefix == ProviderVault.ProviderAnthropic)
+            {
+                if (m.IndexOf("haiku", StringComparison.Ordinal) >= 0) label = "Claude Haiku API";
+                else if (m.IndexOf("opus", StringComparison.Ordinal) >= 0) label = "Claude Opus API";
+                else label = "Claude Sonnet API";
+            }
+            else if (prefix == ProviderVault.ProviderOpenAi || m.StartsWith("gpt-", StringComparison.Ordinal))
+            {
+                if (m.IndexOf("4.1-mini", StringComparison.Ordinal) >= 0) label = "OpenAI GPT-4.1 Mini";
+                else if (m.IndexOf("4.1", StringComparison.Ordinal) >= 0) label = "OpenAI GPT-4.1";
+                else label = "OpenAI";
+            }
+            else if (prefix == ProviderVault.ProviderOpenRouter)
+            {
+                label = "OpenRouter";
+            }
+            else if (prefix == ProviderVault.ProviderCustom)
+            {
+                label = m.IndexOf("deepseek", StringComparison.Ordinal) >= 0 ? "DeepSeek" : "Custom API";
+            }
+            else
+            {
+                label = modelPart;
+            }
+
+            return isReserve ? (label + " (резерв)") : label;
+        }
+
+        private static string BuildFriendlyCliCircuitNoticeRu(string bridgeName, string reasonCode, string noticeRu)
+        {
+            bool isClaude = string.Equals(bridgeName, CliBridgeProvider.BridgeClaude, StringComparison.OrdinalIgnoreCase);
+            string label = isClaude ? "Claude CLI" : "Codex CLI";
+            string r = (reasonCode ?? string.Empty).Trim().ToLowerInvariant();
+            string cleanedRaw = StripRedundantFailoverTailRu(noticeRu);
+
+            if (r.IndexOf("bill", StringComparison.Ordinal) >= 0 ||
+                r.IndexOf("pay", StringComparison.Ordinal) >= 0 ||
+                r.IndexOf("past_due", StringComparison.Ordinal) >= 0)
+            {
+                return label + ": оплата просрочена";
+            }
+            if (r.IndexOf("auth", StringComparison.Ordinal) >= 0 ||
+                r.IndexOf("login", StringComparison.Ordinal) >= 0 ||
+                r.IndexOf("401", StringComparison.Ordinal) >= 0 ||
+                r.IndexOf("403", StringComparison.Ordinal) >= 0)
+            {
+                return label + ": требуется вход";
+            }
+            if (r.IndexOf("quota", StringComparison.Ordinal) >= 0 ||
+                r.IndexOf("limit", StringComparison.Ordinal) >= 0 ||
+                r.IndexOf("rate", StringComparison.Ordinal) >= 0 ||
+                r.IndexOf("429", StringComparison.Ordinal) >= 0)
+            {
+                string resetWin = ExtractShortResetWindowRu(cleanedRaw);
+                if (!string.IsNullOrEmpty(resetWin))
+                {
+                    return label + ": лимит (" + resetWin + ")";
+                }
+                return label + ": лимит исчерпан";
+            }
+            if (!string.IsNullOrWhiteSpace(cleanedRaw))
+            {
+                return cleanedRaw;
+            }
+            return label + ": временно на паузе";
+        }
+
+        private static string FormatCompactCliFailoverNoticeRu(
+            string bridgeName,
+            string reasonCode,
+            string rawNoticeRu,
+            string fallbackTarget,
+            string unavailableLabel)
+        {
+            bool isClaude = string.Equals(bridgeName, CliBridgeProvider.BridgeClaude, StringComparison.OrdinalIgnoreCase);
+            string fullBridge = isClaude ? "Claude CLI" : "Codex CLI";
+            string shortBridge = isClaude ? "Claude" : "Codex";
+            string r = (reasonCode ?? string.Empty).Trim().ToLowerInvariant();
+            string cleanedRaw = StripRedundantFailoverTailRu(rawNoticeRu);
+
+            bool hasTarget = !string.IsNullOrWhiteSpace(fallbackTarget) &&
+                             !string.Equals(fallbackTarget, unavailableLabel, StringComparison.OrdinalIgnoreCase) &&
+                             !string.Equals(fallbackTarget, "ИИ не настроен", StringComparison.OrdinalIgnoreCase);
+
+            string preferredPrefix;
+            string shortPrefix;
+
+            if (r.IndexOf("bill", StringComparison.Ordinal) >= 0 ||
+                r.IndexOf("pay", StringComparison.Ordinal) >= 0 ||
+                r.IndexOf("past_due", StringComparison.Ordinal) >= 0)
+            {
+                preferredPrefix = fullBridge + ": оплата просрочена";
+                shortPrefix = shortBridge + ": оплата";
+            }
+            else if (r.IndexOf("auth", StringComparison.Ordinal) >= 0 ||
+                     r.IndexOf("login", StringComparison.Ordinal) >= 0 ||
+                     r.IndexOf("401", StringComparison.Ordinal) >= 0 ||
+                     r.IndexOf("403", StringComparison.Ordinal) >= 0)
+            {
+                preferredPrefix = fullBridge + ": нужен вход";
+                shortPrefix = shortBridge + ": вход";
+            }
+            else if (r.IndexOf("quota", StringComparison.Ordinal) >= 0 ||
+                     r.IndexOf("limit", StringComparison.Ordinal) >= 0 ||
+                     r.IndexOf("rate", StringComparison.Ordinal) >= 0 ||
+                     r.IndexOf("429", StringComparison.Ordinal) >= 0)
+            {
+                string resetWin = ExtractShortResetWindowRu(cleanedRaw);
+                if (!string.IsNullOrEmpty(resetWin))
+                {
+                    preferredPrefix = fullBridge + ": лимит (" + resetWin + ")";
+                    shortPrefix = fullBridge + ": лимит";
+                }
+                else
+                {
+                    preferredPrefix = fullBridge + ": лимит исчерпан";
+                    shortPrefix = shortBridge + ": лимит";
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(cleanedRaw))
+            {
+                preferredPrefix = cleanedRaw;
+                shortPrefix = fullBridge + ": на паузе";
+            }
+            else
+            {
+                preferredPrefix = fullBridge + ": на паузе";
+                shortPrefix = shortBridge + ": пауза";
+            }
+
+            if (!hasTarget)
+            {
+                return preferredPrefix.Length <= 58 ? preferredPrefix : shortPrefix;
+            }
+
+            return FitCompactFailoverNoticeRu(preferredPrefix, shortPrefix, fallbackTarget.Trim());
+        }
+
+        private static string FitCompactFailoverNoticeRu(string preferredPrefix, string shortPrefix, string target)
+        {
+            const int maxCompactLen = 58;
+            const string arrow = " \u2192 ";
+
+            string pref = (preferredPrefix ?? string.Empty).Trim();
+            string shrt = (shortPrefix ?? string.Empty).Trim();
+            string tgt = (target ?? string.Empty).Trim();
+
+            if (string.IsNullOrEmpty(tgt))
+            {
+                return pref.Length <= maxCompactLen ? pref : shrt;
+            }
+
+            if (pref.IndexOf(tgt, StringComparison.OrdinalIgnoreCase) >= 0 && pref.Length <= maxCompactLen)
+            {
+                return pref;
+            }
+
+            string candidate = pref + arrow + tgt;
+            if (candidate.Length <= maxCompactLen)
+            {
+                return candidate;
+            }
+
+            string compact = shrt + arrow + tgt;
+            if (compact.Length <= maxCompactLen)
+            {
+                return compact;
+            }
+
+            int colonIdx = shrt.IndexOf(':');
+            if (colonIdx > 0)
+            {
+                string bare = shrt.Substring(0, colonIdx).Trim() + arrow + tgt;
+                if (bare.Length <= maxCompactLen)
+                {
+                    return bare;
+                }
+            }
+
+            return compact;
+        }
+
+        private static string StripRedundantFailoverTailRu(string rawNoticeRu)
+        {
+            if (string.IsNullOrWhiteSpace(rawNoticeRu)) return string.Empty;
+            string s = SecurityPolicy.ScrubSecretsForLog(TrimForLog(rawNoticeRu, 160));
+            if (string.IsNullOrWhiteSpace(s)) return string.Empty;
+
+            string[] markers = new string[]
+            {
+                " — переключено на",
+                " – переключено на",
+                " - переключено на",
+                " · переключено на",
+                "— переключено на",
+                "переключено на резервный"
+            };
+            for (int i = 0; i < markers.Length; i++)
+            {
+                int idx = s.IndexOf(markers[i], StringComparison.OrdinalIgnoreCase);
+                if (idx >= 0)
+                {
+                    s = s.Substring(0, idx).Trim();
+                }
+            }
+
+            return s.TrimEnd(' ', '-', '—', '–', '·', ',', ';');
+        }
+
+        private static string ExtractShortResetWindowRu(string noticeText)
+        {
+            if (string.IsNullOrWhiteSpace(noticeText)) return string.Empty;
+            int tildeIdx = noticeText.IndexOf('~');
+            if (tildeIdx < 0) return string.Empty;
+
+            int endIdx = noticeText.IndexOf(')', tildeIdx);
+            if (endIdx < 0) endIdx = noticeText.Length;
+            string window = noticeText.Substring(tildeIdx, endIdx - tildeIdx).Trim();
+            if (window.Length >= 3 && window.Length <= 16)
+            {
+                return window;
+            }
+            return string.Empty;
+        }
+
+        private static string StripReserveSuffix(string badge)
+        {
+            if (string.IsNullOrWhiteSpace(badge)) return string.Empty;
+            const string suffix = " (резерв)";
+            string s = badge.Trim();
+            if (s.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            {
+                return s.Substring(0, s.Length - suffix.Length).Trim();
+            }
+            return s;
+        }
+
+        private static string ClampBadgeLength(string badge)
+        {
+            if (string.IsNullOrWhiteSpace(badge)) return "ИИ не настроен";
+            string s = badge.Trim();
+            if (s.IndexOf("AIza", StringComparison.Ordinal) >= 0 ||
+                s.IndexOf("sk-", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return "ИИ";
+            }
+            if (s.Length > 60)
+            {
+                return s.Substring(0, 60).Trim();
+            }
+            return s;
         }
 
         private static HttpWireResult SendHttpRequest(
@@ -1518,7 +2520,7 @@ namespace DeskDiveTray
                 req.Timeout = effectiveTimeout;
                 req.ReadWriteTimeout = effectiveTimeout;
                 req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
-                req.UserAgent = "Skydive/11.0";
+                req.UserAgent = "Skydive/13.0";
 
                 ApplyServicePointTuning(req.ServicePoint);
 
@@ -1918,44 +2920,56 @@ namespace DeskDiveTray
             return raw.Trim().ToLowerInvariant();
         }
 
-        private static string FormatBadgeForEntry(ProviderKeyEntry entry)
+        private static string FormatBadgeForEntry(ProviderKeyEntry entry, bool isReserve)
         {
             if (entry == null) return "ИИ не настроен";
             string prov = (entry.Provider ?? string.Empty).Trim().ToLowerInvariant();
-            string tier = (entry.DetectedTier ?? string.Empty).Trim().ToLowerInvariant();
 
             if (prov == ProviderVault.ProviderGemini)
             {
-                if (tier == "paid") return "Gemini Paid";
-                if (tier == "free") return "Gemini Free";
-                return "Gemini";
+                if (!string.IsNullOrWhiteSpace(entry.ModelOverride))
+                {
+                    string ov = entry.ModelOverride.Trim();
+                    if (string.IsNullOrEmpty(entry.Id) || !ProviderVault.IsKeyModelOnCooldown(entry.Id, ov))
+                    {
+                        return FormatServedModelBadge(ProviderVault.ProviderGemini + ":" + ov, isReserve);
+                    }
+                }
+                string effectiveModel = ResolveTopUncooledGeminiModel(entry);
+                return FormatServedModelBadge(ProviderVault.ProviderGemini + ":" + effectiveModel, isReserve);
             }
             if (prov == ProviderVault.ProviderOpenAi)
             {
-                return !string.IsNullOrWhiteSpace(entry.ModelOverride) && entry.ModelOverride.Length <= 16
+                string label = !string.IsNullOrWhiteSpace(entry.ModelOverride) && entry.ModelOverride.Length <= 16
                     ? ("OpenAI " + entry.ModelOverride.Trim())
                     : "OpenAI GPT-4.1";
+                return isReserve ? (label + " (резерв)") : label;
             }
             if (prov == ProviderVault.ProviderAnthropic)
             {
-                return "Claude Sonnet";
+                return isReserve ? "Claude Sonnet API (резерв)" : "Claude Sonnet";
             }
             if (prov == ProviderVault.ProviderOpenRouter)
             {
-                return "OpenRouter";
+                return isReserve ? "OpenRouter (резерв)" : "OpenRouter";
             }
             if (prov == ProviderVault.ProviderCustom)
             {
-                if (entry.AllowLocalLoopback) return "Локальный ИИ";
-                if (!string.IsNullOrEmpty(entry.BaseUrl) &&
-                    entry.BaseUrl.IndexOf("deepseek", StringComparison.OrdinalIgnoreCase) >= 0)
+                string label;
+                if (entry.AllowLocalLoopback) label = "Локальный ИИ";
+                else if (!string.IsNullOrEmpty(entry.BaseUrl) &&
+                         entry.BaseUrl.IndexOf("deepseek", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    return "DeepSeek";
+                    label = "DeepSeek";
                 }
-                return "Custom API";
+                else
+                {
+                    label = "Custom API";
+                }
+                return isReserve ? (label + " (резерв)") : label;
             }
 
-            return "AI";
+            return isReserve ? "AI (резерв)" : "AI";
         }
 
         private static string BuildFriendlyProbeFailureRu(string providerLabel, HttpWireResult wire)

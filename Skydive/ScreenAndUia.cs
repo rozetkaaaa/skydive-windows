@@ -46,9 +46,12 @@ namespace DeskDiveTray
         internal const ulong WindowListCacheTtlMs = 1500UL;
         private const long TaskbarCacheTtlMs = 30000L;
         private const long SlowOrBlindUiaCacheTtlMs = 180000L;
+        private const long ProcessBlindUiaCacheTtlMs = 600000L;
+        private const int ProcessBlindUiaCacheMaxEntries = 64;
         private const long ChromiumWakeCacheTtlMs = 60000L;
 
         private const int OcrCaptureMaxWidth = 1600;
+        private const int OcrScaleMaxWidth = 1440;
         private const int OcrColdBudgetMs = 1100;
         private const int OcrWarmBudgetMs = 450;
         private const int HeavyBfsHardBudgetMs = 110;
@@ -78,6 +81,11 @@ namespace DeskDiveTray
         internal static int CurrentOcrCaptureMaxWidth
         {
             get { return OcrCaptureMaxWidth; }
+        }
+
+        internal static int GetOcrScaleMaxWidth()
+        {
+            return OcrScaleMaxWidth;
         }
 
         internal static int CurrentMaxMarks
@@ -215,6 +223,27 @@ namespace DeskDiveTray
         [DllImport("kernel32.dll")]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern uint GetCurrentProcessId();
+
+        private const uint CURSOR_SHOWING = 0x00000001u;
+        private static readonly IntPtr IDC_IBEAM = new IntPtr(32513);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct CURSORINFO
+        {
+            public uint cbSize;
+            public uint flags;
+            public IntPtr hCursor;
+            public NativeMethods.POINT ptScreenPos;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetCursorInfo(ref CURSORINFO pci);
+
+        [DllImport("user32.dll", EntryPoint = "LoadCursorW", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern IntPtr LoadCursorW(IntPtr hInstance, IntPtr lpCursorName);
 
         private struct ProcCacheEntry
         {
@@ -408,6 +437,7 @@ namespace DeskDiveTray
 
         private static readonly object SlowOrBlindCacheLock = new object();
         private static readonly Dictionary<SlowOrBlindCacheKey, SlowOrBlindCacheEntry> SlowOrBlindUiaCache = new Dictionary<SlowOrBlindCacheKey, SlowOrBlindCacheEntry>(32);
+        private static readonly Dictionary<string, SlowOrBlindCacheEntry> SlowOrBlindProcessUiaCache = new Dictionary<string, SlowOrBlindCacheEntry>(32, StringComparer.Ordinal);
 
         private static readonly object ChromiumWakeLock = new object();
         private static readonly Dictionary<long, long> WokenChromiumHwnds = new Dictionary<long, long>(64);
@@ -1283,6 +1313,8 @@ namespace DeskDiveTray
             lock (SlowOrBlindCacheLock)
             {
                 SlowOrBlindUiaCache.Clear();
+                // Intentionally keep SlowOrBlindProcessUiaCache (bounded, 10m TTL) across hwnd switches
+                // so known 0-item UIA-blind processes never repeat wasted UIA BFS stalls.
             }
             lock (ProcCacheLock)
             {
@@ -1839,8 +1871,8 @@ namespace DeskDiveTray
                 return "cancelled";
             }
 
-            // Single StretchBlt(HALFTONE) direct to OcrCaptureMaxWidth (1600px) — zero second OCR resize
-            int captureTargetW = Math.Min(vp.Width, OcrCaptureMaxWidth);
+            // Single StretchBlt(HALFTONE) direct to GetOcrScaleMaxWidth() (1440px) — zero second OCR resize
+            int captureTargetW = Math.Min(vp.Width, GetOcrScaleMaxWidth());
             SharedBitmapBox bmpBox = null;
 
             try
@@ -1898,7 +1930,7 @@ namespace DeskDiveTray
                              NativeMethods.IsWindow(effectiveHwnd))
                     {
                         // Cache immediately on 1st timeout OR 0-item / sparse-body browser/WebView scan
-                        RecordHwndSlowOrBlind(effectiveHwnd, procName, !uiaCompleted);
+                        RecordHwndSlowOrBlind(effectiveHwnd, procName, !uiaCompleted, uiaAnchors.Count);
                     }
                 }
 
@@ -2244,7 +2276,7 @@ namespace DeskDiveTray
                 else if (NativeMethods.IsWindow(targetHwnd))
                 {
                     // Cache immediately on 1st timeout OR 0-item / sparse-body browser/WebView scan
-                    RecordHwndSlowOrBlind(targetHwnd, procName, !completed);
+                    RecordHwndSlowOrBlind(targetHwnd, procName, !completed, uiaAnchors.Count);
                 }
             }
 
@@ -2266,7 +2298,7 @@ namespace DeskDiveTray
                 {
                     try
                     {
-                        using (Bitmap bmp = CaptureViewportBitmap(vp, Math.Min(vp.Width, OcrCaptureMaxWidth)))
+                        using (Bitmap bmp = CaptureViewportBitmap(vp, Math.Min(vp.Width, GetOcrScaleMaxWidth())))
                         {
                             ocrAnchors = RecognizeBitmapAnchorsOcrSafe(bmp, ocrPreferEnglish, 128, ocrBudgetMs, CancellationToken.None);
                         }
@@ -2460,18 +2492,19 @@ namespace DeskDiveTray
             int srcW = Math.Max(2, relR - relX);
             int srcH = Math.Max(2, relB - relY);
 
-            // Direct OcrCaptureMaxWidth (1600px) cap for full-screen regions; upscale narrow/small regions for crisp tab/toolbar text
+            // Direct GetOcrScaleMaxWidth() (1440px) cap for full-screen regions; upscale narrow/small regions for crisp tab/toolbar text
+            int ocrMaxW = GetOcrScaleMaxWidth();
             int targetW = srcW;
             int targetH = srcH;
-            if (srcW > OcrCaptureMaxWidth)
+            if (srcW > ocrMaxW)
             {
-                double s = (double)OcrCaptureMaxWidth / (double)srcW;
-                targetW = OcrCaptureMaxWidth;
+                double s = (double)ocrMaxW / (double)srcW;
+                targetW = ocrMaxW;
                 targetH = Math.Max(2, (int)Math.Round(srcH * s));
             }
             else if (srcW < 900 && srcH < 300)
             {
-                double s = Math.Min(2.0, (double)OcrCaptureMaxWidth / (double)srcW);
+                double s = Math.Min(2.0, (double)ocrMaxW / (double)srcW);
                 targetW = Math.Max(2, (int)Math.Round(srcW * s));
                 targetH = Math.Max(2, (int)Math.Round(srcH * s));
             }
@@ -2668,18 +2701,19 @@ namespace DeskDiveTray
             int srcW = Math.Max(2, relR - relX);
             int srcH = Math.Max(2, relB - relY);
 
-            // Preserve native high-DPI pixels; upscale small crops up to 2x for crisp small-button OCR
+            // Preserve native high-DPI pixels up to GetOcrScaleMaxWidth() (1440px); upscale small crops up to 2x for crisp small-button OCR
+            int ocrMaxW = GetOcrScaleMaxWidth();
             int targetW = srcW;
             int targetH = srcH;
-            if (srcW > OcrCaptureMaxWidth)
+            if (srcW > ocrMaxW)
             {
-                double s = (double)OcrCaptureMaxWidth / (double)srcW;
-                targetW = OcrCaptureMaxWidth;
+                double s = (double)ocrMaxW / (double)srcW;
+                targetW = ocrMaxW;
                 targetH = Math.Max(2, (int)Math.Round(srcH * s));
             }
             else if (srcW < 1000 && srcH < 700)
             {
-                double sW = (double)OcrCaptureMaxWidth / (double)srcW;
+                double sW = (double)ocrMaxW / (double)srcW;
                 double sH = 1200.0 / (double)srcH;
                 double s = Math.Min(2.0, Math.Min(sW, sH));
                 if (s > 1.05)
@@ -5618,7 +5652,7 @@ namespace DeskDiveTray
                 else if (NativeMethods.IsWindow(targetHwnd))
                 {
                     // Cache immediately on 1st timeout OR 0-item scan without completion gating
-                    RecordHwndSlowOrBlind(targetHwnd, procName, !completed);
+                    RecordHwndSlowOrBlind(targetHwnd, procName, !completed, anchors.Count);
                 }
             }
 
@@ -6878,8 +6912,152 @@ namespace DeskDiveTray
             return true;
         }
 
+        private static string NormalizeProcessNameForBlindCache(string processName)
+        {
+            if (string.IsNullOrEmpty(processName)) return "";
+            string p = processName.Trim();
+            if (p.Length == 0) return "";
+            int sep = Math.Max(p.LastIndexOf('\\'), p.LastIndexOf('/'));
+            if (sep >= 0 && sep + 1 < p.Length)
+            {
+                p = p.Substring(sep + 1).Trim();
+            }
+            if (p.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                p = p.Substring(0, p.Length - 4).Trim();
+            }
+            return p.ToLowerInvariant();
+        }
+
+        internal static bool IsKnownUiaBlindProcess(string processName)
+        {
+            string p = NormalizeProcessNameForBlindCache(processName);
+            if (p.Length == 0) return false;
+
+            return string.Equals(p, "opera", StringComparison.Ordinal) ||
+                   string.Equals(p, "antigravity", StringComparison.Ordinal) ||
+                   string.Equals(p, "chrome", StringComparison.Ordinal) ||
+                   string.Equals(p, "msedge", StringComparison.Ordinal) ||
+                   string.Equals(p, "brave", StringComparison.Ordinal) ||
+                   string.Equals(p, "vivaldi", StringComparison.Ordinal) ||
+                   string.Equals(p, "electron", StringComparison.Ordinal) ||
+                   string.Equals(p, "code", StringComparison.Ordinal) ||
+                   string.Equals(p, "code - insiders", StringComparison.Ordinal) ||
+                   string.Equals(p, "discord", StringComparison.Ordinal) ||
+                   string.Equals(p, "slack", StringComparison.Ordinal) ||
+                   string.Equals(p, "telegram", StringComparison.Ordinal) ||
+                   string.Equals(p, "telegram desktop", StringComparison.Ordinal) ||
+                   string.Equals(p, "spotify", StringComparison.Ordinal);
+        }
+
+        internal static bool IsCurrentCursorIBeam()
+        {
+            try
+            {
+                CURSORINFO ci = new CURSORINFO();
+                ci.cbSize = (uint)Marshal.SizeOf(typeof(CURSORINFO));
+                if (!GetCursorInfo(ref ci))
+                {
+                    return false;
+                }
+                if ((ci.flags & CURSOR_SHOWING) == 0u || ci.hCursor == IntPtr.Zero)
+                {
+                    return false;
+                }
+                IntPtr hIBeam = LoadCursorW(IntPtr.Zero, IDC_IBEAM);
+                if (hIBeam == IntPtr.Zero)
+                {
+                    return false;
+                }
+                return ci.hCursor == hIBeam;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsProcessSlowOrBlindCached(string procName)
+        {
+            string normProc = NormalizeProcessNameForBlindCache(procName);
+            if (normProc.Length == 0 || string.Equals(normProc, "unknown", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            long nowMs = UptimeClock.ElapsedMilliseconds;
+            lock (SlowOrBlindCacheLock)
+            {
+                SlowOrBlindCacheEntry entry;
+                if (SlowOrBlindProcessUiaCache.TryGetValue(normProc, out entry))
+                {
+                    if ((nowMs - entry.TimestampMs) <= ProcessBlindUiaCacheTtlMs)
+                    {
+                        return true;
+                    }
+                    SlowOrBlindProcessUiaCache.Remove(normProc);
+                }
+            }
+            return false;
+        }
+
+        private static bool RecordProcessSlowOrBlindLocked(string normProc, long nowMs)
+        {
+            if (string.IsNullOrEmpty(normProc) ||
+                string.Equals(normProc, "unknown", StringComparison.Ordinal) ||
+                IsKnownUiaBlindProcess(normProc))
+            {
+                return false;
+            }
+
+            if (SlowOrBlindProcessUiaCache.Count >= ProcessBlindUiaCacheMaxEntries &&
+                !SlowOrBlindProcessUiaCache.ContainsKey(normProc))
+            {
+                List<string> expired = null;
+                string oldestKey = null;
+                long oldestTs = long.MaxValue;
+                foreach (KeyValuePair<string, SlowOrBlindCacheEntry> kv in SlowOrBlindProcessUiaCache)
+                {
+                    if ((nowMs - kv.Value.TimestampMs) > ProcessBlindUiaCacheTtlMs)
+                    {
+                        if (expired == null) expired = new List<string>(8);
+                        expired.Add(kv.Key);
+                    }
+                    else if (kv.Value.TimestampMs < oldestTs)
+                    {
+                        oldestTs = kv.Value.TimestampMs;
+                        oldestKey = kv.Key;
+                    }
+                }
+                if (expired != null)
+                {
+                    for (int i = 0; i < expired.Count; i++)
+                    {
+                        SlowOrBlindProcessUiaCache.Remove(expired[i]);
+                    }
+                }
+                if (SlowOrBlindProcessUiaCache.Count >= ProcessBlindUiaCacheMaxEntries && oldestKey != null)
+                {
+                    SlowOrBlindProcessUiaCache.Remove(oldestKey);
+                }
+            }
+
+            SlowOrBlindCacheEntry procEntry;
+            procEntry.TimestampMs = nowMs;
+            SlowOrBlindProcessUiaCache[normProc] = procEntry;
+            return true;
+        }
+
         private static bool IsHwndSlowOrBlindCached(IntPtr hwnd, string procName)
         {
+            if (IsKnownUiaBlindProcess(procName))
+            {
+                return true;
+            }
+            if (IsProcessSlowOrBlindCached(procName))
+            {
+                return true;
+            }
             if (hwnd == IntPtr.Zero) return false;
             SlowOrBlindCacheKey key = new SlowOrBlindCacheKey(hwnd.ToInt64(), procName);
             long nowMs = UptimeClock.ElapsedMilliseconds;
@@ -6898,11 +7076,13 @@ namespace DeskDiveTray
             return false;
         }
 
-        private static void RecordHwndSlowOrBlind(IntPtr hwnd, string procName, bool wasTimeout)
+        private static void RecordHwndSlowOrBlind(IntPtr hwnd, string procName, bool wasTimeout, int itemCount)
         {
             if (hwnd == IntPtr.Zero) return;
             SlowOrBlindCacheKey key = new SlowOrBlindCacheKey(hwnd.ToInt64(), procName);
+            string normProc = NormalizeProcessNameForBlindCache(procName);
             long nowMs = UptimeClock.ElapsedMilliseconds;
+            bool procCached = false;
             lock (SlowOrBlindCacheLock)
             {
                 if (SlowOrBlindUiaCache.Count >= 64)
@@ -6913,22 +7093,34 @@ namespace DeskDiveTray
                 SlowOrBlindCacheEntry entry;
                 entry.TimestampMs = nowMs;
                 SlowOrBlindUiaCache[key] = entry;
+
+                if (itemCount == 0)
+                {
+                    procCached = RecordProcessSlowOrBlindLocked(normProc, nowMs);
+                }
             }
             TrayLogger.Log(string.Format(
                 CultureInfo.InvariantCulture,
-                "UIA_SLOW_BLIND_CACHE_ADD hwnd={0} proc={1} timeout={2}",
+                "UIA_SLOW_BLIND_CACHE_ADD hwnd={0} proc={1} timeout={2} items={3} proc_cached={4}",
                 hwnd.ToInt64(),
                 key.ProcNameLower,
-                wasTimeout ? 1 : 0));
+                wasTimeout ? 1 : 0,
+                itemCount,
+                procCached ? 1 : 0));
         }
 
         private static void ClearHwndSlowOrBlind(IntPtr hwnd, string procName)
         {
             if (hwnd == IntPtr.Zero) return;
             SlowOrBlindCacheKey key = new SlowOrBlindCacheKey(hwnd.ToInt64(), procName);
+            string normProc = NormalizeProcessNameForBlindCache(procName);
             lock (SlowOrBlindCacheLock)
             {
                 SlowOrBlindUiaCache.Remove(key);
+                if (normProc.Length > 0)
+                {
+                    SlowOrBlindProcessUiaCache.Remove(normProc);
+                }
             }
         }
 
@@ -7057,7 +7249,7 @@ namespace DeskDiveTray
 
         private static class WinRtOcrHelper
         {
-            private const int MaxOcrWidth = OcrCaptureMaxWidth; // 1600
+            private const int MaxOcrWidth = OcrScaleMaxWidth; // 1440
             private const int ParallelBandCount = 2;
             private const int BandOverlapPx = 24;
             private const double CrossBandDedupPx = 14.0;
@@ -7464,7 +7656,7 @@ namespace DeskDiveTray
                     return resultAnchors;
                 }
 
-                uint maxDim = Math.Min((uint)MaxOcrWidth, Windows.Media.Ocr.OcrEngine.MaxImageDimension);
+                uint maxDim = Math.Min((uint)GetOcrScaleMaxWidth(), Windows.Media.Ocr.OcrEngine.MaxImageDimension);
                 Bitmap workBmp = bmp;
                 bool ownsWorkBmp = false;
                 if ((uint)bmp.Width > maxDim || (uint)bmp.Height > Windows.Media.Ocr.OcrEngine.MaxImageDimension)
@@ -7472,8 +7664,8 @@ namespace DeskDiveTray
                     double scale = Math.Min(
                         (double)maxDim / (double)bmp.Width,
                         (double)Windows.Media.Ocr.OcrEngine.MaxImageDimension / (double)bmp.Height);
-                    int nw = Math.Max(2, (int)Math.Floor(bmp.Width * scale));
-                    int nh = Math.Max(2, (int)Math.Floor(bmp.Height * scale));
+                    int nw = Math.Min((int)maxDim, Math.Max(2, (int)Math.Round(bmp.Width * scale)));
+                    int nh = Math.Min((int)Windows.Media.Ocr.OcrEngine.MaxImageDimension, Math.Max(2, (int)Math.Round(bmp.Height * scale)));
                     workBmp = ResizeBitmapFast(bmp, nw, nh);
                     ownsWorkBmp = true;
                 }

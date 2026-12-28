@@ -15,7 +15,7 @@ using System.Web.Script.Serialization;
 namespace DeskDiveTray
 {
     // Skydive v10 WebSocket BidiGenerateContent multimodal tool-calling brain:
-    // - Targets gemini-3.8-live -> gemini-live-1 -> gemini-3.1-flash-live-preview -> gemini-4-live
+    // - Targets gemini-3.8-live -> gemini-3.1-flash-live-preview -> gemini-4-live
     // - Strictly validates endpoint via SecurityPolicy.IsAllowedGeminiWsHost(Uri)
     // - Warm persistent task session: setup once (systemInstruction + tools + responseModalities=["AUDIO"] + outputAudioTranscription={}),
     //   Turn 1 sends clientContent (image + text), Turn 2+ sends per-frame realtimeInput.video + toolResponse (with steering/context)
@@ -26,7 +26,6 @@ namespace DeskDiveTray
         public static readonly string[] LiveBrainModels = new string[]
         {
             "gemini-3.8-live",
-            "gemini-live-1",
             "gemini-3.1-flash-live-preview",
             "gemini-4-live"
         };
@@ -41,7 +40,7 @@ namespace DeskDiveTray
         private const int MaxConnectBudgetMs = 2400;
         private const int MaxSetupBudgetMs = 1800;
         private const int PostToolCallDrainMs = 40;
-        private const int StaleTurnCompleteSkipWindowMs = 80;
+        internal const int StaleTurnCompleteSkipWindowMs = 1200;
         private const int MaxStaleTurnCompleteSkips = 2;
         private const ulong ModelUnavailableCooldownMs = 600000UL;
         private const ulong ModelTransientCooldownMs = 45000UL;

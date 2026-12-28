@@ -754,13 +754,14 @@ namespace DeskDiveTray
             "abort"
         };
 
-        // v11/v12 Spoken credential / secret hint phrases & stems (never log spoken passwords/PINs/CVV;
-        // strictly word-start / standalone bounded so normal words like "параллельный", "турбо-рой", "промпт" never trigger)
+        // v11/v12/v13 Spoken credential / OTP / 2FA / secret hint phrases & stems (never log spoken passwords/PINs/CVV/OTP;
+        // strictly word-start / standalone bounded so normal words like "параллельный", "турбо-рой", "промпт", "код в VS Code" never trigger)
         private static readonly string[] SpokenCredentialStems = new string[]
         {
             "парол",
             "password",
-            "passcode"
+            "passcode",
+            "passphrase"
         };
 
         private static readonly string[] SpokenCredentialPhrases = new string[]
@@ -771,7 +772,9 @@ namespace DeskDiveTray
             "pin-code",
             "pin code",
             "cvv",
+            "cvv2",
             "cvc",
+            "cvc2",
             "кодовое слово",
             "кодового слова",
             "кодовым словом",
@@ -781,8 +784,94 @@ namespace DeskDiveTray
             "секретным кодом",
             "секретному коду",
             "секретное слово",
-            "секретного слова"
+            "секретного слова",
+            // v13 RC-8: Russian & English OTP/2FA, SMS codes, seed phrases, API/secret keys, card numbers
+            "код из смс",
+            "кода из смс",
+            "код из sms",
+            "кода из sms",
+            "код из эсэмэс",
+            "смс код",
+            "смс-код",
+            "sms код",
+            "sms-код",
+            "sms code",
+            "sms-code",
+            "код подтверждения",
+            "кода подтверждения",
+            "кодом подтверждения",
+            "код для подтверждения",
+            "код доступа",
+            "кода доступа",
+            "кодом доступа",
+            "одноразовый код",
+            "одноразового кода",
+            "одноразовым кодом",
+            "проверочный код",
+            "проверочного кода",
+            "код безопасности",
+            "кода безопасности",
+            "код верификации",
+            "код авторизации",
+            "код входа",
+            "код активации",
+            "двухфакторный код",
+            "код двухфакторки",
+            "код 2fa",
+            "2fa-код",
+            "2fa код",
+            "2fa",
+            "2фа",
+            "otp-код",
+            "otp код",
+            "otp",
+            "totp",
+            "verification code",
+            "security code",
+            "one-time code",
+            "one time code",
+            "auth code",
+            "access code",
+            "сид фраза",
+            "сид-фраза",
+            "сид фразу",
+            "сид-фразу",
+            "seed phrase",
+            "seed-phrase",
+            "мнемоническая фраза",
+            "секретная фраза",
+            "секретный ключ",
+            "секретного ключа",
+            "приватный ключ",
+            "приватного ключа",
+            "private key",
+            "secret key",
+            "api ключ",
+            "api-ключ",
+            "апи ключ",
+            "апи-ключ",
+            "api key",
+            "api-key",
+            "токен доступа",
+            "access token",
+            "bearer token",
+            "бот токен",
+            "bot token",
+            "номер карты",
+            "номера карты",
+            "данные карты"
         };
+
+        // v13 RC-8: Split & trailing-keyword spoken OTP/SMS/password patterns
+        // (e.g. "код 849201 из смс", "849201 из смс", "смс с кодом 849201", "код 482910 подтверждения", "12345 мой пароль")
+        private static readonly Regex SplitSpokenOtpOrTrailingCredRegex = new Regex(
+            @"(?<![а-яёa-z0-9])(?:" +
+            @"(?:код(?:а|у)?|code)\s*[:=\-]?\s*(?:\d{4,8}|\d{2,3}[\s\-]\d{2,3}(?:[\s\-]\d{2,3})?)\s+(?:это\s+)?(?:из\s+(?:смс|с\s+м\s+с|sms|эсэмэс)|(?:для\s+)?подтверждения|доступа|безопасности|верификации|авторизации|входа|активации)" +
+            @"|(?:\d{4,8}|\d{2,3}[\s\-]\d{2,3}(?:[\s\-]\d{2,3})?)\s*[,:\-]?\s+(?:это\s+)?(?:(?:мой|мои|наш)\s+)?(?:из\s+(?:смс|с\s+м\s+с|sms|эсэмэс)|код(?:а|ом)?\s+(?:из\s+(?:смс|с\s+м\s+с|sms|эсэмэс)|(?:для\s+)?подтверждения|доступа|безопасности|верификации|авторизации|входа)|парол[ьяею]|пин[\s\-]?код)" +
+            @"|(?:смс|с\s+м\s+с|sms|эсэмэс)\s+(?:с\s+)?код(?:ом|а|у)?(?![а-яёa-z0-9])" +
+            @"|код(?:а|ом)?\s+(?:от|для)\s+(?:входа|подтверждения|доступа|авторизации|верификации|банка|телеграма|телеграмма|почты|аккаунта)" +
+            @")(?![а-яёa-z0-9])",
+            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         // v12 Semantic incomplete Russian/EN clause endings (dangling connectors, prepositions, relative pronouns)
         private static readonly HashSet<string> IncompleteTrailingSingleTokens = BuildNormalizedSet(new string[]
@@ -1377,6 +1466,429 @@ namespace DeskDiveTray
             "аккаунт"
         };
 
+        // v13 Russian continuation, dictation, and referential steering phrases (normalized: ё->е, punctuation->space; NO 25-char cap)
+        private static readonly string[] ContinuationOrDictationPhrases = new string[]
+        {
+            "то что",
+            "что смотри",
+            "вот скриншот",
+            "вот скрин",
+            "вот этот скриншот",
+            "вот этот скрин",
+            "данный скриншот",
+            "этот скриншот",
+            "этот скрин",
+            "и в этот чат",
+            "в этот чат",
+            "в этот же чат",
+            "в тот чат",
+            "в тот же чат",
+            "в другой чат",
+            "в нужный чат",
+            "сюда в чат",
+            "туда в чат",
+            "а открой еще",
+            "и открой еще",
+            "открой еще",
+            "а еще",
+            "а теперь еще",
+            "еще открой",
+            "еще прикрепи",
+            "еще добавь",
+            "еще напиши",
+            "еще отправь",
+            "именно этот",
+            "именно эта",
+            "именно это",
+            "именно эту",
+            "именно эти",
+            "именно его",
+            "именно ее",
+            "именно их",
+            "именно туда",
+            "именно сюда",
+            "именно ему",
+            "именно ей",
+            "именно там",
+            "именно тот",
+            "именно ту",
+            "прикрепи еще",
+            "добавь еще",
+            "допиши еще",
+            "припиши еще",
+            "вставь еще",
+            "прикрепи туда",
+            "прикрепи сюда",
+            "прикрепи его",
+            "прикрепи ее",
+            "прикрепи этот",
+            "прикрепи скриншот и напиши",
+            "прикрепи скрин и напиши",
+            "прикрепи скриншот",
+            "прикрепи скрин",
+            "скрин ему прикрепи",
+            "скриншот ему прикрепи",
+            "нет сверху",
+            "нет снизу",
+            "нет слева",
+            "нет справа",
+            "нет в другой",
+            "нет в другую",
+            "нет в другое",
+            "нет не понял",
+            "нет не поняла",
+            "нет ты не понял",
+            "нет ты не поняла",
+            "нет не туда",
+            "нет не тот",
+            "нет не этот",
+            "нет не то",
+            "отправь ему",
+            "отправь ей",
+            "отправь им",
+            "отправь туда",
+            "отправь сюда",
+            "отправь этот",
+            "отправь его",
+            "отошли ему",
+            "перешли ему",
+            "напиши ему",
+            "напиши ей",
+            "напиши им",
+            "напиши туда",
+            "напиши сюда",
+            "допиши туда",
+            "допиши ему",
+            "добавь туда",
+            "добавь к этому",
+            "добавь в промпт",
+            "добавь в сообщение",
+            "продолжи писать",
+            "продолжаю диктовать"
+        };
+
+        private static readonly string[] ContinuationStarterPhrases = new string[]
+        {
+            "и еще",
+            "а также"
+        };
+
+        // v13 Active task goal stems & phrases indicating prompt/chat/screenshot composition or attachment
+        private static readonly string[] ActiveComposeGoalStems = new string[]
+        {
+            "промпт",
+            "напиш",
+            "написа",
+            "напечат",
+            "сообщен",
+            "прикреп",
+            "скрин",
+            "дикту",
+            "диктов",
+            "допиш"
+        };
+
+        private static readonly string[] ActiveComposeGoalPhrases = new string[]
+        {
+            "в чат",
+            "в этот чат",
+            "отправь ему",
+            "отправь ей",
+            "отправь им",
+            "отправить ему",
+            "отправить ей",
+            "отправь в чат",
+            "отправить в чат",
+            "напиши ему",
+            "напиши ей"
+        };
+
+        // v13 Explicit standalone new-task classifiers (presence checks, OS/window/audio/timer, weather/rates/time, app launches)
+        private static readonly HashSet<string> StandalonePresenceExactSet = BuildNormalizedSet(new string[]
+        {
+            "алло",
+            "алло алло",
+            "прием",
+            "прием прием",
+            "раз раз прием",
+            "ау",
+            "ты тут",
+            "ты здесь",
+            "эй ты тут",
+            "эй ты здесь"
+        });
+
+        private static readonly string[] StandalonePresencePhrases = new string[]
+        {
+            "алло ты меня слышишь",
+            "ты меня слышишь",
+            "ты слышишь меня",
+            "ты слышишь",
+            "слышишь меня",
+            "ты меня слышишь вообще",
+            "ты вообще слышишь",
+            "ты здесь",
+            "ты тут",
+            "проверка связи",
+            "can you hear me",
+            "are you there"
+        };
+
+        private static readonly string[] StandaloneSystemWindowPhrases = new string[]
+        {
+            "сверни все окна",
+            "свернуть все окна",
+            "сворачивай все окна",
+            "покажи рабочий стол",
+            "перейди на рабочий стол",
+            "выведи рабочий стол",
+            "на рабочий стол",
+            "разверни все окна",
+            "закрой все окна",
+            "заблокируй экран",
+            "заблокируй компьютер",
+            "выключи компьютер",
+            "перезагрузи компьютер",
+            "выключи пк",
+            "перезагрузи пк",
+            "переведи в сон",
+            "спящий режим",
+            "minimize all windows",
+            "show desktop"
+        };
+
+        private static readonly string[] StandaloneMediaAudioTimerPhrases = new string[]
+        {
+            "сделай погромче",
+            "сделай потише",
+            "прибавь громкость",
+            "убавь громкость",
+            "увеличь громкость",
+            "уменьши громкость",
+            "поставь громкость",
+            "выключи звук",
+            "включи звук",
+            "убери звук",
+            "отключи звук",
+            "без звука",
+            "включи музыку",
+            "выключи музыку",
+            "поставь музыку на паузу",
+            "музыку на паузу",
+            "следующий трек",
+            "предыдущий трек",
+            "переключи трек",
+            "увеличь яркость",
+            "уменьши яркость",
+            "сделай поярче",
+            "сделай потемнее",
+            "поставь таймер",
+            "засеки таймер",
+            "установи таймер",
+            "поставь будильник",
+            "установи будильник",
+            "mute sound",
+            "volume up",
+            "volume down"
+        };
+
+        private static readonly string[] StandaloneWeatherPhrases = new string[]
+        {
+            "какая погода",
+            "какая сейчас погода",
+            "какая сегодня погода",
+            "какая завтра погода",
+            "погода сегодня",
+            "погода завтра",
+            "погода сейчас",
+            "погода в",
+            "погода на",
+            "прогноз погоды",
+            "что с погодой",
+            "покажи погоду",
+            "скажи погоду",
+            "узнай погоду",
+            "проверь погоду",
+            "подскажи погоду",
+            "сколько градусов",
+            "какая температура",
+            "какая сейчас температура",
+            "what is the weather",
+            "weather today"
+        };
+
+        private static readonly string[] StandaloneRatePhrases = new string[]
+        {
+            "курс доллара",
+            "курс евро",
+            "курс рубля",
+            "курс юаня",
+            "курс биткоина",
+            "курс битка",
+            "курс соланы",
+            "курс эфира",
+            "курс криптовалют",
+            "какой курс",
+            "какой сейчас курс",
+            "сколько стоит доллар",
+            "сколько стоит евро",
+            "сколько стоит биткоин",
+            "сколько стоит солана",
+            "почем доллар",
+            "почем евро",
+            "почем биткоин",
+            "почем солана",
+            "цена доллара",
+            "цена евро",
+            "цена биткоина",
+            "цена соланы"
+        };
+
+        private static readonly string[] StandaloneRateQueryCues = new string[]
+        {
+            "какой",
+            "сколько",
+            "почем",
+            "скажи",
+            "покажи",
+            "узнай",
+            "проверь",
+            "подскажи",
+            "найди"
+        };
+
+        private static readonly string[] StandaloneTimeDatePhrases = new string[]
+        {
+            "который час",
+            "сколько времени",
+            "сколько сейчас времени",
+            "какое время",
+            "какое сейчас время",
+            "текущее время",
+            "какое сегодня число",
+            "какой сегодня день",
+            "какая сегодня дата",
+            "what time is it"
+        };
+
+        private static readonly string[] StandaloneWebSearchPrefixes = new string[]
+        {
+            "загугли ",
+            "погугли ",
+            "найди в интернете ",
+            "найди в гугле ",
+            "найди в яндексе ",
+            "поищи в интернете ",
+            "поищи в гугле ",
+            "сколько будет "
+        };
+
+        private static readonly string[] StandaloneAppLaunchVerbs = new string[]
+        {
+            "открой",
+            "открыть",
+            "отрой",
+            "запусти",
+            "запустить",
+            "включи",
+            "включить",
+            "open",
+            "launch",
+            "start"
+        };
+
+        private static readonly string[] StandaloneAppCloseVerbs = new string[]
+        {
+            "закрой",
+            "закрыть",
+            "close"
+        };
+
+        private static readonly string[] StandaloneAppTargets = new string[]
+        {
+            "калькулятор",
+            "калькулятора",
+            "calculator",
+            "calc",
+            "блокнот",
+            "notepad",
+            "проводник",
+            "explorer",
+            "диспетчер задач",
+            "task manager",
+            "панель управления",
+            "настройки",
+            "параметры",
+            "settings",
+            "терминал",
+            "командную строку",
+            "powershell",
+            "cmd",
+            "спотифай",
+            "spotify",
+            "ютуб",
+            "youtube",
+            "телеграм",
+            "телегу",
+            "telegram",
+            "ватсап",
+            "whatsapp",
+            "дискорд",
+            "discord",
+            "стим",
+            "steam",
+            "ворд",
+            "word",
+            "эксель",
+            "excel",
+            "паверпоинт",
+            "powerpoint",
+            "пэйнт",
+            "paint",
+            "ножницы",
+            "яндекс музыку",
+            "яндекс карты",
+            "яндекс браузер",
+            "хром",
+            "chrome",
+            "оперу",
+            "opera",
+            "фаерфокс",
+            "firefox",
+            "edge",
+            "календарь",
+            "часы",
+            "будильник",
+            "таймер"
+        };
+
+        private static readonly HashSet<string> StandaloneTargetDisqualifyingPrepositions = BuildNormalizedSet(new string[]
+        {
+            "в", "во", "из", "с", "со", "на", "для", "про", "о", "об", "от", "у", "к", "ко", "по"
+        });
+
+        private static readonly HashSet<string> StandaloneCommandLeadInFillers = BuildNormalizedSet(new string[]
+        {
+            "смотри", "слушай", "ну", "так", "окей", "ок", "давай", "пожалуйста",
+            "можешь", "сможешь", "ты", "мне", "быстро", "сейчас", "стоп", "стой",
+            "эй", "ало", "алло", "теперь", "просто"
+        });
+
+        private static readonly string[] HardStopSplitWords = new string[]
+        {
+            "остановись",
+            "останови",
+            "прекрати",
+            "отмена",
+            "отмени",
+            "хватит",
+            "отбой",
+            "cancel",
+            "стоп",
+            "стой",
+            "stop"
+        };
+
         public static bool ContainsSpokenCredentialHint(string transcript)
         {
             if (string.IsNullOrWhiteSpace(transcript)) return false;
@@ -1389,9 +1901,14 @@ namespace DeskDiveTray
                 .Replace('\u2013', '-')
                 .Replace('\u2014', '-');
 
+            if (lower.IndexOf("  ", StringComparison.Ordinal) >= 0 || lower.IndexOf('\t') >= 0)
+            {
+                lower = MultiSpaceRegex.Replace(lower, " ");
+            }
+
             for (int i = 0; i < SpokenCredentialStems.Length; i++)
             {
-                if (ContainsStemAtWordStart(lower, SpokenCredentialStems[i]))
+                if (ContainsCredentialStemNonLetterBoundary(lower, SpokenCredentialStems[i]))
                 {
                     return true;
                 }
@@ -1402,6 +1919,28 @@ namespace DeskDiveTray
                 return true;
             }
 
+            if (SplitSpokenOtpOrTrailingCredRegex.IsMatch(lower))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        // Allows digit-prefixed trailing password forms ("12345пароль") while rejecting mid-word letter overlaps
+        private static bool ContainsCredentialStemNonLetterBoundary(string lowerText, string stem)
+        {
+            int pos = 0;
+            while (pos < lowerText.Length)
+            {
+                int idx = lowerText.IndexOf(stem, pos, StringComparison.Ordinal);
+                if (idx < 0) return false;
+                if (idx == 0 || !char.IsLetter(lowerText[idx - 1]))
+                {
+                    return true;
+                }
+                pos = idx + 1;
+            }
             return false;
         }
 
@@ -2090,6 +2629,329 @@ namespace DeskDiveTray
                 }
             }
 
+            return false;
+        }
+
+        // v13: Classifies explicit unrelated standalone tasks (presence check, global OS/window/audio/timer commands,
+        // weather/currency/time/web queries, standalone app launches) that should interrupt as a new task rather than steering.
+        internal static bool IsExplicitStandaloneNewTask(string heard)
+        {
+            if (string.IsNullOrWhiteSpace(heard)) return false;
+
+            string normalized = NormalizeNoisyRussianTranscript(heard);
+            if (string.IsNullOrEmpty(normalized)) return false;
+            if (IsLikelyAmbientNoiseTranscript(normalized)) return false;
+            if (IsPromptEchoOrTimestampHallucination(normalized)) return false;
+            if (IsPureCancellationNotSteering(normalized)) return false;
+
+            string working = normalized;
+            string wakeStripped;
+            if (TryStripWakeWord(working, out wakeStripped) && wakeStripped.Length > 0)
+            {
+                working = wakeStripped;
+            }
+
+            string norm = NormalizePhrase(working);
+            if (norm.Length == 0) return false;
+
+            // Continuation, dictation, or referential follow-ups ("а открой ещё тут...", "то, что...", "в этот чат...")
+            // are NEVER standalone new tasks.
+            if (ContainsContinuationOrDictationMarker(norm) || IsDictationHoldCommand(working))
+            {
+                return false;
+            }
+
+            int words = CountWords(norm);
+            if (words <= 0) return false;
+
+            // 1. Presence / mic check ("алло, ты меня слышишь?", "ты здесь?", "проверка связи")
+            if (StandalonePresenceExactSet.Contains(norm))
+            {
+                return true;
+            }
+            if (words <= 8 && ContainsAnyStandalonePhrase(norm, StandalonePresencePhrases))
+            {
+                return true;
+            }
+
+            // 2. Global OS / window / desktop / power commands ("сверни все окна", "Смотри, можешь свернуть все окна сейчас?")
+            if (words <= 12 && ContainsNonNegatedStandalonePhrase(norm, StandaloneSystemWindowPhrases))
+            {
+                return true;
+            }
+
+            // 3. Volume / media / brightness / timer standalone controls
+            if (words <= 8 && ContainsNonNegatedStandalonePhrase(norm, StandaloneMediaAudioTimerPhrases))
+            {
+                return true;
+            }
+
+            // 4. Weather / currency / time / explicit web search standalone queries
+            if (words <= 10 && ContainsAnyStandalonePhrase(norm, StandaloneWeatherPhrases))
+            {
+                return true;
+            }
+            if (words <= 8 && ContainsAnyStandalonePhrase(norm, StandaloneRatePhrases))
+            {
+                if (words <= 5 || ContainsAnyStandalonePhrase(norm, StandaloneRateQueryCues))
+                {
+                    return true;
+                }
+            }
+            if (words <= 8 && ContainsAnyStandalonePhrase(norm, StandaloneTimeDatePhrases))
+            {
+                return true;
+            }
+            if (words <= 12 && StartsWithStandaloneWebSearchAfterFillers(norm))
+            {
+                return true;
+            }
+
+            // 5. Explicit standalone app launch/close ("открой калькулятор", "запусти блокнот", "открой Telegram")
+            if (LooksLikeStandaloneAppCommand(norm, words))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        // v13: Classifies Russian continuation, dictation, and referential steering WITHOUT any 25-char length cap.
+        // Returns true when heard contains continuation/dictation/referential phrasing OR when activeTaskGoal involves
+        // prompt/chat/screenshot composition and heard is neither pure cancellation nor an unrelated standalone new task.
+        internal static bool IsDictationOrContinuationSteering(string heard, string activeTaskGoal)
+        {
+            if (string.IsNullOrWhiteSpace(heard)) return false;
+
+            string normalized = NormalizeNoisyRussianTranscript(heard);
+            if (string.IsNullOrEmpty(normalized)) return false;
+            if (IsLikelyAmbientNoiseTranscript(normalized)) return false;
+            if (IsPromptEchoOrTimestampHallucination(normalized)) return false;
+            if (IsPureCancellationNotSteering(normalized)) return false;
+            if (IsExplicitStandaloneNewTask(normalized)) return false;
+
+            string working = normalized;
+            string wakeStripped;
+            if (TryStripWakeWord(working, out wakeStripped) && wakeStripped.Length > 0)
+            {
+                working = wakeStripped;
+            }
+
+            string norm = NormalizePhrase(working);
+            if (norm.Length == 0) return false;
+
+            // Reject bare 1-2 word profanity venting with no action/steering value
+            if (IsProfanityWithoutAction(working, true))
+            {
+                return false;
+            }
+
+            // 1. Explicit continuation / dictation / referential phrasing (any length — NO 25-char cap!)
+            if (ContainsContinuationOrDictationMarker(norm) || IsDictationHoldCommand(working))
+            {
+                return true;
+            }
+
+            // Hard stop + unrelated replacement command ("стоп, закрой всё" / "отмена, сделай другое") is not dictation steering
+            if (IsHardStopReplacementWithoutContinuation(working))
+            {
+                return false;
+            }
+
+            // 2. Active prompt/chat/screenshot compose or attach goal: free-form dictated content steers active task
+            //    as long as heard is neither pure cancel nor an unrelated standalone app/system command (checked above).
+            if (IsComposeOrAttachTaskGoal(activeTaskGoal))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool ContainsContinuationOrDictationMarker(string norm)
+        {
+            if (string.IsNullOrEmpty(norm)) return false;
+
+            if (ContainsAnyStandalonePhrase(norm, ContinuationOrDictationPhrases))
+            {
+                return true;
+            }
+
+            for (int i = 0; i < ContinuationStarterPhrases.Length; i++)
+            {
+                string starter = ContinuationStarterPhrases[i];
+                if (norm.Equals(starter, StringComparison.Ordinal) ||
+                    norm.StartsWith(starter + " ", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsComposeOrAttachTaskGoal(string activeTaskGoal)
+        {
+            if (string.IsNullOrWhiteSpace(activeTaskGoal)) return false;
+
+            string normGoal = NormalizePhrase(activeTaskGoal);
+            if (normGoal.Length == 0) return false;
+
+            for (int i = 0; i < ActiveComposeGoalStems.Length; i++)
+            {
+                if (ContainsStemAtWordStart(normGoal, ActiveComposeGoalStems[i]))
+                {
+                    return true;
+                }
+            }
+
+            if (ContainsAnyStandalonePhrase(normGoal, ActiveComposeGoalPhrases))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool ContainsNonNegatedStandalonePhrase(string norm, string[] phrases)
+        {
+            for (int i = 0; i < phrases.Length; i++)
+            {
+                int idx = FindStandalonePhrase(norm, phrases[i]);
+                if (idx >= 0 && !IsNegatedBeforeIndex(norm, idx))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsNegatedBeforeIndex(string norm, int phraseIdx)
+        {
+            if (phraseIdx <= 0) return false;
+            string prefix = norm.Substring(0, phraseIdx).TrimEnd(' ');
+            if (prefix.Length == 0) return false;
+
+            return EndsWithNormalizedPhrase(prefix, "не") ||
+                   EndsWithNormalizedPhrase(prefix, "не смог") ||
+                   EndsWithNormalizedPhrase(prefix, "не смогла") ||
+                   EndsWithNormalizedPhrase(prefix, "не может") ||
+                   EndsWithNormalizedPhrase(prefix, "не удалось") ||
+                   EndsWithNormalizedPhrase(prefix, "не надо") ||
+                   EndsWithNormalizedPhrase(prefix, "не нужно") ||
+                   EndsWithNormalizedPhrase(prefix, "без");
+        }
+
+        private static bool StartsWithStandaloneWebSearchAfterFillers(string norm)
+        {
+            string trimmed = StripLeadingStandaloneFillers(norm);
+            if (trimmed.Length == 0) return false;
+
+            for (int i = 0; i < StandaloneWebSearchPrefixes.Length; i++)
+            {
+                if (trimmed.StartsWith(StandaloneWebSearchPrefixes[i], StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static string StripLeadingStandaloneFillers(string norm)
+        {
+            string[] tokens = norm.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            int idx = 0;
+            while (idx < tokens.Length && idx < 4 && StandaloneCommandLeadInFillers.Contains(tokens[idx]))
+            {
+                idx++;
+            }
+            if (idx >= tokens.Length) return string.Empty;
+            if (idx == 0) return norm;
+            return string.Join(" ", tokens, idx, tokens.Length - idx);
+        }
+
+        private static bool LooksLikeStandaloneAppCommand(string norm, int words)
+        {
+            if (words < 2 || words > 12) return false;
+
+            string[] tokens = norm.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length < 2) return false;
+            if (string.Equals(tokens[0], "нет", StringComparison.Ordinal) ||
+                string.Equals(tokens[0], "не", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            int idx = 0;
+            while (idx < tokens.Length && idx < 4 && StandaloneCommandLeadInFillers.Contains(tokens[idx]))
+            {
+                idx++;
+            }
+            if (idx >= tokens.Length - 1) return false;
+
+            string verb = tokens[idx];
+            bool isLaunchVerb = IsStringInArray(verb, StandaloneAppLaunchVerbs);
+            bool isCloseVerb = !isLaunchVerb && (tokens.Length <= 6) && IsStringInArray(verb, StandaloneAppCloseVerbs);
+            if (!isLaunchVerb && !isCloseVerb) return false;
+
+            string afterVerb = string.Join(" ", tokens, idx + 1, tokens.Length - (idx + 1));
+            for (int i = 0; i < StandaloneAppTargets.Length; i++)
+            {
+                string target = StandaloneAppTargets[i];
+                int relIdx = FindStandalonePhrase(afterVerb, target);
+                if (relIdx < 0) continue;
+
+                if (relIdx > 0)
+                {
+                    string beforeTarget = afterVerb.Substring(0, relIdx).TrimEnd(' ');
+                    int lastSp = beforeTarget.LastIndexOf(' ');
+                    string prevWord = (lastSp >= 0) ? beforeTarget.Substring(lastSp + 1) : beforeTarget;
+                    if (StandaloneTargetDisqualifyingPrepositions.Contains(prevWord))
+                    {
+                        continue;
+                    }
+                }
+
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsHardStopReplacementWithoutContinuation(string working)
+        {
+            string trailingCmd;
+            if (!TrySplitStopAndCommand(working, out trailingCmd) || string.IsNullOrEmpty(trailingCmd))
+            {
+                return false;
+            }
+
+            string normWorking = NormalizePhrase(working);
+            bool startsWithHardStop = false;
+            for (int i = 0; i < HardStopSplitWords.Length; i++)
+            {
+                string sw = HardStopSplitWords[i];
+                if (normWorking.StartsWith(sw + " ", StringComparison.Ordinal))
+                {
+                    startsWithHardStop = true;
+                    break;
+                }
+            }
+            if (!startsWithHardStop) return false;
+
+            string normTrailing = NormalizePhrase(trailingCmd);
+            return !ContainsContinuationOrDictationMarker(normTrailing) && !IsDictationHoldCommand(trailingCmd);
+        }
+
+        private static bool IsStringInArray(string value, string[] array)
+        {
+            for (int i = 0; i < array.Length; i++)
+            {
+                if (string.Equals(value, array[i], StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
             return false;
         }
 

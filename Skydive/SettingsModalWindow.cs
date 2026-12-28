@@ -320,11 +320,22 @@ namespace DeskDiveTray
         private bool _codexLoggedIn;
         private bool _isClosed;
         private UpdateManifestInfo _pendingUpdate;
+        private string _baselineSmartModel;
+        private string _baselineFastModel;
+        private string _selectedClaudeModel;
+        private string _selectedCodexModel;
+        private bool _claudeModelTouched;
+        private bool _codexModelTouched;
+        private string _lastEditedCliBridge;
 
         // Shared header/rail/footer elements
         private readonly NavTabButton[] _navButtons = new NavTabButton[4];
         private readonly UIElement[] _tabPages = new UIElement[4];
+        private Border _activeBrainPill;
+        private System.Windows.Shapes.Ellipse _activeBrainDot;
         private TextBlock _activeBrainBadgeText;
+        private Border _failoverBanner;
+        private TextBlock _failoverBannerText;
         private TextBlock _footerStatusText;
         private System.Windows.Shapes.Ellipse _railClaudeDot;
         private TextBlock _railClaudeState;
@@ -349,10 +360,12 @@ namespace DeskDiveTray
         private TextBlock _claudeBadgeText;
         private TextBlock _claudeMetaText;
         private SettingsPillButton _probeClaudeBtn;
+        private SettingsPillButton _resetClaudeCbBtn;
         private Border _codexBadge;
         private TextBlock _codexBadgeText;
         private TextBlock _codexMetaText;
         private SettingsPillButton _probeCodexBtn;
+        private SettingsPillButton _resetCodexCbBtn;
 
         // Tab 3: Voice & Screen
         private ComboBox _listeningModeCombo;
@@ -381,9 +394,19 @@ namespace DeskDiveTray
             _isQaSnapshotMode = isQaSnapshotMode;
             if (checkUpdatesNowCallback == null) { } // Retained in ctor signature for contract compatibility; modal runs update checks directly without duplicate Capsule toasts.
             _workingSettings = CloneSettings(currentSettings);
+            _baselineSmartModel = (_workingSettings.PreferredSmartModel ?? string.Empty).Trim();
+            _baselineFastModel = (_workingSettings.PreferredFastModel ?? string.Empty).Trim();
+            string savedClaudeCli = (_workingSettings.PreferredClaudeCliModel ?? string.Empty).Trim();
+            string savedCodexCli = (_workingSettings.PreferredCodexCliModel ?? string.Empty).Trim();
+            _selectedClaudeModel = InitClaudeModelChoice(
+                string.IsNullOrEmpty(savedClaudeCli) ? _baselineSmartModel : savedClaudeCli);
+            _selectedCodexModel = InitCodexModelChoice(
+                string.IsNullOrEmpty(savedCodexCli) ? _baselineSmartModel : savedCodexCli,
+                string.IsNullOrEmpty(savedCodexCli) ? _baselineFastModel : savedCodexCli);
+            _lastEditedCliBridge = string.Empty;
             _liveOpCts = new CancellationTokenSource();
 
-            Title = "Skydive v12 · Настройки и AI Hub";
+            Title = "Skydive v13.0.0 · Настройки и AI Hub";
             Width = WindowWidthDip;
             Height = WindowHeightDip;
             MinWidth = 860.0;
@@ -402,7 +425,7 @@ namespace DeskDiveTray
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.Grayscale);
             RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality);
 
-            AutomationProperties.SetName(this, "Skydive v12 Настройки и AI Hub");
+            AutomationProperties.SetName(this, "Skydive v13.0.0 Настройки и AI Hub");
 
             if (!_isQaSnapshotMode)
             {
@@ -488,7 +511,7 @@ namespace DeskDiveTray
             sampleSettings.DialogTimeoutSec = 30;
             sampleSettings.EnableScreenOverlay = true;
             sampleSettings.EnableLiveStreaming = true;
-            sampleSettings.EnableLiveBrainWs = true;
+            sampleSettings.EnableLiveBrainWs = false;
 
             var helper = new SettingsModalWindow(sampleSettings, null, true);
             helper.PopulateQaSampleState();
@@ -569,10 +592,10 @@ namespace DeskDiveTray
             {
                 Id = "qa_k1",
                 Provider = ProviderVault.ProviderGemini,
-                Label = "Основной Gemini Paid",
+                Label = "Основной Gemini 3 Flash",
                 ApiKey = "AIza" + "SampleQaKey0000000000009f2Q",
                 BaseUrl = string.Empty,
-                ModelOverride = "gemini-3.8-flash",
+                ModelOverride = "gemini-3-flash-preview",
                 Enabled = true,
                 Priority = 0,
                 DetectedTier = "paid",
@@ -610,13 +633,13 @@ namespace DeskDiveTray
         {
             if (_activeBrainBadgeText != null)
             {
-                _activeBrainBadgeText.Text = "Gemini Paid · Авто";
+                _activeBrainBadgeText.Text = "Gemini 3 Flash · Авто";
             }
             if (_keyListView != null && _keyListView.Items.Count > 0)
             {
                 _keyListView.SelectedIndex = 0;
             }
-            ShowProbeBanner(true, "Ключ активен · Gemini Paid · gemini-3.8-flash · 380 мс");
+            ShowProbeBanner(true, "Ключ активен · Gemini 3 Flash · gemini-3-flash-preview · 380 мс");
             if (_footerStatusText != null)
             {
                 _footerStatusText.Text = "Защищённое хранилище Windows активно · ключи не записываются в настройки";
@@ -765,6 +788,14 @@ namespace DeskDiveTray
             {
                 Background = StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x16, 0x19, 0x20))
             };
+            contentHost.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            contentHost.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1.0, GridUnitType.Star) });
+
+            _failoverBanner = BuildFailoverBanner();
+            Grid.SetRow(_failoverBanner, 0);
+            contentHost.Children.Add(_failoverBanner);
+
+            var tabsHost = new Grid();
             _tabPages[0] = BuildTab1AiAndKeys();
             _tabPages[1] = BuildTab2CliSubscriptions();
             _tabPages[2] = BuildTab3VoiceAndScreen();
@@ -773,8 +804,11 @@ namespace DeskDiveTray
             for (int i = 0; i < _tabPages.Length; i++)
             {
                 _tabPages[i].Visibility = i == 0 ? Visibility.Visible : Visibility.Collapsed;
-                contentHost.Children.Add(_tabPages[i]);
+                tabsHost.Children.Add(_tabPages[i]);
             }
+
+            Grid.SetRow(tabsHost, 1);
+            contentHost.Children.Add(tabsHost);
 
             Grid.SetColumn(contentHost, 1);
             bodyGrid.Children.Add(contentHost);
@@ -854,7 +888,7 @@ namespace DeskDiveTray
             var titleTextStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             titleTextStack.Children.Add(new TextBlock
             {
-                Text = "Skydive v12 · Настройки и AI Hub",
+                Text = "Skydive v13.0.0 · Настройки и AI Hub",
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 14.0,
                 FontWeight = FontWeights.SemiBold,
@@ -873,7 +907,7 @@ namespace DeskDiveTray
             grid.Children.Add(titleStack);
 
             // Live Active Brain Pill
-            var brainPill = new Border
+            _activeBrainPill = new Border
             {
                 CornerRadius = new CornerRadius(12),
                 Background = StudioTokens.Brush(StudioTokens.EmeraldSurface),
@@ -884,14 +918,15 @@ namespace DeskDiveTray
                 VerticalAlignment = VerticalAlignment.Center
             };
             var brainRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            brainRow.Children.Add(new System.Windows.Shapes.Ellipse
+            _activeBrainDot = new System.Windows.Shapes.Ellipse
             {
                 Width = 7.0,
                 Height = 7.0,
                 Fill = StudioTokens.Brush(StudioTokens.EmeraldBright),
                 Margin = new Thickness(0, 0, 7, 0),
                 VerticalAlignment = VerticalAlignment.Center
-            });
+            };
+            brainRow.Children.Add(_activeBrainDot);
             _activeBrainBadgeText = new TextBlock
             {
                 Text = "Авто",
@@ -902,9 +937,9 @@ namespace DeskDiveTray
                 VerticalAlignment = VerticalAlignment.Center
             };
             brainRow.Children.Add(_activeBrainBadgeText);
-            brainPill.Child = brainRow;
-            Grid.SetColumn(brainPill, 1);
-            grid.Children.Add(brainPill);
+            _activeBrainPill.Child = brainRow;
+            Grid.SetColumn(_activeBrainPill, 1);
+            grid.Children.Add(_activeBrainPill);
 
             // Close button
             var closeBtn = new Border
@@ -1162,14 +1197,14 @@ namespace DeskDiveTray
             stratGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
 
             _strategyCombo = CreateDarkComboBox();
-            _strategyCombo.Items.Add(new OptionItem("auto", "Авто (умный подбор)"));
-            _strategyCombo.Items.Add(new OptionItem("gemini", "Gemini"));
+            _strategyCombo.Items.Add(new OptionItem("auto", "Авто (Gemini 3 Flash / CLI)"));
+            _strategyCombo.Items.Add(new OptionItem("gemini", "Gemini 3 Flash (gemini-3-flash-preview)"));
             _strategyCombo.Items.Add(new OptionItem("openai", "OpenAI"));
             _strategyCombo.Items.Add(new OptionItem("anthropic", "Anthropic Claude"));
             _strategyCombo.Items.Add(new OptionItem("openrouter", "OpenRouter"));
             _strategyCombo.Items.Add(new OptionItem("custom", "Custom / Ollama"));
             _strategyCombo.Items.Add(new OptionItem("claude_cli", "Claude Code CLI"));
-            _strategyCombo.Items.Add(new OptionItem("codex_cli", "Codex CLI"));
+            _strategyCombo.Items.Add(new OptionItem("codex_cli", "OpenAI Codex (GPT-6.3 Astra / GPT-6.2 Astra)"));
             SelectComboByValue(_strategyCombo, _workingSettings.ActiveProviderStrategy);
             _strategyCombo.SelectionChanged += delegate
             {
@@ -1177,6 +1212,7 @@ namespace DeskDiveTray
                 if (opt != null)
                 {
                     _workingSettings.ActiveProviderStrategy = opt.Value;
+                    SyncEffectivePreferredModelsToWorkingSettings();
                     RefreshActiveBrainBadge();
                 }
             };
@@ -1185,7 +1221,7 @@ namespace DeskDiveTray
 
             var stratHint = new TextBlock
             {
-                Text = "В режиме «Авто» Skydive выбирает лучший здоровый ключ и мгновенно переключается при лимите 429.",
+                Text = "По умолчанию: Gemini 3 Flash (gemini-3-flash-preview) и активные CLI-подписки (Claude / OpenAI Codex GPT-6.3 Astra). При сбое оплаты или лимите 429 резерв включается за 0 мс.",
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 11.5,
                 Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
@@ -1277,7 +1313,7 @@ namespace DeskDiveTray
             row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
 
             _addProviderCombo = CreateDarkComboBox();
-            _addProviderCombo.Items.Add(new OptionItem(ProviderVault.ProviderGemini, "Gemini"));
+            _addProviderCombo.Items.Add(new OptionItem(ProviderVault.ProviderGemini, "Gemini 3 Flash"));
             _addProviderCombo.Items.Add(new OptionItem(ProviderVault.ProviderOpenAi, "OpenAI"));
             _addProviderCombo.Items.Add(new OptionItem(ProviderVault.ProviderAnthropic, "Anthropic Claude"));
             _addProviderCombo.Items.Add(new OptionItem(ProviderVault.ProviderOpenRouter, "OpenRouter"));
@@ -1288,8 +1324,8 @@ namespace DeskDiveTray
             Grid.SetColumn(provField, 0);
             row1.Children.Add(provField);
 
-            _addLabelBox = CreateDarkTextBox("Например: Gemini Paid");
-            UIElement labelField = WrapField("Метка", WrapTextBoxWithWatermark(_addLabelBox, "Например: Gemini Paid"));
+            _addLabelBox = CreateDarkTextBox("Например: Gemini 3 Flash");
+            UIElement labelField = WrapField("Метка", WrapTextBoxWithWatermark(_addLabelBox, "Например: Gemini 3 Flash"));
             Grid.SetColumn(labelField, 2);
             row1.Children.Add(labelField);
 
@@ -1315,10 +1351,10 @@ namespace DeskDiveTray
             Grid.SetColumn(urlField, 0);
             row2.Children.Add(urlField);
 
-            _addModelOverrideBox = CreateDarkTextBox("Авто по провайдеру");
+            _addModelOverrideBox = CreateDarkTextBox("По умолчанию для Gemini: gemini-3-flash-preview");
             UIElement modelField = WrapField(
                 "Модель (опц.)",
-                WrapTextBoxWithWatermark(_addModelOverrideBox, "Авто по провайдеру"));
+                WrapTextBoxWithWatermark(_addModelOverrideBox, "Авто (gemini-3-flash-preview)"));
             Grid.SetColumn(modelField, 2);
             row2.Children.Add(modelField);
 
@@ -1375,13 +1411,15 @@ namespace DeskDiveTray
                     RefreshActiveBrainBadge();
                 },
                 delegate { ProbeClaudeAsync(); },
+                delegate { OnResetCliCircuitBreakerClicked(CliBridgeProvider.BridgeClaude); },
                 delegate { LaunchCliLoginTerminal("claude", "auth login --claudeai"); },
                 out _claudeBadge,
                 out _claudeBadgeText,
                 out _claudeMetaText,
-                out _probeClaudeBtn);
+                out _probeClaudeBtn,
+                out _resetClaudeCbBtn);
 
-            // Model selector for Claude Code CLI subscription (Sonnet 5.6 / Haiku 5.5 / Opus 5.5)
+            // Model selector for Claude Code CLI subscription (isolated from Codex combo)
             var claudeBody = claudeCard.Child as StackPanel;
             if (claudeBody != null)
             {
@@ -1389,20 +1427,22 @@ namespace DeskDiveTray
                 claudeModelCombo.Items.Add(new OptionItem("claude-sonnet-5-6", "Claude Sonnet 5.6 (умный и быстрый, рекомендуется)"));
                 claudeModelCombo.Items.Add(new OptionItem("claude-haiku-5-5", "Claude Haiku 5.5 (экономия лимита Pro)"));
                 claudeModelCombo.Items.Add(new OptionItem("claude-opus-5-5", "Claude Opus 5.5 (максимальная глубина)"));
-                string curClaudeModel = (_workingSettings.PreferredSmartModel ?? string.Empty).Trim().ToLowerInvariant();
-                if (curClaudeModel != "claude-sonnet-5-6" && curClaudeModel != "claude-haiku-5-5" && curClaudeModel != "claude-opus-5-5")
-                {
-                    curClaudeModel = "claude-sonnet-5-6";
-                }
-                SelectComboByValue(claudeModelCombo, curClaudeModel);
+                SelectComboByValue(claudeModelCombo, _selectedClaudeModel);
                 claudeModelCombo.SelectionChanged += delegate
                 {
                     var opt = claudeModelCombo.SelectedItem as OptionItem;
                     if (opt != null && !string.IsNullOrEmpty(opt.Value))
                     {
-                        _workingSettings.PreferredSmartModel = opt.Value;
-                        _workingSettings.PreferredFastModel = opt.Value;
+                        _selectedClaudeModel = opt.Value;
+                        _claudeModelTouched = true;
+                        _lastEditedCliBridge = CliBridgeProvider.BridgeClaude;
+                        SyncEffectivePreferredModelsToWorkingSettings();
                         RefreshActiveBrainBadge();
+                        string strat = (_workingSettings.ActiveProviderStrategy ?? string.Empty).Trim().ToLowerInvariant();
+                        if (strat == CliBridgeProvider.BridgeCodex)
+                        {
+                            SetFooterStatus("Модель Claude сохранена для режима Claude Code CLI (активная модель Codex не изменена).");
+                        }
                     }
                 };
                 UIElement modelWrap = WrapField("Модель Claude для подписки", claudeModelCombo);
@@ -1411,10 +1451,10 @@ namespace DeskDiveTray
             }
             stack.Children.Add(claudeCard);
 
-            // Card 2: OpenAI Codex CLI
+            // Card 2: OpenAI Codex CLI (GPT-6.3 Astra / GPT-6.2 Astra)
             var codexCard = BuildCliCard(
                 "OpenAI Codex CLI",
-                "Официальный клиент OpenAI для подписки ChatGPT Plus / Pro",
+                "Официальный клиент OpenAI (GPT-6.3 Astra / GPT-6.2 Astra) для подписки ChatGPT Plus / Pro (тёплый app-server)",
                 _workingSettings.EnableCodexCliBridge,
                 delegate(bool val)
                 {
@@ -1422,11 +1462,44 @@ namespace DeskDiveTray
                     RefreshActiveBrainBadge();
                 },
                 delegate { ProbeCodexAsync(); },
+                delegate { OnResetCliCircuitBreakerClicked(CliBridgeProvider.BridgeCodex); },
                 delegate { LaunchCliLoginTerminal("codex", "login"); },
                 out _codexBadge,
                 out _codexBadgeText,
                 out _codexMetaText,
-                out _probeCodexBtn);
+                out _probeCodexBtn,
+                out _resetCodexCbBtn);
+
+            // Model selector for OpenAI Codex CLI subscription (isolated from Claude combo)
+            var codexBody = codexCard.Child as StackPanel;
+            if (codexBody != null)
+            {
+                var codexModelCombo = CreateDarkComboBox();
+                codexModelCombo.Items.Add(new OptionItem("auto", "Авто (GPT-6.3 Astra / GPT-6.2 Astra, рекомендуется)"));
+                codexModelCombo.Items.Add(new OptionItem("gpt-6.3-astra", "GPT-6.3 Astra (глубокое зрение и сложные задачи)"));
+                codexModelCombo.Items.Add(new OptionItem("gpt-6.2-astra", "GPT-6.2 Astra (быстрые голосовые команды)"));
+                SelectComboByValue(codexModelCombo, _selectedCodexModel);
+                codexModelCombo.SelectionChanged += delegate
+                {
+                    var opt = codexModelCombo.SelectedItem as OptionItem;
+                    if (opt != null && !string.IsNullOrEmpty(opt.Value))
+                    {
+                        _selectedCodexModel = opt.Value;
+                        _codexModelTouched = true;
+                        _lastEditedCliBridge = CliBridgeProvider.BridgeCodex;
+                        SyncEffectivePreferredModelsToWorkingSettings();
+                        RefreshActiveBrainBadge();
+                        string strat = (_workingSettings.ActiveProviderStrategy ?? string.Empty).Trim().ToLowerInvariant();
+                        if (strat == CliBridgeProvider.BridgeClaude)
+                        {
+                            SetFooterStatus("Модель OpenAI Codex сохранена для режима Codex CLI (активная модель Claude не изменена).");
+                        }
+                    }
+                };
+                UIElement codexModelWrap = WrapField("Модель OpenAI Codex для подписки", codexModelCombo);
+                var codexModelHolder = new Border { Margin = new Thickness(0, 12, 0, 0), Child = codexModelWrap };
+                codexBody.Children.Add(codexModelHolder);
+            }
             stack.Children.Add(codexCard);
 
             scroll.Content = stack;
@@ -1439,11 +1512,13 @@ namespace DeskDiveTray
             bool initialEnabled,
             Action<bool> onToggleChanged,
             Action onProbeClicked,
+            Action onResetBreakerClicked,
             Action onLoginClicked,
             out Border statusBadge,
             out TextBlock statusBadgeText,
             out TextBlock metaText,
-            out SettingsPillButton probeBtn)
+            out SettingsPillButton probeBtn,
+            out SettingsPillButton resetBreakerBtn)
         {
             var card = new Border
             {
@@ -1505,7 +1580,7 @@ namespace DeskDiveTray
 
             metaText = new TextBlock
             {
-                Text = "Нажмите «Проверить статус», чтобы обнаружить установленный CLI и состояние входа.",
+                Text = "Нажмите «Проверить», чтобы обнаружить установленный CLI и состояние входа.",
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 11.5,
                 Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
@@ -1521,10 +1596,17 @@ namespace DeskDiveTray
             body.Children.Add(enableCheck);
 
             var btnRow = new StackPanel { Orientation = Orientation.Horizontal };
-            probeBtn = new SettingsPillButton("Проверить статус", false, false);
+            probeBtn = new SettingsPillButton("Проверить", false, false);
             probeBtn.Margin = new Thickness(0, 0, 8, 0);
             probeBtn.Clicked += onProbeClicked;
             btnRow.Children.Add(probeBtn);
+
+            resetBreakerBtn = new SettingsPillButton("Сбросить блокировку", false, true);
+            resetBreakerBtn.Margin = new Thickness(0, 0, 8, 0);
+            resetBreakerBtn.Visibility = Visibility.Collapsed;
+            resetBreakerBtn.ToolTip = "Сбросить временную блокировку (circuit breaker) и выполнить повторную проверку";
+            resetBreakerBtn.Clicked += onResetBreakerClicked;
+            btnRow.Children.Add(resetBreakerBtn);
 
             var loginBtn = new SettingsPillButton("Войти в терминале", true, false);
             loginBtn.Clicked += onLoginClicked;
@@ -1645,7 +1727,7 @@ namespace DeskDiveTray
             screenBody.Children.Add(enableLiveStreamingCheck);
 
             CheckBox enableLiveBrainWsCheck = CreateDarkCheckBox(
-                "Постоянное Live WebSocket соединение с мозгом (ускоряет многошаговые задачи)",
+                "Экспериментальный Live WebSocket с мозгом (по умолчанию выкл. — REST Gemini 3 Flash быстрее и точнее)",
                 _workingSettings.EnableLiveBrainWs);
             enableLiveBrainWsCheck.Margin = new Thickness(0, 0, 0, 10);
             enableLiveBrainWsCheck.Checked += delegate { _workingSettings.EnableLiveBrainWs = true; };
@@ -2445,8 +2527,14 @@ namespace DeskDiveTray
 
         private void ProbeClaudeAsync(bool useCacheIfFresh = false)
         {
+            if (!useCacheIfFresh)
+            {
+                try { CliBridgeProvider.ResetBridgeCircuitBreaker(CliBridgeProvider.BridgeClaude); } catch { }
+                RefreshActiveBrainBadge();
+                SetFooterStatus("Блокировка Claude Code CLI сброшена — выполняю живую проверку…");
+            }
             if (_probeClaudeBtn != null) _probeClaudeBtn.SetDisabled(true);
-            SetCliCardStatus(_claudeBadge, _claudeBadgeText, _claudeMetaText, false, false, "Проверка…", "Проверяю Claude Code CLI…");
+            SetCliCardStatus(_claudeBadge, _claudeBadgeText, _claudeMetaText, false, false, false, "Проверка…", "Проверяю Claude Code CLI…");
 
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -2464,18 +2552,39 @@ namespace DeskDiveTray
                 {
                     if (_isClosed) return;
                     if (_probeClaudeBtn != null) _probeClaudeBtn.SetDisabled(false);
-                    ApplyCliStatusToCard(_claudeBadge, _claudeBadgeText, _claudeMetaText, status, "Claude Code CLI");
-                    _claudeLoggedIn = status != null && status.Installed && status.LoggedIn;
-                    UpdateRailCliFromStatus(_railClaudeDot, _railClaudeState, status);
+                    ApplyCliStatusToCard(
+                        CliBridgeProvider.BridgeClaude,
+                        _claudeBadge,
+                        _claudeBadgeText,
+                        _claudeMetaText,
+                        _resetClaudeCbBtn,
+                        status,
+                        "Claude Code CLI");
+                    _claudeLoggedIn = status != null && status.Installed && status.LoggedIn &&
+                                      !IsCliBridgeOnCooldown(CliBridgeProvider.BridgeClaude);
+                    UpdateRailCliFromStatus(CliBridgeProvider.BridgeClaude, _railClaudeDot, _railClaudeState, status);
                     RefreshCliNavBadge();
+                    RefreshActiveBrainBadge();
+                    if (!useCacheIfFresh)
+                    {
+                        SetFooterStatus(_claudeLoggedIn
+                            ? "Claude Code CLI проверен и готов к работе."
+                            : "Проверка Claude Code CLI завершена.");
+                    }
                 }));
             });
         }
 
         private void ProbeCodexAsync(bool useCacheIfFresh = false)
         {
+            if (!useCacheIfFresh)
+            {
+                try { CliBridgeProvider.ResetBridgeCircuitBreaker(CliBridgeProvider.BridgeCodex); } catch { }
+                RefreshActiveBrainBadge();
+                SetFooterStatus("Блокировка OpenAI Codex CLI сброшена — выполняю живую проверку…");
+            }
             if (_probeCodexBtn != null) _probeCodexBtn.SetDisabled(true);
-            SetCliCardStatus(_codexBadge, _codexBadgeText, _codexMetaText, false, false, "Проверка…", "Проверяю OpenAI Codex CLI…");
+            SetCliCardStatus(_codexBadge, _codexBadgeText, _codexMetaText, false, false, false, "Проверка…", "Проверяю OpenAI Codex CLI…");
 
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -2493,20 +2602,86 @@ namespace DeskDiveTray
                 {
                     if (_isClosed) return;
                     if (_probeCodexBtn != null) _probeCodexBtn.SetDisabled(false);
-                    ApplyCliStatusToCard(_codexBadge, _codexBadgeText, _codexMetaText, status, "OpenAI Codex CLI");
-                    _codexLoggedIn = status != null && status.Installed && status.LoggedIn;
-                    UpdateRailCliFromStatus(_railCodexDot, _railCodexState, status);
+                    ApplyCliStatusToCard(
+                        CliBridgeProvider.BridgeCodex,
+                        _codexBadge,
+                        _codexBadgeText,
+                        _codexMetaText,
+                        _resetCodexCbBtn,
+                        status,
+                        "OpenAI Codex CLI");
+                    _codexLoggedIn = status != null && status.Installed && status.LoggedIn &&
+                                     !IsCliBridgeOnCooldown(CliBridgeProvider.BridgeCodex);
+                    UpdateRailCliFromStatus(CliBridgeProvider.BridgeCodex, _railCodexDot, _railCodexState, status);
                     RefreshCliNavBadge();
+                    RefreshActiveBrainBadge();
+                    if (!useCacheIfFresh)
+                    {
+                        SetFooterStatus(_codexLoggedIn
+                            ? "OpenAI Codex CLI проверен и готов к работе."
+                            : "Проверка OpenAI Codex CLI завершена.");
+                    }
                 }));
             });
         }
 
+        private static bool TryGetCliCooldown(
+            string bridgeName,
+            out string reasonCode,
+            out string noticeRu,
+            out int remainingSec)
+        {
+            reasonCode = string.Empty;
+            noticeRu = string.Empty;
+            remainingSec = 0;
+            try
+            {
+                return CliBridgeProvider.IsBridgeOnCircuitCooldown(bridgeName, out reasonCode, out noticeRu, out remainingSec);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsCliBridgeOnCooldown(string bridgeName)
+        {
+            string reasonCode;
+            string noticeRu;
+            int remainingSec;
+            return TryGetCliCooldown(bridgeName, out reasonCode, out noticeRu, out remainingSec);
+        }
+
+        private static string FormatCircuitCooldownBadge(int remainingSec)
+        {
+            if (remainingSec >= 3600)
+            {
+                int hrs = (remainingSec + 1800) / 3600;
+                return "Блокировка · " + hrs.ToString(CultureInfo.InvariantCulture) + "ч";
+            }
+            if (remainingSec >= 60)
+            {
+                int mins = (remainingSec + 30) / 60;
+                return "Блокировка · " + mins.ToString(CultureInfo.InvariantCulture) + "м";
+            }
+            if (remainingSec > 0)
+            {
+                return "Пауза · " + remainingSec.ToString(CultureInfo.InvariantCulture) + "с";
+            }
+            return "Блокировка";
+        }
+
         private static void UpdateRailCliFromStatus(
+            string bridgeName,
             System.Windows.Shapes.Ellipse dot,
             TextBlock stateText,
             CliBridgeStatus status)
         {
-            if (status != null && status.Installed && status.LoggedIn)
+            if (IsCliBridgeOnCooldown(bridgeName))
+            {
+                UpdateRailCliVisual(dot, stateText, "Блокировка", StudioTokens.CoralBright);
+            }
+            else if (status != null && status.Installed && status.LoggedIn)
             {
                 UpdateRailCliVisual(dot, stateText, "Активен", StudioTokens.EmeraldBright);
             }
@@ -2530,22 +2705,40 @@ namespace DeskDiveTray
         }
 
         private static void ApplyCliStatusToCard(
+            string bridgeName,
             Border badge,
             TextBlock badgeText,
             TextBlock metaText,
+            SettingsPillButton resetBtn,
             CliBridgeStatus status,
             string displayName)
         {
+            string cbReason;
+            string cbNotice;
+            int cbRemSec;
+            bool onCooldown = TryGetCliCooldown(bridgeName, out cbReason, out cbNotice, out cbRemSec);
+
+            if (resetBtn != null)
+            {
+                resetBtn.Visibility = onCooldown ? Visibility.Visible : Visibility.Collapsed;
+            }
+
             if (status == null || !status.Installed)
             {
+                string notInstalledMsg = displayName + " не найден в системе. Установите официальный CLI и нажмите «Проверить».";
+                if (onCooldown && !string.IsNullOrWhiteSpace(cbNotice))
+                {
+                    notInstalledMsg = cbNotice + "\n" + notInstalledMsg;
+                }
                 SetCliCardStatus(
                     badge,
                     badgeText,
                     metaText,
                     false,
                     false,
-                    "Не установлен",
-                    displayName + " не найден в системе. Установите официальный CLI и нажмите «Проверить статус».");
+                    onCooldown,
+                    onCooldown ? FormatCircuitCooldownBadge(cbRemSec) : "Не установлен",
+                    notInstalledMsg);
                 return;
             }
 
@@ -2555,13 +2748,32 @@ namespace DeskDiveTray
                 ? status.SummaryRu + pathPart
                 : (displayName + verPart + pathPart);
 
+            if (onCooldown)
+            {
+                string noticeLine = !string.IsNullOrWhiteSpace(cbNotice)
+                    ? cbNotice
+                    : ("Временная блокировка (" + (string.IsNullOrWhiteSpace(cbReason) ? "cooldown" : cbReason) + ").");
+                string fullMsg = "Автообход активен: " + noticeLine +
+                    "\nНажмите «Сбросить блокировку» или «Проверить» после исправления." + pathPart;
+                SetCliCardStatus(
+                    badge,
+                    badgeText,
+                    metaText,
+                    true,
+                    false,
+                    true,
+                    FormatCircuitCooldownBadge(cbRemSec),
+                    fullMsg);
+                return;
+            }
+
             if (status.LoggedIn)
             {
-                SetCliCardStatus(badge, badgeText, metaText, true, true, "Подписка активна", summary);
+                SetCliCardStatus(badge, badgeText, metaText, true, true, false, "Подписка активна", summary);
             }
             else
             {
-                SetCliCardStatus(badge, badgeText, metaText, true, false, "Требуется вход", summary);
+                SetCliCardStatus(badge, badgeText, metaText, true, false, false, "Требуется вход", summary);
             }
         }
 
@@ -2571,6 +2783,7 @@ namespace DeskDiveTray
             TextBlock metaText,
             bool installed,
             bool loggedIn,
+            bool isCircuitBroken,
             string label,
             string details)
         {
@@ -2578,7 +2791,13 @@ namespace DeskDiveTray
             if (metaText != null) metaText.Text = details ?? string.Empty;
             if (badge == null || badgeText == null) return;
 
-            if (installed && loggedIn)
+            if (isCircuitBroken)
+            {
+                badge.Background = StudioTokens.Brush(StudioTokens.CoralSurface);
+                badge.BorderBrush = StudioTokens.Brush(StudioTokens.CoralBorder);
+                badgeText.Foreground = StudioTokens.Brush(StudioTokens.CoralBright);
+            }
+            else if (installed && loggedIn)
             {
                 badge.Background = StudioTokens.Brush(StudioTokens.EmeraldSurface);
                 badge.BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder);
@@ -2595,6 +2814,58 @@ namespace DeskDiveTray
                 badge.Background = StudioTokens.Brush(StudioTokens.BadgeBg);
                 badge.BorderBrush = StudioTokens.Brush(StudioTokens.BadgeBorder);
                 badgeText.Foreground = StudioTokens.Brush(StudioTokens.InkMuted);
+            }
+        }
+
+        private void OnResetCliCircuitBreakerClicked(string bridgeName)
+        {
+            try
+            {
+                CliBridgeProvider.ResetBridgeCircuitBreaker(bridgeName);
+            }
+            catch { }
+
+            RefreshActiveBrainBadge();
+            if (string.Equals(bridgeName, CliBridgeProvider.BridgeClaude, StringComparison.OrdinalIgnoreCase))
+            {
+                ProbeClaudeAsync(false);
+            }
+            else if (string.Equals(bridgeName, CliBridgeProvider.BridgeCodex, StringComparison.OrdinalIgnoreCase))
+            {
+                ProbeCodexAsync(false);
+            }
+        }
+
+        private void OnResetAllFailoverBreakersClicked()
+        {
+            bool claudeTripped = IsCliBridgeOnCooldown(CliBridgeProvider.BridgeClaude);
+            bool codexTripped = IsCliBridgeOnCooldown(CliBridgeProvider.BridgeCodex);
+
+            try
+            {
+                if (claudeTripped || !codexTripped)
+                {
+                    CliBridgeProvider.ResetBridgeCircuitBreaker(CliBridgeProvider.BridgeClaude);
+                }
+                if (codexTripped || !claudeTripped)
+                {
+                    CliBridgeProvider.ResetBridgeCircuitBreaker(CliBridgeProvider.BridgeCodex);
+                }
+            }
+            catch { }
+
+            RefreshActiveBrainBadge();
+            if (claudeTripped)
+            {
+                ProbeClaudeAsync(false);
+            }
+            if (codexTripped)
+            {
+                ProbeCodexAsync(false);
+            }
+            if (!claudeTripped && !codexTripped)
+            {
+                SetFooterStatus("Блокировки CLI сброшены.");
             }
         }
 
@@ -2617,7 +2888,7 @@ namespace DeskDiveTray
                     UseShellExecute = true
                 };
                 Process.Start(psi);
-                SetFooterStatus("Открыто окно терминала для входа в " + cliName + ". После входа нажмите «Проверить статус».");
+                SetFooterStatus("Открыто окно терминала для входа в " + cliName + ". После входа нажмите «Проверить».");
             }
             catch (Exception ex)
             {
@@ -2848,6 +3119,7 @@ namespace DeskDiveTray
                 _addKeyPasswordBox.Clear();
             }
 
+            SyncEffectivePreferredModelsToWorkingSettings();
             _workingSettings.Normalize();
             bool saved = _workingSettings.Save();
             if (!saved)
@@ -2864,23 +3136,342 @@ namespace DeskDiveTray
             Close();
         }
 
+        private Border BuildFailoverBanner()
+        {
+            var banner = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Background = StudioTokens.Brush(StudioTokens.AmberSurface),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AmberBorder),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 8, 12, 8),
+                Margin = new Thickness(16, 10, 16, 0),
+                Visibility = Visibility.Collapsed
+            };
+
+            var row = new Grid();
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var icon = new System.Windows.Shapes.Path
+            {
+                Data = StudioTokens.ShieldAlertGeometry,
+                Stroke = StudioTokens.Brush(StudioTokens.AmberBright),
+                StrokeThickness = 1.4,
+                Width = 14.0,
+                Height = 14.0,
+                Margin = new Thickness(0, 1, 9, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(icon, 0);
+            row.Children.Add(icon);
+
+            _failoverBannerText = new TextBlock
+            {
+                Text = string.Empty,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.5,
+                LineHeight = 16.5,
+                FontWeight = FontWeights.Medium,
+                Foreground = StudioTokens.Brush(StudioTokens.AmberBright),
+                TextWrapping = TextWrapping.Wrap,
+                TextTrimming = TextTrimming.None,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(_failoverBannerText, 1);
+            row.Children.Add(_failoverBannerText);
+
+            var resetBtn = new SettingsPillButton("Сбросить блокировку", false, false);
+            resetBtn.Margin = new Thickness(10, 0, 0, 0);
+            resetBtn.VerticalAlignment = VerticalAlignment.Center;
+            resetBtn.Clicked += OnResetAllFailoverBreakersClicked;
+            Grid.SetColumn(resetBtn, 2);
+            row.Children.Add(resetBtn);
+
+            banner.Child = row;
+            return banner;
+        }
+
+        internal static bool IsClaudeModelChoice(string model)
+        {
+            string m = (model ?? string.Empty).Trim().ToLowerInvariant();
+            return m.StartsWith("claude-", StringComparison.Ordinal);
+        }
+
+        internal static bool IsCodexModelChoice(string model)
+        {
+            string m = (model ?? string.Empty).Trim().ToLowerInvariant();
+            return m.StartsWith("gpt-", StringComparison.Ordinal);
+        }
+
+        private static string InitClaudeModelChoice(string smartModel)
+        {
+            string cur = (smartModel ?? string.Empty).Trim().ToLowerInvariant();
+            if (cur == "claude-sonnet-5-6" || cur == "claude-haiku-5-5" || cur == "claude-opus-5-5")
+            {
+                return cur;
+            }
+            return "claude-sonnet-5-6";
+        }
+
+        private static string InitCodexModelChoice(string smartModel, string fastModel)
+        {
+            string curSmart = (smartModel ?? string.Empty).Trim().ToLowerInvariant();
+            string curFast = (fastModel ?? string.Empty).Trim().ToLowerInvariant();
+            if (curSmart == "gpt-6.3-astra" && (curFast == "gpt-6.3-astra" || curFast.Length == 0))
+            {
+                return "gpt-6.3-astra";
+            }
+            if (curSmart == "gpt-6.2-astra")
+            {
+                return "gpt-6.2-astra";
+            }
+            return "auto";
+        }
+
+        internal static void ResolveEffectiveCliModelPrefs(
+            string activeStrategy,
+            string selectedClaudeModel,
+            bool claudeTouched,
+            string selectedCodexModel,
+            bool codexTouched,
+            string lastEditedBridge,
+            string baselineSmart,
+            string baselineFast,
+            out string outSmartModel,
+            out string outFastModel)
+        {
+            string strat = (activeStrategy ?? string.Empty).Trim().ToLowerInvariant();
+            string claudeVal = string.IsNullOrWhiteSpace(selectedClaudeModel) ? "claude-sonnet-5-6" : selectedClaudeModel.Trim();
+            string codexVal = string.IsNullOrWhiteSpace(selectedCodexModel) ? "auto" : selectedCodexModel.Trim();
+            string baseSmart = (baselineSmart ?? string.Empty).Trim();
+            string baseFast = (baselineFast ?? string.Empty).Trim();
+
+            if (strat == CliBridgeProvider.BridgeClaude)
+            {
+                if (claudeTouched || IsClaudeModelChoice(baseSmart))
+                {
+                    outSmartModel = claudeVal;
+                    outFastModel = claudeVal;
+                    return;
+                }
+                if (IsCodexModelChoice(baseSmart))
+                {
+                    outSmartModel = string.Empty;
+                    outFastModel = string.Empty;
+                    return;
+                }
+                outSmartModel = baseSmart;
+                outFastModel = baseFast;
+                return;
+            }
+
+            if (strat == CliBridgeProvider.BridgeCodex)
+            {
+                if (codexTouched || IsCodexModelChoice(baseSmart))
+                {
+                    if (string.Equals(codexVal, "auto", StringComparison.OrdinalIgnoreCase))
+                    {
+                        outSmartModel = string.Empty;
+                        outFastModel = string.Empty;
+                    }
+                    else
+                    {
+                        outSmartModel = codexVal;
+                        outFastModel = codexVal;
+                    }
+                    return;
+                }
+                if (IsClaudeModelChoice(baseSmart))
+                {
+                    outSmartModel = string.Empty;
+                    outFastModel = string.Empty;
+                    return;
+                }
+                outSmartModel = baseSmart;
+                outFastModel = baseFast;
+                return;
+            }
+
+            if (claudeTouched && !codexTouched)
+            {
+                outSmartModel = claudeVal;
+                outFastModel = claudeVal;
+                return;
+            }
+
+            if (codexTouched && !claudeTouched)
+            {
+                if (string.Equals(codexVal, "auto", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (IsCodexModelChoice(baseSmart))
+                    {
+                        outSmartModel = string.Empty;
+                        outFastModel = string.Empty;
+                    }
+                    else
+                    {
+                        outSmartModel = baseSmart;
+                        outFastModel = baseFast;
+                    }
+                    return;
+                }
+                outSmartModel = codexVal;
+                outFastModel = codexVal;
+                return;
+            }
+
+            if (claudeTouched && codexTouched)
+            {
+                if (string.Equals(codexVal, "auto", StringComparison.OrdinalIgnoreCase))
+                {
+                    outSmartModel = claudeVal;
+                    outFastModel = claudeVal;
+                    return;
+                }
+                if (string.Equals(lastEditedBridge, CliBridgeProvider.BridgeCodex, StringComparison.OrdinalIgnoreCase))
+                {
+                    outSmartModel = codexVal;
+                    outFastModel = codexVal;
+                    return;
+                }
+                outSmartModel = claudeVal;
+                outFastModel = claudeVal;
+                return;
+            }
+
+            outSmartModel = baseSmart;
+            outFastModel = baseFast;
+        }
+
+        private void SyncEffectivePreferredModelsToWorkingSettings()
+        {
+            if (_workingSettings == null) return;
+            if (_claudeModelTouched)
+            {
+                _workingSettings.PreferredClaudeCliModel = string.IsNullOrWhiteSpace(_selectedClaudeModel)
+                    ? string.Empty
+                    : _selectedClaudeModel.Trim();
+            }
+            if (_codexModelTouched)
+            {
+                _workingSettings.PreferredCodexCliModel =
+                    (string.IsNullOrWhiteSpace(_selectedCodexModel) ||
+                     string.Equals(_selectedCodexModel.Trim(), "auto", StringComparison.OrdinalIgnoreCase))
+                        ? string.Empty
+                        : _selectedCodexModel.Trim();
+            }
+
+            string strat = (_workingSettings.ActiveProviderStrategy ?? string.Empty).Trim().ToLowerInvariant();
+            bool effectiveClaudeTouched = _claudeModelTouched ||
+                (strat == CliBridgeProvider.BridgeClaude && !string.IsNullOrWhiteSpace(_workingSettings.PreferredClaudeCliModel));
+            bool effectiveCodexTouched = _codexModelTouched ||
+                (strat == CliBridgeProvider.BridgeCodex && !string.IsNullOrWhiteSpace(_workingSettings.PreferredCodexCliModel));
+
+            string smart;
+            string fast;
+            ResolveEffectiveCliModelPrefs(
+                _workingSettings.ActiveProviderStrategy,
+                _selectedClaudeModel,
+                effectiveClaudeTouched,
+                _selectedCodexModel,
+                effectiveCodexTouched,
+                _lastEditedCliBridge,
+                _baselineSmartModel,
+                _baselineFastModel,
+                out smart,
+                out fast);
+            _workingSettings.PreferredSmartModel = smart;
+            _workingSettings.PreferredFastModel = fast;
+        }
+
+        internal static string FormatFailoverBannerNoticeForUi(string rawNotice)
+        {
+            if (string.IsNullOrWhiteSpace(rawNotice)) return string.Empty;
+            string s = rawNotice.Trim();
+            s = s.Replace(" — переключено на резервный ИИ · переключено на ", " → ");
+            s = s.Replace(" - переключено на резервный ИИ · переключено на ", " → ");
+            s = s.Replace(" · переключено на ", " → ");
+            return s.Trim();
+        }
+
+        private void ApplyHeaderBrainPillStyle(bool isFailover, string tooltip)
+        {
+            if (_activeBrainPill != null)
+            {
+                _activeBrainPill.Background = StudioTokens.Brush(isFailover ? StudioTokens.AmberSurface : StudioTokens.EmeraldSurface);
+                _activeBrainPill.BorderBrush = StudioTokens.Brush(isFailover ? StudioTokens.AmberBorder : StudioTokens.EmeraldBorder);
+                _activeBrainPill.ToolTip = string.IsNullOrWhiteSpace(tooltip) ? null : tooltip;
+            }
+            if (_activeBrainDot != null)
+            {
+                _activeBrainDot.Fill = StudioTokens.Brush(isFailover ? StudioTokens.AmberBright : StudioTokens.EmeraldBright);
+            }
+            if (_activeBrainBadgeText != null)
+            {
+                _activeBrainBadgeText.Foreground = StudioTokens.Brush(isFailover ? StudioTokens.AmberBright : StudioTokens.EmeraldBright);
+            }
+        }
+
+        private void UpdateFailoverBanner(string noticeRu)
+        {
+            if (_failoverBanner == null || _failoverBannerText == null) return;
+            string cleanNotice = FormatFailoverBannerNoticeForUi(noticeRu);
+            if (string.IsNullOrWhiteSpace(cleanNotice))
+            {
+                _failoverBanner.Visibility = Visibility.Collapsed;
+                _failoverBannerText.Text = string.Empty;
+                return;
+            }
+
+            _failoverBannerText.Text = cleanNotice;
+            _failoverBanner.Visibility = Visibility.Visible;
+        }
+
         private void RefreshActiveBrainBadge()
         {
             if (_activeBrainBadgeText == null) return;
             if (_isQaSnapshotMode)
             {
-                _activeBrainBadgeText.Text = "Gemini Paid · Авто";
+                _activeBrainBadgeText.Text = "Gemini 3 Flash · Авто";
+                ApplyHeaderBrainPillStyle(false, null);
+                UpdateFailoverBanner(string.Empty);
                 return;
             }
+
+            string badge = string.Empty;
+            string failoverNotice = string.Empty;
             try
             {
-                string badge = ProviderRouter.GetActiveBrainBadgeText(_workingSettings);
-                _activeBrainBadgeText.Text = string.IsNullOrWhiteSpace(badge) ? "Не настроен" : badge;
+                badge = ProviderRouter.GetEffectiveActiveBrainBadgeText(_workingSettings, string.Empty);
             }
             catch
             {
-                _activeBrainBadgeText.Text = "Авто";
+                try
+                {
+                    badge = ProviderRouter.GetActiveBrainBadgeText(_workingSettings);
+                }
+                catch
+                {
+                    badge = "Авто";
+                }
             }
+
+            try
+            {
+                failoverNotice = FormatFailoverBannerNoticeForUi(
+                    ProviderRouter.GetActiveFailoverNoticeRu(_workingSettings, string.Empty));
+            }
+            catch
+            {
+                failoverNotice = string.Empty;
+            }
+
+            _activeBrainBadgeText.Text = string.IsNullOrWhiteSpace(badge) ? "Не настроен" : badge;
+            bool hasFailover = !string.IsNullOrWhiteSpace(failoverNotice);
+            ApplyHeaderBrainPillStyle(hasFailover, hasFailover ? failoverNotice : null);
+            UpdateFailoverBanner(failoverNotice);
         }
 
         private void SetFooterStatus(string text)
@@ -3531,6 +4122,8 @@ namespace DeskDiveTray
             dst.GitHubRepoSlug = src.GitHubRepoSlug;
             dst.PreferredSmartModel = src.PreferredSmartModel;
             dst.PreferredFastModel = src.PreferredFastModel;
+            dst.PreferredClaudeCliModel = src.PreferredClaudeCliModel;
+            dst.PreferredCodexCliModel = src.PreferredCodexCliModel;
 
             dst.Normalize();
             return dst;

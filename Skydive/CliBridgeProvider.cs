@@ -4,11 +4,15 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 namespace DeskDiveTray
 {
@@ -33,30 +37,710 @@ namespace DeskDiveTray
 
         private const int DefaultFastTimeoutMs = 18000;
         private const int DefaultDeepTimeoutMs = 35000;
+        private const int CodexAppServerHandshakeTimeoutMs = 4500;
         private const int MaxStdoutChars = 2 * 1024 * 1024;
         private const int MaxStderrChars = 65536;
         private const ulong StatusCacheTtlMs = 20000UL;
         private const ulong StatusCachePositiveTtlMs = 300000UL;
         private const ulong StandbyMaxIdleMs = 15UL * 60UL * 1000UL;
+        private const ulong CodexAppServerBackoffMs = 300000UL;
+        private const ulong SandboxSweepThrottleMs = 60000UL;
+        private const int SandboxStaleTempAgeMinutes = 5;
         private const int CompactSystemPromptMaxChars = 15000;
         private const string ClaudeFallbackFastModel = "claude-haiku-5-5";
+        private const int DefaultBillingCooldownSec = 14400;
+        private const int DefaultAuthCooldownSec = 14400;
+        private const int DefaultQuotaCooldownSec = 300;
+        private const int DefaultGenericCircuitCooldownSec = 300;
+        private const int MinParsedCooldownSec = 30;
+        private const int MaxParsedCooldownSec = 86400;
 
         private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
+        private static readonly DateTime UnixEpochUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        private static readonly object PipeSpawnLock = new object();
+        private static readonly object SandboxSweepLock = new object();
+        private static ulong _lastSandboxSweepTick;
+
         private static readonly object CacheLock = new object();
         private static CliBridgeStatus _cachedClaudeStatus;
         private static ulong _cachedClaudeTick;
         private static CliBridgeStatus _cachedCodexStatus;
         private static ulong _cachedCodexTick;
+        private static string _cachedAppServerExe = string.Empty;
+        private static bool _cachedAppServerSupported;
+        private static ulong _codexAppServerBackoffUntilTick;
+
+        private static readonly object CircuitLock = new object();
+        private static readonly Dictionary<string, BridgeCircuitState> CircuitStates =
+            new Dictionary<string, BridgeCircuitState>(StringComparer.OrdinalIgnoreCase);
+        private static string _circuitStatePathOverride;
+        private static bool _circuitStateHydrated;
+
+        private static readonly Regex ResetTime12hAnchoredRegex = new Regex(
+            @"(?i)\b(?:at|after|until|resets(?:\s+at)?|again(?:\s+at)?|available(?:\s+at)?)\s+(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)(?!\w)",
+            RegexOptions.Compiled);
+        private static readonly Regex ResetTime12hColonRegex = new Regex(
+            @"(?i)(?<!\d)(\d{1,2}):(\d{2})\s*(a\.?m\.?|p\.?m\.?)(?!\w)",
+            RegexOptions.Compiled);
+        private static readonly Regex ResetTime24hAnchoredRegex = new Regex(
+            @"(?i)\b(?:at|after|until|resets(?:\s+at)?|again(?:\s+at)?|available(?:\s+at)?|в|до)\s+(\d{1,2}):(\d{2})(?!\s*(?:a\.?m\.?|p\.?m\.?))\b",
+            RegexOptions.Compiled);
+        private static readonly Regex ResetRelativeRegex = new Regex(
+            @"(?i)\b(?:in|after|retry\s+after|через)\s+(?=\d+\s*(?:days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s|дней|дня|день|дн|д|часов|часа|час|ч|минут|минуты|минуту|мин|секунд|секунды|секунду|сек)(?![a-zA-Zа-яА-ЯёЁ]))(?:(\d+)\s*(?:days?|d|дней|дня|день|дн|д)(?![a-zA-Zа-яА-ЯёЁ])\s*,?\s*)?(?:(\d+)\s*(?:hours?|hrs?|hr|h|часов|часа|час|ч)(?![a-zA-Zа-яА-ЯёЁ])\s*,?\s*)?(?:(\d+)\s*(?:minutes?|mins?|min|m|минут|минуты|минуту|мин)(?![a-zA-Zа-яА-ЯёЁ])\s*,?\s*)?(?:(\d+)\s*(?:seconds?|secs?|sec|s|секунд|секунды|секунду|сек)(?![a-zA-Zа-яА-ЯёЁ]))?",
+            RegexOptions.Compiled);
 
         private static readonly object WarmPoolLock = new object();
         private static WarmClaudeWorker _activeClaudeWorker;
         private static WarmClaudeWorker _standbyClaudeWorker;
+        private static WarmCodexAppServerWorker _activeCodexWorker;
         private static bool _standbySpawning;
         private static bool _shutdownRequested;
         private static string _lastPrewarmSysPrompt = string.Empty;
         private static string _lastPrewarmSysHash = string.Empty;
         private static string _lastPrewarmModel = "claude-sonnet-5-6";
         private static string _lastPrewarmEffort = "low";
+
+        private sealed class BridgeCircuitState
+        {
+            public bool Tripped;
+            public string ReasonCode;
+            public string NoticeRu;
+            public string LastError;
+            public ulong CooldownUntilTick;
+            public long CooldownUntilUtcMs;
+        }
+
+        // Win32 zero-BOM anonymous-pipe child process wrapper:
+        // Avoids .NET Framework 4.8 Process.StandardInput StreamWriter AutoFlush BOM (0xEF 0xBB 0xBF) on CP65001 hosts,
+        // and attaches child directly to a KILL_ON_JOB_CLOSE Job Object while suspended (zero spawn race, zero handle leaks).
+        private sealed class ZeroBomChildProcess : IDisposable
+        {
+            private const uint HANDLE_FLAG_INHERIT = 0x00000001u;
+            private const int STARTF_USESTDHANDLES = 0x00000100;
+            private const uint CREATE_SUSPENDED = 0x00000004u;
+            private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400u;
+            private const uint CREATE_NO_WINDOW = 0x08000000u;
+            private const uint WAIT_OBJECT_0 = 0x00000000u;
+            private const uint STILL_ACTIVE = 259u;
+            private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct SECURITY_ATTRIBUTES
+            {
+                public int nLength;
+                public IntPtr lpSecurityDescriptor;
+                [MarshalAs(UnmanagedType.Bool)]
+                public bool bInheritHandle;
+            }
+
+            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+            private struct STARTUPINFO
+            {
+                public int cb;
+                public string lpReserved;
+                public string lpDesktop;
+                public string lpTitle;
+                public int dwX;
+                public int dwY;
+                public int dwXSize;
+                public int dwYSize;
+                public int dwXCountChars;
+                public int dwYCountChars;
+                public int dwFillAttribute;
+                public int dwFlags;
+                public short wShowWindow;
+                public short cbReserved2;
+                public IntPtr lpReserved2;
+                public IntPtr hStdInput;
+                public IntPtr hStdOutput;
+                public IntPtr hStdError;
+            }
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct PROCESS_INFORMATION
+            {
+                public IntPtr hProcess;
+                public IntPtr hThread;
+                public uint dwProcessId;
+                public uint dwThreadId;
+            }
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            private static extern bool CreatePipe(
+                out IntPtr hReadPipe,
+                out IntPtr hWritePipe,
+                ref SECURITY_ATTRIBUTES lpPipeAttributes,
+                uint nSize);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            private static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+
+            [DllImport("kernel32.dll", EntryPoint = "CreateProcessW", CharSet = CharSet.Unicode, SetLastError = true)]
+            [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            private static extern bool CreateProcessW(
+                string lpApplicationName,
+                StringBuilder lpCommandLine,
+                IntPtr lpProcessAttributes,
+                IntPtr lpThreadAttributes,
+                [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles,
+                uint dwCreationFlags,
+                IntPtr lpEnvironment,
+                string lpCurrentDirectory,
+                ref STARTUPINFO lpStartupInfo,
+                out PROCESS_INFORMATION lpProcessInformation);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+            private static extern uint ResumeThread(IntPtr hThread);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+            private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            private static extern bool CloseHandle(IntPtr hObject);
+
+            private sealed class SafeWin32ProcessHandle : SafeHandleZeroOrMinusOneIsInvalid
+            {
+                public SafeWin32ProcessHandle(IntPtr preexistingHandle) : base(true)
+                {
+                    SetHandle(preexistingHandle);
+                }
+
+                protected override bool ReleaseHandle()
+                {
+                    return CloseHandle(handle);
+                }
+            }
+
+            private sealed class SafeWin32JobHandle : SafeHandleZeroOrMinusOneIsInvalid
+            {
+                public SafeWin32JobHandle(IntPtr preexistingHandle) : base(true)
+                {
+                    SetHandle(preexistingHandle);
+                }
+
+                protected override bool ReleaseHandle()
+                {
+                    try { NativeMethods.CloseJobHandleSafe(handle); } catch { }
+                    return true;
+                }
+            }
+
+            private readonly object _handleLock = new object();
+            private readonly object _killLock = new object();
+            private SafeWin32ProcessHandle _hProcess;
+            private SafeWin32JobHandle _jobHandle;
+            private readonly int _pid;
+            private readonly bool _attachedToJob;
+            private FileStream _stdinStream;
+            private StreamReader _stdoutReader;
+            private StreamReader _stderrReader;
+            private bool _disposed;
+
+            private ZeroBomChildProcess(
+                SafeWin32ProcessHandle hProcess,
+                int pid,
+                SafeWin32JobHandle jobHandle,
+                bool attachedToJob,
+                FileStream stdinStream,
+                StreamReader stdoutReader,
+                StreamReader stderrReader)
+            {
+                _hProcess = hProcess;
+                _pid = pid;
+                _jobHandle = jobHandle;
+                _attachedToJob = attachedToJob && jobHandle != null && !jobHandle.IsInvalid;
+                _stdinStream = stdinStream;
+                _stdoutReader = stdoutReader;
+                _stderrReader = stderrReader;
+            }
+
+            public int Id { get { return _pid; } }
+            public bool AttachedToJob { get { return _attachedToJob; } }
+            public Stream StandardInputStream { get { return _stdinStream; } }
+            public StreamReader StandardOutput { get { return _stdoutReader; } }
+            public StreamReader StandardError { get { return _stderrReader; } }
+
+            private SafeWin32ProcessHandle AcquireProcessHandle(out bool addedRef)
+            {
+                addedRef = false;
+                lock (_handleLock)
+                {
+                    if (_disposed || _hProcess == null || _hProcess.IsInvalid || _hProcess.IsClosed)
+                    {
+                        return null;
+                    }
+                    try
+                    {
+                        _hProcess.DangerousAddRef(ref addedRef);
+                        return _hProcess;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        if (addedRef)
+                        {
+                            try { _hProcess.DangerousRelease(); } catch { }
+                            addedRef = false;
+                        }
+                        return null;
+                    }
+                }
+            }
+
+            public bool HasExited
+            {
+                get
+                {
+                    bool addedRef;
+                    SafeWin32ProcessHandle h = AcquireProcessHandle(out addedRef);
+                    if (h == null) return true;
+                    try
+                    {
+                        IntPtr raw = h.DangerousGetHandle();
+                        uint exitCode;
+                        if (!GetExitCodeProcess(raw, out exitCode)) return true;
+                        if (exitCode != STILL_ACTIVE) return true;
+                        return WaitForSingleObject(raw, 0u) == WAIT_OBJECT_0;
+                    }
+                    finally
+                    {
+                        if (addedRef) h.DangerousRelease();
+                    }
+                }
+            }
+
+            public int ExitCode
+            {
+                get
+                {
+                    bool addedRef;
+                    SafeWin32ProcessHandle h = AcquireProcessHandle(out addedRef);
+                    if (h == null) return -1;
+                    try
+                    {
+                        uint code;
+                        return GetExitCodeProcess(h.DangerousGetHandle(), out code) ? unchecked((int)code) : -1;
+                    }
+                    finally
+                    {
+                        if (addedRef) h.DangerousRelease();
+                    }
+                }
+            }
+
+            public bool WaitForExit(int timeoutMs)
+            {
+                bool addedRef;
+                SafeWin32ProcessHandle h = AcquireProcessHandle(out addedRef);
+                if (h == null) return true;
+                try
+                {
+                    uint waitMs = timeoutMs < 0 ? 0xFFFFFFFFu : (uint)timeoutMs;
+                    return WaitForSingleObject(h.DangerousGetHandle(), waitMs) == WAIT_OBJECT_0;
+                }
+                finally
+                {
+                    if (addedRef) h.DangerousRelease();
+                }
+            }
+
+            public void CloseStandardInput()
+            {
+                FileStream s;
+                lock (_handleLock)
+                {
+                    s = _stdinStream;
+                    _stdinStream = null;
+                }
+                if (s != null)
+                {
+                    try { s.Close(); } catch { }
+                    try { s.Dispose(); } catch { }
+                }
+            }
+
+            public void Kill()
+            {
+                lock (_killLock)
+                {
+                    SafeWin32JobHandle hJobToClose;
+                    lock (_handleLock)
+                    {
+                        hJobToClose = _jobHandle;
+                        _jobHandle = null;
+                    }
+
+                    bool addedRef;
+                    SafeWin32ProcessHandle hProc = AcquireProcessHandle(out addedRef);
+                    try
+                    {
+                        bool alive = false;
+                        if (hProc != null)
+                        {
+                            IntPtr raw = hProc.DangerousGetHandle();
+                            uint code;
+                            if (GetExitCodeProcess(raw, out code) && code == STILL_ACTIVE)
+                            {
+                                alive = (WaitForSingleObject(raw, 0u) != WAIT_OBJECT_0);
+                            }
+
+                            if (alive && !_attachedToJob && _pid > 0)
+                            {
+                                TryKillProcessTreeFallback(_pid);
+                            }
+
+                            if (alive)
+                            {
+                                try { TerminateProcess(raw, 1u); } catch { }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (addedRef) hProc.DangerousRelease();
+                    }
+
+                    if (hJobToClose != null)
+                    {
+                        try { hJobToClose.Dispose(); } catch { }
+                    }
+                }
+            }
+
+            public void Dispose()
+            {
+                SafeWin32ProcessHandle hProc;
+                SafeWin32JobHandle hJob;
+                FileStream sIn;
+                StreamReader sOut;
+                StreamReader sErr;
+
+                lock (_handleLock)
+                {
+                    if (_disposed) return;
+                    _disposed = true;
+                    hProc = _hProcess;
+                    _hProcess = null;
+                    hJob = _jobHandle;
+                    _jobHandle = null;
+                    sIn = _stdinStream;
+                    _stdinStream = null;
+                    sOut = _stdoutReader;
+                    _stdoutReader = null;
+                    sErr = _stderrReader;
+                    _stderrReader = null;
+                }
+
+                if (sIn != null)
+                {
+                    try { sIn.Close(); } catch { }
+                    try { sIn.Dispose(); } catch { }
+                }
+                if (hJob != null)
+                {
+                    try { hJob.Dispose(); } catch { }
+                }
+                if (hProc != null)
+                {
+                    try { hProc.Dispose(); } catch { }
+                }
+                if (sOut != null)
+                {
+                    try { sOut.Dispose(); } catch { }
+                }
+                if (sErr != null)
+                {
+                    try { sErr.Dispose(); } catch { }
+                }
+            }
+
+            public static ZeroBomChildProcess TryStart(
+                string fileName,
+                string arguments,
+                string workingDir,
+                string bridgeName,
+                out string launchError)
+            {
+                launchError = string.Empty;
+                IntPtr hStdinRead = IntPtr.Zero;
+                IntPtr hStdinWrite = IntPtr.Zero;
+                IntPtr hStdoutRead = IntPtr.Zero;
+                IntPtr hStdoutWrite = IntPtr.Zero;
+                IntPtr hStderrRead = IntPtr.Zero;
+                IntPtr hStderrWrite = IntPtr.Zero;
+                IntPtr hProcess = IntPtr.Zero;
+                IntPtr hThread = IntPtr.Zero;
+                IntPtr hJob = IntPtr.Zero;
+                GCHandle envPin = default(GCHandle);
+                bool envPinned = false;
+
+                try
+                {
+                    string safeWorkingDir = (!string.IsNullOrEmpty(workingDir) && Directory.Exists(workingDir)) ? workingDir : null;
+                    string cmdLine = QuoteWin32Arg(fileName);
+                    if (!string.IsNullOrEmpty(arguments))
+                    {
+                        cmdLine = cmdLine + " " + arguments;
+                    }
+                    var cmdSb = new StringBuilder(cmdLine);
+
+                    byte[] envBlock = BuildFilteredUnicodeEnvironmentBlock(bridgeName);
+                    IntPtr envPtr = IntPtr.Zero;
+                    if (envBlock != null && envBlock.Length > 0)
+                    {
+                        envPin = GCHandle.Alloc(envBlock, GCHandleType.Pinned);
+                        envPinned = true;
+                        envPtr = envPin.AddrOfPinnedObject();
+                    }
+
+                    uint pid = 0u;
+                    bool attachedToJob = false;
+
+                    lock (PipeSpawnLock)
+                    {
+                        var sa = new SECURITY_ATTRIBUTES();
+                        sa.nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+                        sa.lpSecurityDescriptor = IntPtr.Zero;
+                        sa.bInheritHandle = true;
+
+                        if (!CreatePipe(out hStdinRead, out hStdinWrite, ref sa, 0u) ||
+                            !SetHandleInformation(hStdinWrite, HANDLE_FLAG_INHERIT, 0u))
+                        {
+                            launchError = "create_stdin_pipe_failed_" + Marshal.GetLastWin32Error().ToString(CultureInfo.InvariantCulture);
+                            return null;
+                        }
+
+                        if (!CreatePipe(out hStdoutRead, out hStdoutWrite, ref sa, 0u) ||
+                            !SetHandleInformation(hStdoutRead, HANDLE_FLAG_INHERIT, 0u))
+                        {
+                            launchError = "create_stdout_pipe_failed_" + Marshal.GetLastWin32Error().ToString(CultureInfo.InvariantCulture);
+                            return null;
+                        }
+
+                        if (!CreatePipe(out hStderrRead, out hStderrWrite, ref sa, 0u) ||
+                            !SetHandleInformation(hStderrRead, HANDLE_FLAG_INHERIT, 0u))
+                        {
+                            launchError = "create_stderr_pipe_failed_" + Marshal.GetLastWin32Error().ToString(CultureInfo.InvariantCulture);
+                            return null;
+                        }
+
+                        var si = new STARTUPINFO();
+                        si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+                        si.dwFlags = STARTF_USESTDHANDLES;
+                        si.hStdInput = hStdinRead;
+                        si.hStdOutput = hStdoutWrite;
+                        si.hStdError = hStderrWrite;
+
+                        PROCESS_INFORMATION pi;
+                        uint flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+                        bool created = CreateProcessW(
+                            fileName,
+                            cmdSb,
+                            IntPtr.Zero,
+                            IntPtr.Zero,
+                            true,
+                            flags,
+                            envPtr,
+                            safeWorkingDir,
+                            ref si,
+                            out pi);
+
+                        // Close child-side pipe ends in parent immediately (inside lock before any next spawn)
+                        CloseHandleSafe(ref hStdinRead);
+                        CloseHandleSafe(ref hStdoutWrite);
+                        CloseHandleSafe(ref hStderrWrite);
+
+                        if (!created)
+                        {
+                            launchError = "create_process_failed_" + Marshal.GetLastWin32Error().ToString(CultureInfo.InvariantCulture);
+                            return null;
+                        }
+
+                        hProcess = pi.hProcess;
+                        hThread = pi.hThread;
+                        pid = pi.dwProcessId;
+                    }
+
+                    // Attach child process to KILL_ON_JOB_CLOSE Job Object BEFORE resuming main thread
+                    attachedToJob = TryAttachHandleToKillOnCloseJob(hProcess, out hJob) && hJob != IntPtr.Zero;
+
+                    uint resumeRc = ResumeThread(hThread);
+                    CloseHandleSafe(ref hThread);
+                    if (resumeRc == unchecked((uint)-1))
+                    {
+                        launchError = "resume_thread_failed_" + Marshal.GetLastWin32Error().ToString(CultureInfo.InvariantCulture);
+                        return null;
+                    }
+
+                    // Transfer ownership of parent pipe handles to FileStream/StreamReader (raw UTF-8 NO BOM!)
+                    var inHandle = new SafeFileHandle(hStdinWrite, true);
+                    hStdinWrite = IntPtr.Zero;
+                    var outHandle = new SafeFileHandle(hStdoutRead, true);
+                    hStdoutRead = IntPtr.Zero;
+                    var errHandle = new SafeFileHandle(hStderrRead, true);
+                    hStderrRead = IntPtr.Zero;
+
+                    FileStream stdinStream = new FileStream(inHandle, FileAccess.Write, 4096, false);
+                    StreamReader stdoutReader = new StreamReader(new FileStream(outHandle, FileAccess.Read, 4096, false), Utf8NoBom, false, 4096);
+                    StreamReader stderrReader = new StreamReader(new FileStream(errHandle, FileAccess.Read, 4096, false), Utf8NoBom, false, 4096);
+
+                    var ownedProc = new SafeWin32ProcessHandle(hProcess);
+                    hProcess = IntPtr.Zero;
+                    SafeWin32JobHandle ownedJob = (hJob != IntPtr.Zero) ? new SafeWin32JobHandle(hJob) : null;
+                    hJob = IntPtr.Zero;
+
+                    return new ZeroBomChildProcess(ownedProc, (int)pid, ownedJob, attachedToJob, stdinStream, stdoutReader, stderrReader);
+                }
+                catch (Exception ex)
+                {
+                    launchError = ex.Message;
+                    return null;
+                }
+                finally
+                {
+                    if (envPinned)
+                    {
+                        try { envPin.Free(); } catch { }
+                    }
+                    CloseHandleSafe(ref hStdinRead);
+                    CloseHandleSafe(ref hStdinWrite);
+                    CloseHandleSafe(ref hStdoutRead);
+                    CloseHandleSafe(ref hStdoutWrite);
+                    CloseHandleSafe(ref hStderrRead);
+                    CloseHandleSafe(ref hStderrWrite);
+                    CloseHandleSafe(ref hThread);
+                    if (hProcess != IntPtr.Zero)
+                    {
+                        try { TerminateProcess(hProcess, 1u); } catch { }
+                        CloseHandleSafe(ref hProcess);
+                    }
+                    if (hJob != IntPtr.Zero)
+                    {
+                        try { NativeMethods.CloseJobHandleSafe(hJob); } catch { }
+                        hJob = IntPtr.Zero;
+                    }
+                }
+            }
+
+            private static bool TryAttachHandleToKillOnCloseJob(IntPtr hProcess, out IntPtr jobHandle)
+            {
+                jobHandle = IntPtr.Zero;
+                if (hProcess == IntPtr.Zero || hProcess == INVALID_HANDLE_VALUE) return false;
+
+                IntPtr hJob = IntPtr.Zero;
+                try
+                {
+                    hJob = NativeMethods.CreateJobObjectW(IntPtr.Zero, null);
+                    if (hJob == IntPtr.Zero || hJob == INVALID_HANDLE_VALUE)
+                    {
+                        hJob = IntPtr.Zero;
+                        return false;
+                    }
+
+                    NativeMethods.JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new NativeMethods.JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+                    info.BasicLimitInformation.LimitFlags = NativeMethods.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                    uint infoSize = (uint)Marshal.SizeOf(typeof(NativeMethods.JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+
+                    if (!NativeMethods.SetInformationJobObject(hJob, NativeMethods.JobObjectExtendedLimitInformation, ref info, infoSize))
+                    {
+                        return false;
+                    }
+
+                    if (!NativeMethods.AssignProcessToJobObject(hJob, hProcess))
+                    {
+                        return false;
+                    }
+
+                    jobHandle = hJob;
+                    hJob = IntPtr.Zero;
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+                finally
+                {
+                    if (hJob != IntPtr.Zero && hJob != INVALID_HANDLE_VALUE)
+                    {
+                        try { NativeMethods.CloseJobHandleSafe(hJob); } catch { }
+                    }
+                }
+            }
+
+            private static byte[] BuildFilteredUnicodeEnvironmentBlock(string bridgeName)
+            {
+                var blocked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                blocked.Add("GEMINI_API_KEY");
+                blocked.Add("GEMINI_API_KEYS");
+                blocked.Add("OPENROUTER_API_KEY");
+                blocked.Add("DEEPSEEK_API_KEY");
+                blocked.Add("AWS_SECRET_ACCESS_KEY");
+                blocked.Add("AWS_SESSION_TOKEN");
+                blocked.Add("GITHUB_TOKEN");
+                blocked.Add("GH_TOKEN");
+
+                if (string.Equals(bridgeName, BridgeClaude, StringComparison.OrdinalIgnoreCase))
+                {
+                    blocked.Add("OPENAI_API_KEY");
+                    blocked.Add("ANTHROPIC_API_KEY");
+                }
+                else if (string.Equals(bridgeName, BridgeCodex, StringComparison.OrdinalIgnoreCase))
+                {
+                    blocked.Add("ANTHROPIC_API_KEY");
+                }
+
+                var pairs = new List<KeyValuePair<string, string>>(64);
+                IDictionary env = Environment.GetEnvironmentVariables();
+                foreach (DictionaryEntry de in env)
+                {
+                    string k = de.Key as string;
+                    if (string.IsNullOrEmpty(k) || blocked.Contains(k)) continue;
+                    string v = de.Value as string ?? string.Empty;
+                    pairs.Add(new KeyValuePair<string, string>(k, v));
+                }
+
+                pairs.Sort(delegate(KeyValuePair<string, string> a, KeyValuePair<string, string> b)
+                {
+                    return StringComparer.OrdinalIgnoreCase.Compare(a.Key, b.Key);
+                });
+
+                var sb = new StringBuilder(4096);
+                for (int i = 0; i < pairs.Count; i++)
+                {
+                    sb.Append(pairs[i].Key).Append('=').Append(pairs[i].Value).Append('\0');
+                }
+                sb.Append('\0');
+                return Encoding.Unicode.GetBytes(sb.ToString());
+            }
+
+            private static void CloseHandleSafe(ref IntPtr h)
+            {
+                if (h != IntPtr.Zero && h != INVALID_HANDLE_VALUE)
+                {
+                    try { CloseHandle(h); } catch { }
+                }
+                h = IntPtr.Zero;
+            }
+        }
 
         private sealed class WarmTurnResult
         {
@@ -86,10 +770,8 @@ namespace DeskDiveTray
             public int LastConsumedContentCount;
             public int LastCacheReadTokens;
 
-            private readonly Process _proc;
+            private readonly ZeroBomChildProcess _proc;
             private readonly int _pid;
-            private readonly bool _attachedToJob;
-            private IntPtr _jobHandle;
             private readonly object _ioLock = new object();
             private readonly Queue<string> _stdoutQueue = new Queue<string>(32);
             private readonly AutoResetEvent _stdoutSignal = new AutoResetEvent(false);
@@ -99,17 +781,13 @@ namespace DeskDiveTray
             private bool _disposed;
 
             private WarmClaudeWorker(
-                Process proc,
-                IntPtr jobHandle,
-                bool attachedToJob,
+                ZeroBomChildProcess proc,
                 string model,
                 string effort,
                 string sysPromptHash)
             {
                 _proc = proc;
-                try { _pid = proc != null ? proc.Id : 0; } catch { _pid = 0; }
-                _jobHandle = jobHandle;
-                _attachedToJob = attachedToJob && jobHandle != IntPtr.Zero;
+                _pid = proc != null ? proc.Id : 0;
                 Model = model;
                 Effort = effort;
                 SysPromptHash = sysPromptHash;
@@ -148,8 +826,7 @@ namespace DeskDiveTray
                 get
                 {
                     if (_pid > 0) return _pid;
-                    try { return _proc != null ? _proc.Id : 0; }
-                    catch { return 0; }
+                    return _proc != null ? _proc.Id : 0;
                 }
             }
 
@@ -169,8 +846,7 @@ namespace DeskDiveTray
                 out string launchError)
             {
                 launchError = string.Empty;
-                Process proc = null;
-                IntPtr jobHandle = IntPtr.Zero;
+                ZeroBomChildProcess proc = null;
                 try
                 {
                     string launchFileName = (exePath ?? string.Empty).Trim();
@@ -199,48 +875,22 @@ namespace DeskDiveTray
                         args = prependedArg + " " + args;
                     }
 
-                    var psi = new ProcessStartInfo();
-                    psi.FileName = launchFileName;
-                    psi.Arguments = args;
-                    if (!string.IsNullOrEmpty(sandboxDir) && Directory.Exists(sandboxDir))
+                    proc = ZeroBomChildProcess.TryStart(launchFileName, args, sandboxDir, BridgeClaude, out launchError);
+                    if (proc == null)
                     {
-                        psi.WorkingDirectory = sandboxDir;
-                    }
-                    psi.UseShellExecute = false;
-                    psi.CreateNoWindow = true;
-                    psi.RedirectStandardInput = true;
-                    psi.RedirectStandardOutput = true;
-                    psi.RedirectStandardError = true;
-                    psi.StandardOutputEncoding = Utf8NoBom;
-                    psi.StandardErrorEncoding = Utf8NoBom;
-
-                    StripSkydiveSecretsFromCliEnv(psi, BridgeClaude);
-
-                    proc = new Process();
-                    proc.StartInfo = psi;
-                    if (!proc.Start())
-                    {
-                        launchError = "process_start_returned_false";
+                        if (string.IsNullOrEmpty(launchError)) launchError = "process_start_returned_false";
                         return null;
                     }
 
-                    bool attachedToJob = NativeMethods.TryAttachProcessToKillOnCloseJob(proc, out jobHandle);
-                    return new WarmClaudeWorker(proc, jobHandle, attachedToJob, model, effort, sysPromptHash);
+                    return new WarmClaudeWorker(proc, model, effort, sysPromptHash);
                 }
                 catch (Exception ex)
                 {
                     launchError = ex.Message;
-                    int failPid = 0;
-                    try { if (proc != null && !proc.HasExited) failPid = proc.Id; } catch { failPid = 0; }
-                    if (jobHandle == IntPtr.Zero && failPid > 0)
+                    if (proc != null)
                     {
-                        TryKillProcessTreeFallback(failPid);
-                    }
-                    try { if (proc != null && !proc.HasExited) proc.Kill(); } catch { }
-                    try { if (proc != null) proc.Dispose(); } catch { }
-                    if (jobHandle != IntPtr.Zero)
-                    {
-                        try { NativeMethods.CloseJobHandleSafe(jobHandle); } catch { }
+                        try { proc.Kill(); } catch { }
+                        try { proc.Dispose(); } catch { }
                     }
                     return null;
                 }
@@ -296,7 +946,13 @@ namespace DeskDiveTray
                 try
                 {
                     byte[] payload = Utf8NoBom.GetBytes((ndjsonLine ?? string.Empty) + "\n");
-                    Stream stdin = _proc.StandardInput.BaseStream;
+                    Stream stdin = _proc.StandardInputStream;
+                    if (stdin == null)
+                    {
+                        res.WorkerDied = true;
+                        res.ErrorDetail = "warm_worker_stdin_closed";
+                        return res;
+                    }
                     stdin.Write(payload, 0, payload.Length);
                     stdin.Flush();
 
@@ -457,18 +1113,7 @@ namespace DeskDiveTray
                     _stdoutEof = true;
                 }
                 SignalStdoutSafe();
-                bool procAlive = false;
-                try { procAlive = (_proc != null && !_proc.HasExited); } catch { procAlive = false; }
-                if (procAlive && !_attachedToJob && _pid > 0)
-                {
-                    TryKillProcessTreeFallback(_pid);
-                }
-                try { if (_proc != null && !_proc.HasExited) _proc.Kill(); } catch { }
-                if (_jobHandle != IntPtr.Zero)
-                {
-                    try { NativeMethods.CloseJobHandleSafe(_jobHandle); } catch { }
-                    _jobHandle = IntPtr.Zero;
-                }
+                try { if (_proc != null) _proc.Kill(); } catch { }
                 try { if (_proc != null) _proc.Dispose(); } catch { }
                 DisposeStdoutSignalSafe();
             }
@@ -505,7 +1150,7 @@ namespace DeskDiveTray
                 {
                     try
                     {
-                        try { if (_proc != null && !_proc.HasExited) _proc.StandardInput.Close(); } catch { }
+                        try { if (_proc != null && !_proc.HasExited) _proc.CloseStandardInput(); } catch { }
                         try { if (_proc != null && !_proc.HasExited) _proc.WaitForExit(600); } catch { }
                     }
                     catch { }
@@ -521,6 +1166,7 @@ namespace DeskDiveTray
                 try
                 {
                     StreamReader sr = _proc.StandardOutput;
+                    if (sr == null) return;
                     while (true)
                     {
                         string ln = sr.ReadLine();
@@ -548,6 +1194,7 @@ namespace DeskDiveTray
                 try
                 {
                     StreamReader sr = _proc.StandardError;
+                    if (sr == null) return;
                     char[] buf = new char[1024];
                     while (true)
                     {
@@ -575,6 +1222,1061 @@ namespace DeskDiveTray
             }
         }
 
+        private sealed class WarmCodexAppServerWorker
+        {
+            public string Model;
+            public string Effort;
+            public string SysPromptHash;
+            public string ThreadId;
+            public string ResolvedModel;
+            public readonly ulong CreatedTick;
+            public ulong LastUsedTick;
+            public int TurnsUsed;
+            public int LastConsumedContentCount;
+            public bool ForceNewThreadOnNextTurn;
+
+            private readonly ZeroBomChildProcess _proc;
+            private readonly int _pid;
+            private readonly object _stdinLock = new object();
+            private readonly object _ioLock = new object();
+            private readonly Queue<string> _stdoutQueue = new Queue<string>(64);
+            private readonly AutoResetEvent _stdoutSignal = new AutoResetEvent(false);
+            private bool _signalDisposed;
+            private bool _stdoutEof;
+            private readonly StringBuilder _stderrTail = new StringBuilder(1024);
+            private bool _disposed;
+            private int _nextRpcId;
+
+            private WarmCodexAppServerWorker(
+                ZeroBomChildProcess proc,
+                string model,
+                string effort,
+                string sysPromptHash)
+            {
+                _proc = proc;
+                _pid = proc != null ? proc.Id : 0;
+                Model = model ?? string.Empty;
+                Effort = effort ?? "low";
+                SysPromptHash = sysPromptHash ?? string.Empty;
+                ThreadId = string.Empty;
+                ResolvedModel = string.Empty;
+                CreatedTick = NativeMethods.GetTickCount64();
+                LastUsedTick = CreatedTick;
+                TurnsUsed = 0;
+                LastConsumedContentCount = 0;
+                ForceNewThreadOnNextTurn = false;
+                _nextRpcId = 0;
+
+                Thread outThread = new Thread(ReadStdoutLoop);
+                outThread.IsBackground = true;
+                outThread.Name = "SkydiveCodexWarmOut";
+                outThread.Start();
+
+                Thread errThread = new Thread(ReadStderrLoop);
+                errThread.IsBackground = true;
+                errThread.Name = "SkydiveCodexWarmErr";
+                errThread.Start();
+            }
+
+            public bool IsAlive
+            {
+                get
+                {
+                    lock (_ioLock)
+                    {
+                        if (_disposed || _stdoutEof) return false;
+                    }
+                    try { return _proc != null && !_proc.HasExited; }
+                    catch { return false; }
+                }
+            }
+
+            public int ProcessId
+            {
+                get
+                {
+                    if (_pid > 0) return _pid;
+                    return _proc != null ? _proc.Id : 0;
+                }
+            }
+
+            public bool IsExpired(ulong maxIdleMs)
+            {
+                ulong now = NativeMethods.GetTickCount64();
+                return now >= LastUsedTick && (now - LastUsedTick) > maxIdleMs;
+            }
+
+            public static WarmCodexAppServerWorker TrySpawnAndInitialize(
+                string exePath,
+                string model,
+                string effort,
+                string compactSystemPrompt,
+                string sysPromptHash,
+                string sandboxDir,
+                int handshakeTimeoutMs,
+                CancellationToken cancel,
+                out bool isFatalError,
+                out string launchError)
+            {
+                isFatalError = false;
+                launchError = string.Empty;
+                ZeroBomChildProcess proc = null;
+                WarmCodexAppServerWorker worker = null;
+
+                try
+                {
+                    if (cancel.IsCancellationRequested)
+                    {
+                        launchError = "cancelled";
+                        return null;
+                    }
+
+                    string launchFileName = (exePath ?? string.Empty).Trim();
+                    string prependedArg = string.Empty;
+                    bool isBatchWrapper = launchFileName.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) ||
+                                          launchFileName.EndsWith(".bat", StringComparison.OrdinalIgnoreCase);
+                    if (isBatchWrapper)
+                    {
+                        string directExe;
+                        if (!TryResolveCmdShimToDirectTarget(launchFileName, out directExe, out prependedArg))
+                        {
+                            launchError = "cli_cmd_shim_unsupported";
+                            return null;
+                        }
+                        launchFileName = directExe;
+                    }
+                    else if (!launchFileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        launchError = "cli_cmd_shim_unsupported";
+                        return null;
+                    }
+
+                    string args = "app-server --stdio";
+                    if (!string.IsNullOrEmpty(prependedArg))
+                    {
+                        args = prependedArg + " " + args;
+                    }
+
+                    proc = ZeroBomChildProcess.TryStart(launchFileName, args, sandboxDir, BridgeCodex, out launchError);
+                    if (proc == null)
+                    {
+                        if (string.IsNullOrEmpty(launchError)) launchError = "process_start_returned_false";
+                        return null;
+                    }
+
+                    worker = new WarmCodexAppServerWorker(proc, model, effort, sysPromptHash);
+                    // Ownership of proc transferred to worker
+                    proc = null;
+
+                    int effectiveHandshakeMs = handshakeTimeoutMs > 0 ? handshakeTimeoutMs : CodexAppServerHandshakeTimeoutMs;
+
+                    // Step 1: JSON-RPC 2.0 initialize
+                    var clientInfo = new Dictionary<string, object>(3, StringComparer.Ordinal);
+                    clientInfo["name"] = "skydive";
+                    clientInfo["title"] = "Skydive Desktop Agent";
+                    clientInfo["version"] = "13.0.0";
+
+                    var capabilities = new Dictionary<string, object>(1, StringComparer.Ordinal);
+                    capabilities["experimentalApi"] = true;
+
+                    var initParams = new Dictionary<string, object>(2, StringComparer.Ordinal);
+                    initParams["clientInfo"] = clientInfo;
+                    initParams["capabilities"] = capabilities;
+
+                    int initId = worker.SendRpcRequest("initialize", initParams);
+                    string initErr;
+                    Dictionary<string, object> initResp = worker.ReadRpcResponseForId(initId, effectiveHandshakeMs, cancel, out initErr);
+                    if (initResp == null)
+                    {
+                        launchError = string.IsNullOrEmpty(initErr) ? "codex_app_server_initialize_failed" : initErr;
+                        isFatalError = IsFatalCliErrorMessage(launchError);
+                        worker.KillImmediate();
+                        return null;
+                    }
+                    string initRpcErr = ExtractJsonRpcErrorDetail(initResp);
+                    if (!string.IsNullOrEmpty(initRpcErr))
+                    {
+                        launchError = "codex_app_server_initialize_error: " + initRpcErr;
+                        isFatalError = IsFatalCliErrorMessage(initRpcErr);
+                        worker.KillImmediate();
+                        return null;
+                    }
+
+                    // Step 2: JSON-RPC 2.0 initialized notification
+                    worker.SendRpcNotification("initialized", null);
+
+                    // Step 3: thread/start
+                    string threadErr;
+                    bool threadFatal;
+                    if (!worker.StartNewThread(model, effort, compactSystemPrompt, sysPromptHash, sandboxDir, effectiveHandshakeMs, cancel, out threadFatal, out threadErr))
+                    {
+                        launchError = string.IsNullOrEmpty(threadErr) ? "codex_app_server_thread_start_failed" : threadErr;
+                        isFatalError = threadFatal || IsFatalCliErrorMessage(launchError);
+                        worker.KillImmediate();
+                        return null;
+                    }
+
+                    return worker;
+                }
+                catch (Exception ex)
+                {
+                    launchError = ex.Message;
+                    isFatalError = IsFatalCliErrorMessage(launchError);
+                    if (worker != null)
+                    {
+                        worker.KillImmediate();
+                    }
+                    else if (proc != null)
+                    {
+                        try { proc.Kill(); } catch { }
+                        try { proc.Dispose(); } catch { }
+                    }
+                    return null;
+                }
+            }
+
+            public bool StartNewThread(
+                string model,
+                string effort,
+                string compactSystemPrompt,
+                string sysPromptHash,
+                string sandboxDir,
+                int timeoutMs,
+                CancellationToken cancel,
+                out bool isFatalError,
+                out string errorDetail)
+            {
+                isFatalError = false;
+                errorDetail = string.Empty;
+
+                if (!IsAlive)
+                {
+                    errorDetail = "codex_warm_worker_not_alive";
+                    return false;
+                }
+
+                string safeModel = SanitizeModelToken(model, "gpt-6.3-astra");
+                string safeEffort = SanitizeEffortToken(effort);
+                string baseInstructions = BuildCodexBaseInstructions(compactSystemPrompt);
+
+                bool ok = TryStartThreadInternal(safeModel, baseInstructions, sandboxDir, true, timeoutMs, cancel, out isFatalError, out errorDetail);
+                if (!ok && !isFatalError && !cancel.IsCancellationRequested && IsServiceTierRejection(errorDetail))
+                {
+                    // Retry once without serviceTier:"fast" if account tier or model does not accept fast tier
+                    ok = TryStartThreadInternal(safeModel, baseInstructions, sandboxDir, false, timeoutMs, cancel, out isFatalError, out errorDetail);
+                }
+
+                if (ok)
+                {
+                    Model = safeModel;
+                    Effort = safeEffort;
+                    SysPromptHash = sysPromptHash ?? string.Empty;
+                    LastConsumedContentCount = 0;
+                    ForceNewThreadOnNextTurn = false;
+                    LastUsedTick = NativeMethods.GetTickCount64();
+                }
+
+                return ok;
+            }
+
+            private bool TryStartThreadInternal(
+                string safeModel,
+                string baseInstructions,
+                string sandboxDir,
+                bool includeFastServiceTier,
+                int timeoutMs,
+                CancellationToken cancel,
+                out bool isFatalError,
+                out string errorDetail)
+            {
+                isFatalError = false;
+                errorDetail = string.Empty;
+
+                var cfg = new Dictionary<string, object>(2, StringComparer.Ordinal);
+                cfg["web_search"] = "disabled";
+                cfg["mcp_servers"] = new Dictionary<string, object>(0, StringComparer.Ordinal);
+
+                var tsParams = new Dictionary<string, object>(9, StringComparer.Ordinal);
+                tsParams["model"] = safeModel;
+                if (!string.IsNullOrEmpty(sandboxDir))
+                {
+                    tsParams["cwd"] = sandboxDir;
+                }
+                tsParams["ephemeral"] = true;
+                tsParams["sandbox"] = "read-only";
+                tsParams["approvalPolicy"] = "never";
+                tsParams["baseInstructions"] = baseInstructions;
+                if (includeFastServiceTier)
+                {
+                    tsParams["serviceTier"] = "fast";
+                }
+                tsParams["config"] = cfg;
+
+                int reqId = SendRpcRequest("thread/start", tsParams);
+                string readErr;
+                Dictionary<string, object> resp = ReadRpcResponseForId(reqId, timeoutMs, cancel, out readErr);
+                if (resp == null)
+                {
+                    errorDetail = string.IsNullOrEmpty(readErr) ? "codex_thread_start_no_response" : readErr;
+                    isFatalError = IsFatalCliErrorMessage(errorDetail);
+                    return false;
+                }
+
+                string rpcErr = ExtractJsonRpcErrorDetail(resp);
+                if (!string.IsNullOrEmpty(rpcErr))
+                {
+                    errorDetail = rpcErr;
+                    isFatalError = IsFatalCliErrorMessage(rpcErr);
+                    return false;
+                }
+
+                object resObj;
+                if (!resp.TryGetValue("result", out resObj))
+                {
+                    errorDetail = "codex_thread_start_missing_result";
+                    return false;
+                }
+
+                var resDict = resObj as Dictionary<string, object>;
+                if (resDict == null)
+                {
+                    errorDetail = "codex_thread_start_invalid_result";
+                    return false;
+                }
+
+                object threadObj;
+                var threadDict = resDict.TryGetValue("thread", out threadObj) ? (threadObj as Dictionary<string, object>) : null;
+                string tid = ReadString(threadDict, "id").Trim();
+                if (string.IsNullOrEmpty(tid))
+                {
+                    errorDetail = "codex_thread_start_missing_thread_id";
+                    return false;
+                }
+
+                ThreadId = tid;
+                string resModel = ReadString(resDict, "model").Trim();
+                if (!string.IsNullOrEmpty(resModel))
+                {
+                    ResolvedModel = resModel;
+                }
+                return true;
+            }
+
+            public WarmTurnResult SendTurn(
+                string promptText,
+                string localImagePath,
+                Dictionary<string, object> outputSchemaObj,
+                int timeoutMs,
+                CancellationToken cancel)
+            {
+                var res = new WarmTurnResult();
+                var sw = Stopwatch.StartNew();
+
+                if (cancel.IsCancellationRequested)
+                {
+                    res.Cancelled = true;
+                    res.ErrorDetail = "cancelled";
+                    return res;
+                }
+
+                if (!IsAlive || string.IsNullOrEmpty(ThreadId))
+                {
+                    res.WorkerDied = true;
+                    res.ErrorDetail = "codex_warm_worker_not_ready";
+                    return res;
+                }
+
+                // Drain any idle server notifications before sending the new turn
+                lock (_ioLock)
+                {
+                    _stdoutQueue.Clear();
+                }
+
+                int cancelFired = 0;
+                CancellationTokenRegistration ctr = default(CancellationTokenRegistration);
+                bool hasCtr = false;
+                if (cancel.CanBeCanceled)
+                {
+                    try
+                    {
+                        ctr = cancel.Register(delegate
+                        {
+                            Interlocked.Exchange(ref cancelFired, 1);
+                            KillImmediate();
+                        });
+                        hasCtr = true;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        res.Cancelled = true;
+                        res.ErrorDetail = "cancelled";
+                        return res;
+                    }
+                }
+
+                try
+                {
+                    var inputItems = new List<object>(2);
+                    if (!string.IsNullOrEmpty(localImagePath))
+                    {
+                        var imgItem = new Dictionary<string, object>(2, StringComparer.Ordinal);
+                        imgItem["type"] = "localImage";
+                        imgItem["path"] = localImagePath;
+                        inputItems.Add(imgItem);
+                    }
+
+                    var txtItem = new Dictionary<string, object>(2, StringComparer.Ordinal);
+                    txtItem["type"] = "text";
+                    txtItem["text"] = promptText ?? string.Empty;
+                    inputItems.Add(txtItem);
+
+                    var turnParams = new Dictionary<string, object>(4, StringComparer.Ordinal);
+                    turnParams["threadId"] = ThreadId;
+                    turnParams["effort"] = SanitizeEffortToken(Effort);
+                    if (outputSchemaObj != null)
+                    {
+                        turnParams["outputSchema"] = outputSchemaObj;
+                    }
+                    turnParams["input"] = inputItems;
+
+                    int turnReqId = SendRpcRequest("turn/start", turnParams);
+
+                    int effectiveTimeout = timeoutMs > 0 ? timeoutMs : DefaultFastTimeoutMs;
+                    var deltaChunks = new StringBuilder(1024);
+                    string finalAgentText = string.Empty;
+                    string lastNotifError = string.Empty;
+
+                    if (!string.IsNullOrEmpty(ResolvedModel))
+                    {
+                        res.ResolvedModel = ResolvedModel;
+                    }
+
+                    while (true)
+                    {
+                        if (cancel.IsCancellationRequested || Interlocked.CompareExchange(ref cancelFired, 0, 0) != 0)
+                        {
+                            res.Cancelled = true;
+                            res.ErrorDetail = "cancelled";
+                            KillImmediate();
+                            break;
+                        }
+
+                        string line = null;
+                        bool eofNow = false;
+                        lock (_ioLock)
+                        {
+                            if (_stdoutQueue.Count > 0)
+                            {
+                                line = _stdoutQueue.Dequeue();
+                            }
+                            else
+                            {
+                                eofNow = _stdoutEof || _signalDisposed;
+                            }
+                        }
+
+                        if (line != null)
+                        {
+                            string trimmed = line.Trim();
+                            if (trimmed.Length == 0 || trimmed[0] != '{') continue;
+
+                            Dictionary<string, object> msg = SchemaTranslator.ParseJsonObject(trimmed);
+                            if (msg == null) continue;
+
+                            // Check JSON-RPC response matching turnReqId
+                            int msgId;
+                            bool hasId = TryReadRpcIdInt(msg, out msgId);
+                            string method = ReadString(msg, "method");
+
+                            if (hasId && !string.IsNullOrEmpty(method))
+                            {
+                                // Server-initiated request (e.g. unexpected approval/elicitation): decline safely so server never stalls
+                                SendRpcDeclineResponse(msg["id"], method);
+                                continue;
+                            }
+
+                            if (hasId && msgId == turnReqId)
+                            {
+                                string rpcErr = ExtractJsonRpcErrorDetail(msg);
+                                if (!string.IsNullOrEmpty(rpcErr))
+                                {
+                                    res.IsErrorEvent = true;
+                                    res.ErrorDetail = rpcErr;
+                                    break;
+                                }
+                                continue;
+                            }
+
+                            if (string.IsNullOrEmpty(method))
+                            {
+                                continue;
+                            }
+
+                            object pObj;
+                            Dictionary<string, object> pDict = msg.TryGetValue("params", out pObj) ? (pObj as Dictionary<string, object>) : null;
+
+                            if (string.Equals(method, "item/agentMessage/delta", StringComparison.Ordinal))
+                            {
+                                string delta = ReadString(pDict, "delta");
+                                if (!string.IsNullOrEmpty(delta))
+                                {
+                                    deltaChunks.Append(delta);
+                                }
+                                continue;
+                            }
+
+                            if (string.Equals(method, "item/completed", StringComparison.Ordinal))
+                            {
+                                object itemObj;
+                                var itemDict = (pDict != null && pDict.TryGetValue("item", out itemObj)) ? (itemObj as Dictionary<string, object>) : null;
+                                if (itemDict != null && string.Equals(ReadString(itemDict, "type"), "agentMessage", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    string itemText = ReadString(itemDict, "text");
+                                    if (!string.IsNullOrEmpty(itemText))
+                                    {
+                                        finalAgentText = itemText;
+                                    }
+                                }
+                                continue;
+                            }
+
+                            if (string.Equals(method, "error", StringComparison.Ordinal))
+                            {
+                                // S9: ignore transient server errors when Codex signals willRetry=true
+                                if (ReadBool(pDict, "willRetry"))
+                                {
+                                    continue;
+                                }
+                                object errObj;
+                                var errDict = (pDict != null && pDict.TryGetValue("error", out errObj)) ? (errObj as Dictionary<string, object>) : null;
+                                string errText = ExtractCodexTurnErrorDetail(errDict);
+                                if (string.IsNullOrEmpty(errText) && pDict != null)
+                                {
+                                    errText = FirstLineOrTrim(SchemaTranslator.SerializeJson(pDict), 260);
+                                }
+                                if (!string.IsNullOrEmpty(errText))
+                                {
+                                    lastNotifError = errText;
+                                }
+                                continue;
+                            }
+
+                            if (string.Equals(method, "turn/completed", StringComparison.Ordinal))
+                            {
+                                object turnObj;
+                                var turnDict = (pDict != null && pDict.TryGetValue("turn", out turnObj)) ? (turnObj as Dictionary<string, object>) : null;
+                                string status = ReadString(turnDict, "status").Trim().ToLowerInvariant();
+
+                                if (string.Equals(status, "completed", StringComparison.Ordinal))
+                                {
+                                    string combined = !string.IsNullOrEmpty(finalAgentText) ? finalAgentText : deltaChunks.ToString();
+                                    res.ResultText = combined;
+                                    res.Ok = true;
+                                    LastUsedTick = NativeMethods.GetTickCount64();
+                                }
+                                else
+                                {
+                                    res.IsErrorEvent = true;
+                                    object tErrObj;
+                                    var tErrDict = (turnDict != null && turnDict.TryGetValue("error", out tErrObj)) ? (tErrObj as Dictionary<string, object>) : null;
+                                    string tErr = ExtractCodexTurnErrorDetail(tErrDict);
+                                    if (string.IsNullOrEmpty(tErr))
+                                    {
+                                        tErr = !string.IsNullOrEmpty(lastNotifError)
+                                            ? lastNotifError
+                                            : ("codex_turn_status_" + (string.IsNullOrEmpty(status) ? "failed" : status));
+                                    }
+                                    res.ErrorDetail = tErr;
+                                }
+                                break;
+                            }
+
+                            continue;
+                        }
+
+                        if (eofNow)
+                        {
+                            if (cancel.IsCancellationRequested || Interlocked.CompareExchange(ref cancelFired, 0, 0) != 0)
+                            {
+                                res.Cancelled = true;
+                                res.ErrorDetail = "cancelled";
+                            }
+                            else
+                            {
+                                res.WorkerDied = true;
+                                if (!string.IsNullOrEmpty(lastNotifError))
+                                {
+                                    res.IsErrorEvent = true;
+                                    res.ErrorDetail = lastNotifError;
+                                }
+                                else
+                                {
+                                    string stderrText = GetStderrTailSafe();
+                                    res.ErrorDetail = string.IsNullOrEmpty(stderrText)
+                                        ? "codex_warm_worker_eof"
+                                        : FirstLineOrTrim(stderrText, 240);
+                                }
+                            }
+                            break;
+                        }
+
+                        int remaining = effectiveTimeout - (int)sw.ElapsedMilliseconds;
+                        if (remaining <= 0)
+                        {
+                            res.TimedOut = true;
+                            res.ErrorDetail = "codex_app_server_timeout_" + effectiveTimeout.ToString(CultureInfo.InvariantCulture) + "ms";
+                            KillImmediate();
+                            break;
+                        }
+
+                        int waitSlice = Math.Min(remaining, 80);
+                        try { _stdoutSignal.WaitOne(waitSlice); }
+                        catch (ObjectDisposedException)
+                        {
+                            res.WorkerDied = true;
+                            res.ErrorDetail = "worker_disposed";
+                            break;
+                        }
+                        catch
+                        {
+                            res.WorkerDied = true;
+                            res.ErrorDetail = "worker_wait_failed";
+                            break;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (cancel.IsCancellationRequested || Interlocked.CompareExchange(ref cancelFired, 0, 0) != 0)
+                    {
+                        res.Cancelled = true;
+                        res.ErrorDetail = "cancelled";
+                    }
+                    else
+                    {
+                        res.WorkerDied = true;
+                        res.ErrorDetail = ex.Message;
+                    }
+                }
+                finally
+                {
+                    sw.Stop();
+                    res.ElapsedMs = sw.ElapsedMilliseconds;
+                    if (hasCtr)
+                    {
+                        try { ctr.Dispose(); } catch { }
+                    }
+                }
+
+                return res;
+            }
+
+            private int SendRpcRequest(string method, Dictionary<string, object> paramsObj)
+            {
+                int id = Interlocked.Increment(ref _nextRpcId);
+                var req = new Dictionary<string, object>(4, StringComparer.Ordinal);
+                req["jsonrpc"] = "2.0";
+                req["id"] = id;
+                req["method"] = method;
+                if (paramsObj != null)
+                {
+                    req["params"] = paramsObj;
+                }
+                WriteJsonLine(req);
+                return id;
+            }
+
+            private void SendRpcNotification(string method, Dictionary<string, object> paramsObj)
+            {
+                var notif = new Dictionary<string, object>(3, StringComparer.Ordinal);
+                notif["jsonrpc"] = "2.0";
+                notif["method"] = method;
+                if (paramsObj != null)
+                {
+                    notif["params"] = paramsObj;
+                }
+                WriteJsonLine(notif);
+            }
+
+            private void SendRpcDeclineResponse(object idObj, string method)
+            {
+                try
+                {
+                    var errBody = new Dictionary<string, object>(2, StringComparer.Ordinal);
+                    errBody["code"] = -32601;
+                    errBody["message"] = "Unsupported server request in read-only mode: " + (method ?? string.Empty);
+
+                    var resp = new Dictionary<string, object>(3, StringComparer.Ordinal);
+                    resp["jsonrpc"] = "2.0";
+                    resp["id"] = idObj;
+                    resp["error"] = errBody;
+                    WriteJsonLine(resp);
+                }
+                catch { }
+            }
+
+            private void WriteJsonLine(Dictionary<string, object> payloadObj)
+            {
+                string json = SchemaTranslator.SerializeJson(payloadObj);
+                byte[] bytes = Utf8NoBom.GetBytes(json + "\n");
+                lock (_stdinLock)
+                {
+                    Stream stdin = _proc != null ? _proc.StandardInputStream : null;
+                    if (stdin == null) throw new IOException("codex_stdin_closed");
+                    stdin.Write(bytes, 0, bytes.Length);
+                    stdin.Flush();
+                }
+            }
+
+            private Dictionary<string, object> ReadRpcResponseForId(
+                int targetId,
+                int timeoutMs,
+                CancellationToken cancel,
+                out string errorDetail)
+            {
+                errorDetail = string.Empty;
+                var sw = Stopwatch.StartNew();
+                int effectiveTimeout = timeoutMs > 0 ? timeoutMs : CodexAppServerHandshakeTimeoutMs;
+
+                int cancelFired = 0;
+                CancellationTokenRegistration ctr = default(CancellationTokenRegistration);
+                bool hasCtr = false;
+                if (cancel.CanBeCanceled)
+                {
+                    try
+                    {
+                        ctr = cancel.Register(delegate
+                        {
+                            Interlocked.Exchange(ref cancelFired, 1);
+                            KillImmediate();
+                        });
+                        hasCtr = true;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        errorDetail = "cancelled";
+                        return null;
+                    }
+                }
+
+                try
+                {
+                    while (true)
+                    {
+                        if (cancel.IsCancellationRequested || Interlocked.CompareExchange(ref cancelFired, 0, 0) != 0)
+                        {
+                            errorDetail = "cancelled";
+                            KillImmediate();
+                            return null;
+                        }
+
+                        string line = null;
+                        bool eofNow = false;
+                        lock (_ioLock)
+                        {
+                            if (_stdoutQueue.Count > 0)
+                            {
+                                line = _stdoutQueue.Dequeue();
+                            }
+                            else
+                            {
+                                eofNow = _stdoutEof || _signalDisposed;
+                            }
+                        }
+
+                        if (line != null)
+                        {
+                            string trimmed = line.Trim();
+                            if (trimmed.Length == 0 || trimmed[0] != '{') continue;
+
+                            Dictionary<string, object> obj = SchemaTranslator.ParseJsonObject(trimmed);
+                            if (obj == null) continue;
+
+                            int id;
+                            if (TryReadRpcIdInt(obj, out id) && id == targetId && !obj.ContainsKey("method"))
+                            {
+                                return obj;
+                            }
+                            continue;
+                        }
+
+                        if (eofNow)
+                        {
+                            string stderrText = GetStderrTailSafe();
+                            errorDetail = string.IsNullOrEmpty(stderrText)
+                                ? "codex_app_server_eof"
+                                : FirstLineOrTrim(stderrText, 240);
+                            return null;
+                        }
+
+                        int remaining = effectiveTimeout - (int)sw.ElapsedMilliseconds;
+                        if (remaining <= 0)
+                        {
+                            errorDetail = "codex_app_server_rpc_timeout_" + effectiveTimeout.ToString(CultureInfo.InvariantCulture) + "ms";
+                            return null;
+                        }
+
+                        int waitSlice = Math.Min(remaining, 80);
+                        try { _stdoutSignal.WaitOne(waitSlice); }
+                        catch (ObjectDisposedException)
+                        {
+                            errorDetail = "worker_disposed";
+                            return null;
+                        }
+                        catch
+                        {
+                            errorDetail = "worker_wait_failed";
+                            return null;
+                        }
+                    }
+                }
+                finally
+                {
+                    if (hasCtr)
+                    {
+                        try { ctr.Dispose(); } catch { }
+                    }
+                }
+            }
+
+            public void KillImmediate()
+            {
+                lock (_ioLock)
+                {
+                    if (_disposed) return;
+                    _disposed = true;
+                    _stdoutEof = true;
+                }
+                SignalStdoutSafe();
+                try { if (_proc != null) _proc.Kill(); } catch { }
+                try { if (_proc != null) _proc.Dispose(); } catch { }
+                DisposeStdoutSignalSafe();
+            }
+
+            public void RetireAsync()
+            {
+                RetireAsync(null);
+            }
+
+            public void RetireAsync(string tempFileToDelete)
+            {
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        try { if (_proc != null && !_proc.HasExited) _proc.CloseStandardInput(); } catch { }
+                        try { if (_proc != null && !_proc.HasExited) _proc.WaitForExit(600); } catch { }
+                    }
+                    catch { }
+                    finally
+                    {
+                        KillImmediate();
+                        if (!string.IsNullOrEmpty(tempFileToDelete))
+                        {
+                            SafeDeleteFileWithRetry(tempFileToDelete, 4, 40);
+                        }
+                    }
+                });
+            }
+
+            private void SignalStdoutSafe()
+            {
+                lock (_ioLock)
+                {
+                    if (_signalDisposed) return;
+                    try { _stdoutSignal.Set(); }
+                    catch (ObjectDisposedException) { }
+                    catch { }
+                }
+            }
+
+            private void DisposeStdoutSignalSafe()
+            {
+                lock (_ioLock)
+                {
+                    if (_signalDisposed) return;
+                    _signalDisposed = true;
+                    try { _stdoutSignal.Set(); }
+                    catch (ObjectDisposedException) { }
+                    catch { }
+                    try { _stdoutSignal.Dispose(); }
+                    catch (ObjectDisposedException) { }
+                    catch { }
+                }
+            }
+
+            private void ReadStdoutLoop()
+            {
+                try
+                {
+                    StreamReader sr = _proc.StandardOutput;
+                    if (sr == null) return;
+                    while (true)
+                    {
+                        string ln = sr.ReadLine();
+                        if (ln == null) break;
+                        lock (_ioLock)
+                        {
+                            if (_stdoutQueue.Count < 1024)
+                            {
+                                _stdoutQueue.Enqueue(ln);
+                            }
+                        }
+                        SignalStdoutSafe();
+                    }
+                }
+                catch { }
+                finally
+                {
+                    lock (_ioLock) { _stdoutEof = true; }
+                    SignalStdoutSafe();
+                }
+            }
+
+            private void ReadStderrLoop()
+            {
+                try
+                {
+                    StreamReader sr = _proc.StandardError;
+                    if (sr == null) return;
+                    char[] buf = new char[1024];
+                    while (true)
+                    {
+                        int n = sr.Read(buf, 0, buf.Length);
+                        if (n <= 0) break;
+                        lock (_ioLock)
+                        {
+                            if (_stderrTail.Length > 8192)
+                            {
+                                _stderrTail.Remove(0, _stderrTail.Length - 4096);
+                            }
+                            _stderrTail.Append(buf, 0, n);
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            private string GetStderrTailSafe()
+            {
+                lock (_ioLock)
+                {
+                    return _stderrTail.ToString().Trim();
+                }
+            }
+
+            private static bool TryReadRpcIdInt(Dictionary<string, object> msg, out int id)
+            {
+                id = 0;
+                if (msg == null) return false;
+                object idObj;
+                if (!msg.TryGetValue("id", out idObj) || idObj == null) return false;
+                if (idObj is int)
+                {
+                    id = (int)idObj;
+                    return true;
+                }
+                if (idObj is long)
+                {
+                    id = (int)(long)idObj;
+                    return true;
+                }
+                return int.TryParse(idObj.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out id);
+            }
+
+            private static string ExtractJsonRpcErrorDetail(Dictionary<string, object> resp)
+            {
+                if (resp == null) return string.Empty;
+                object errObj;
+                if (!resp.TryGetValue("error", out errObj) || errObj == null) return string.Empty;
+                var errDict = errObj as Dictionary<string, object>;
+                if (errDict == null)
+                {
+                    return FirstLineOrTrim(errObj.ToString(), 260);
+                }
+                string msg = ReadString(errDict, "message").Trim();
+                string code = ReadString(errDict, "code").Trim();
+                string dataStr = string.Empty;
+                object dataObj;
+                if (errDict.TryGetValue("data", out dataObj) && dataObj != null)
+                {
+                    dataStr = dataObj is string ? (string)dataObj : SchemaTranslator.SerializeJson(dataObj);
+                }
+                var sb = new StringBuilder(160);
+                if (!string.IsNullOrEmpty(code)) sb.Append("rpc_").Append(code);
+                if (!string.IsNullOrEmpty(msg))
+                {
+                    if (sb.Length > 0) sb.Append(": ");
+                    sb.Append(msg);
+                }
+                if (!string.IsNullOrEmpty(dataStr))
+                {
+                    if (sb.Length > 0) sb.Append(" | ");
+                    sb.Append(FirstLineOrTrim(dataStr, 140));
+                }
+                return sb.ToString();
+            }
+
+            private static string ExtractCodexTurnErrorDetail(Dictionary<string, object> errDict)
+            {
+                if (errDict == null) return string.Empty;
+                var sb = new StringBuilder(220);
+
+                object infoObj;
+                if (errDict.TryGetValue("codexErrorInfo", out infoObj) && infoObj != null)
+                {
+                    string infoStr = infoObj as string;
+                    if (!string.IsNullOrEmpty(infoStr))
+                    {
+                        sb.Append(infoStr.Trim());
+                    }
+                    else
+                    {
+                        string serializedInfo = FirstLineOrTrim(SchemaTranslator.SerializeJson(infoObj), 120);
+                        if (!string.IsNullOrEmpty(serializedInfo))
+                        {
+                            sb.Append(serializedInfo);
+                        }
+                    }
+                }
+
+                string msg = ReadString(errDict, "message").Trim();
+                if (!string.IsNullOrEmpty(msg))
+                {
+                    if (sb.Length > 0) sb.Append(": ");
+                    sb.Append(msg);
+                }
+
+                string details = ReadString(errDict, "additionalDetails").Trim();
+                if (!string.IsNullOrEmpty(details))
+                {
+                    if (sb.Length > 0) sb.Append(" | ");
+                    sb.Append(FirstLineOrTrim(details, 160));
+                }
+
+                return sb.ToString();
+            }
+
+            private static bool IsServiceTierRejection(string err)
+            {
+                if (string.IsNullOrEmpty(err)) return false;
+                string low = err.ToLowerInvariant();
+                return low.IndexOf("servicetier", StringComparison.Ordinal) >= 0 ||
+                       low.IndexOf("service_tier", StringComparison.Ordinal) >= 0 ||
+                       low.IndexOf("fast tier", StringComparison.Ordinal) >= 0 ||
+                       low.IndexOf("unsupported tier", StringComparison.Ordinal) >= 0;
+            }
+
+            private static string BuildCodexBaseInstructions(string compactSystemPrompt)
+            {
+                string baseText = (compactSystemPrompt ?? string.Empty).Trim();
+                const string codexSchemaRule =
+                    "\nCODEX STRICT OUTPUT SCHEMA: Always return a single JSON object with keys screen_check, reply, tool_calls. " +
+                    "Encode each tool_calls[i].args as a valid JSON object string (for example \"{\\\"x\\\":500,\\\"y\\\":300}\" or \"{}\").";
+                return baseText + codexSchemaRule;
+            }
+        }
+
         private sealed class ProcessRunResult
         {
             public bool Started;
@@ -585,6 +2287,814 @@ namespace DeskDiveTray
             public string StdErr;
             public long ElapsedMs;
             public string LaunchError;
+        }
+
+        internal static void SetCircuitStatePathForTest(string pathOrNull)
+        {
+            lock (CircuitLock)
+            {
+                _circuitStatePathOverride = string.IsNullOrWhiteSpace(pathOrNull) ? null : pathOrNull.Trim();
+                CircuitStates.Clear();
+                _circuitStateHydrated = false;
+            }
+        }
+
+        internal static bool IsBridgeOnCircuitCooldown(
+            string bridgeName,
+            out string reasonCode,
+            out string noticeRu,
+            out int remainingSec)
+        {
+            reasonCode = string.Empty;
+            noticeRu = string.Empty;
+            remainingSec = 0;
+
+            string key = NormalizeBridgeKey(bridgeName);
+            if (string.IsNullOrEmpty(key)) return false;
+
+            ulong nowTick = NativeMethods.GetTickCount64();
+            bool expiredNeedsSave = false;
+            lock (CircuitLock)
+            {
+                EnsureCircuitStateHydratedLocked(nowTick);
+
+                BridgeCircuitState st;
+                if (!CircuitStates.TryGetValue(key, out st) || st == null || !st.Tripped)
+                {
+                    return false;
+                }
+
+                if (nowTick >= st.CooldownUntilTick)
+                {
+                    st.Tripped = false;
+                    CircuitStates.Remove(key);
+                    expiredNeedsSave = true;
+                }
+                else
+                {
+                    ulong remMs = st.CooldownUntilTick - nowTick;
+                    remainingSec = (int)((remMs + 999UL) / 1000UL);
+                    if (remainingSec < 1) remainingSec = 1;
+                    reasonCode = st.ReasonCode ?? string.Empty;
+                    noticeRu = st.NoticeRu ?? string.Empty;
+                    return true;
+                }
+
+                if (expiredNeedsSave)
+                {
+                    SaveCircuitStateLocked(nowTick);
+                }
+            }
+            return false;
+        }
+
+        internal static void TripBridgeCircuitBreaker(string bridgeName, string rawError)
+        {
+            string key = NormalizeBridgeKey(bridgeName);
+            if (string.IsNullOrEmpty(key)) return;
+
+            string reasonCode;
+            string noticeRu;
+            int defaultCooldownSec;
+            string classified = ClassifyCliFatalError(rawError, out reasonCode, out noticeRu, out defaultCooldownSec);
+
+            string displayName = FormatBridgeDisplayName(key);
+            if (string.IsNullOrEmpty(classified))
+            {
+                reasonCode = "cli_error";
+                defaultCooldownSec = DefaultGenericCircuitCooldownSec;
+                noticeRu = displayName + ": временно отключён из-за ошибки — переключено на резервный ИИ";
+            }
+
+            int cooldownSec = defaultCooldownSec > 0 ? defaultCooldownSec : DefaultGenericCircuitCooldownSec;
+            int parsedResetSec;
+            bool hasParsedReset = TryParseResetTimeSeconds(rawError, DateTime.Now, out parsedResetSec);
+            if (hasParsedReset && parsedResetSec > 0)
+            {
+                if (parsedResetSec < MinParsedCooldownSec) parsedResetSec = MinParsedCooldownSec;
+                if (parsedResetSec > MaxParsedCooldownSec) parsedResetSec = MaxParsedCooldownSec;
+                cooldownSec = parsedResetSec;
+            }
+
+            string finalNotice = BuildBridgeScopedNoticeRu(displayName, reasonCode, noticeRu, hasParsedReset ? cooldownSec : 0);
+            string bestLine = ExtractBestFatalOrErrorLine(rawError, 220);
+            string safeErr = SecurityPolicy.ScrubSecretsForLog(bestLine);
+            ulong nowTick = NativeMethods.GetTickCount64();
+            long nowUtcMs = GetUtcNowUnixMs();
+
+            lock (CircuitLock)
+            {
+                EnsureCircuitStateHydratedLocked(nowTick);
+
+                BridgeCircuitState st;
+                if (!CircuitStates.TryGetValue(key, out st) || st == null)
+                {
+                    st = new BridgeCircuitState();
+                    CircuitStates[key] = st;
+                }
+                st.Tripped = true;
+                st.ReasonCode = reasonCode;
+                st.NoticeRu = finalNotice;
+                st.LastError = safeErr;
+                st.CooldownUntilTick = nowTick + ((ulong)cooldownSec * 1000UL);
+                st.CooldownUntilUtcMs = nowUtcMs + ((long)cooldownSec * 1000L);
+
+                SaveCircuitStateLocked(nowTick);
+            }
+
+            // Retire any warm workers for the tripped bridge immediately so no doomed processes sit idle
+            RetireWarmWorkersForBridge(key);
+
+            TrayLogger.Log(string.Format(
+                CultureInfo.InvariantCulture,
+                "CLI_CIRCUIT_TRIP bridge={0} reason={1} cooldown_s={2} err={3}",
+                key,
+                reasonCode,
+                cooldownSec,
+                safeErr));
+        }
+
+        internal static void ResetBridgeCircuitBreaker(string bridgeName)
+        {
+            string key = NormalizeBridgeKey(bridgeName);
+            ulong nowTick = NativeMethods.GetTickCount64();
+            lock (CircuitLock)
+            {
+                EnsureCircuitStateHydratedLocked(nowTick);
+
+                if (string.IsNullOrEmpty(key) || string.Equals(key, "all", StringComparison.OrdinalIgnoreCase))
+                {
+                    CircuitStates.Clear();
+                }
+                else
+                {
+                    CircuitStates.Remove(key);
+                }
+
+                SaveCircuitStateLocked(nowTick);
+            }
+
+            lock (CacheLock)
+            {
+                if (string.IsNullOrEmpty(key) || string.Equals(key, "all", StringComparison.OrdinalIgnoreCase))
+                {
+                    _cachedClaudeTick = 0UL;
+                    _cachedCodexTick = 0UL;
+                    _codexAppServerBackoffUntilTick = 0UL;
+                }
+                else if (string.Equals(key, BridgeClaude, StringComparison.OrdinalIgnoreCase))
+                {
+                    _cachedClaudeTick = 0UL;
+                }
+                else if (string.Equals(key, BridgeCodex, StringComparison.OrdinalIgnoreCase))
+                {
+                    _cachedCodexTick = 0UL;
+                    _codexAppServerBackoffUntilTick = 0UL;
+                }
+            }
+
+            TrayLogger.Log("CLI_CIRCUIT_RESET bridge=" + (string.IsNullOrEmpty(key) ? "all" : key));
+        }
+
+        private static string ResolveCircuitStateFilePath()
+        {
+            if (!string.IsNullOrWhiteSpace(_circuitStatePathOverride))
+            {
+                return _circuitStatePathOverride;
+            }
+            // During CLI test suites without an explicit test override path, keep circuit state in-memory so real %APPDATA% is never mutated.
+            if (IsCliTestMode())
+            {
+                return string.Empty;
+            }
+            string appData = SafeGetFolderPath(Environment.SpecialFolder.ApplicationData);
+            if (string.IsNullOrEmpty(appData)) return string.Empty;
+            string deskDiveDir = Path.Combine(appData, "DeskDive");
+            return Path.Combine(deskDiveDir, "cli_circuit_state.json");
+        }
+
+        private static void EnsureCircuitStateHydratedLocked(ulong nowTick)
+        {
+            if (_circuitStateHydrated) return;
+            _circuitStateHydrated = true;
+
+            string path = ResolveCircuitStateFilePath();
+            if (string.IsNullOrEmpty(path)) return;
+
+            try
+            {
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir) && SecurityPolicy.HasReparsePointInHierarchy(dir)) return;
+                if (!File.Exists(path) || SecurityPolicy.HasReparsePointInHierarchy(path)) return;
+
+                var fi = new FileInfo(path);
+                if (fi.Length <= 0L || fi.Length > 65536L) return;
+
+                string json = File.ReadAllText(path, Utf8NoBom);
+                Dictionary<string, object> root = SchemaTranslator.ParseJsonObject(json);
+                if (root == null) return;
+
+                object bridgesObj;
+                if (!root.TryGetValue("bridges", out bridgesObj)) return;
+                var bridgesDict = bridgesObj as Dictionary<string, object>;
+                if (bridgesDict == null) return;
+
+                long nowUtcMs = GetUtcNowUnixMs();
+                long maxRemMs = (long)MaxParsedCooldownSec * 1000L;
+                bool prunedAny = false;
+
+                foreach (KeyValuePair<string, object> kv in bridgesDict)
+                {
+                    string key = NormalizeBridgeKey(kv.Key);
+                    var entry = kv.Value as Dictionary<string, object>;
+                    if (string.IsNullOrEmpty(key) || entry == null)
+                    {
+                        prunedAny = true;
+                        continue;
+                    }
+
+                    long untilUtcMs = ReadLong(entry, "cooldownUntilUtcMs");
+                    long remMs = untilUtcMs - nowUtcMs;
+                    if (remMs <= 0L)
+                    {
+                        prunedAny = true;
+                        continue;
+                    }
+                    if (remMs > maxRemMs)
+                    {
+                        remMs = maxRemMs;
+                        untilUtcMs = nowUtcMs + remMs;
+                    }
+
+                    string reasonCode = ReadString(entry, "reasonCode").Trim();
+                    if (string.IsNullOrEmpty(reasonCode)) reasonCode = "cli_error";
+                    string noticeRu = ReadString(entry, "noticeRu").Trim();
+                    if (string.IsNullOrEmpty(noticeRu))
+                    {
+                        noticeRu = BuildBridgeScopedNoticeRu(FormatBridgeDisplayName(key), reasonCode, string.Empty, 0);
+                    }
+
+                    var st = new BridgeCircuitState();
+                    st.Tripped = true;
+                    st.ReasonCode = reasonCode;
+                    st.NoticeRu = noticeRu;
+                    st.LastError = string.Empty;
+                    st.CooldownUntilTick = nowTick + (ulong)remMs;
+                    st.CooldownUntilUtcMs = untilUtcMs;
+                    CircuitStates[key] = st;
+                }
+
+                if (prunedAny)
+                {
+                    SaveCircuitStateLocked(nowTick);
+                }
+            }
+            catch { }
+        }
+
+        private static void SaveCircuitStateLocked(ulong nowTick)
+        {
+            string path = ResolveCircuitStateFilePath();
+            if (string.IsNullOrEmpty(path)) return;
+
+            try
+            {
+                string dir = Path.GetDirectoryName(path);
+                if (string.IsNullOrEmpty(dir)) return;
+                if (SecurityPolicy.HasReparsePointInHierarchy(dir)) return;
+                if (!Directory.Exists(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+                if (SecurityPolicy.HasReparsePointInHierarchy(dir) || SecurityPolicy.HasReparsePointInHierarchy(path)) return;
+
+                long nowUtcMs = GetUtcNowUnixMs();
+                var bridgesOut = new Dictionary<string, object>(CircuitStates.Count, StringComparer.Ordinal);
+                var expiredKeys = new List<string>(2);
+
+                foreach (KeyValuePair<string, BridgeCircuitState> kv in CircuitStates)
+                {
+                    BridgeCircuitState st = kv.Value;
+                    if (st == null || !st.Tripped || nowTick >= st.CooldownUntilTick)
+                    {
+                        expiredKeys.Add(kv.Key);
+                        continue;
+                    }
+
+                    ulong remMs = st.CooldownUntilTick - nowTick;
+                    long untilUtcMs = nowUtcMs + (long)remMs;
+                    st.CooldownUntilUtcMs = untilUtcMs;
+
+                    // Persist strictly non-secret metadata only (NEVER raw error text or credentials)
+                    var entry = new Dictionary<string, object>(3, StringComparer.Ordinal);
+                    entry["reasonCode"] = st.ReasonCode ?? "cli_error";
+                    entry["noticeRu"] = st.NoticeRu ?? string.Empty;
+                    entry["cooldownUntilUtcMs"] = untilUtcMs;
+                    bridgesOut[kv.Key] = entry;
+                }
+
+                for (int i = 0; i < expiredKeys.Count; i++)
+                {
+                    CircuitStates.Remove(expiredKeys[i]);
+                }
+
+                var root = new Dictionary<string, object>(2, StringComparer.Ordinal);
+                root["version"] = 1;
+                root["bridges"] = bridgesOut;
+                string payload = SchemaTranslator.SerializeJson(root);
+
+                string tmpPath = path + ".tmp." + Guid.NewGuid().ToString("N").Substring(0, 8);
+                try
+                {
+                    WriteFileAtomicUtf8(tmpPath, payload);
+                    if (SecurityPolicy.HasReparsePointInHierarchy(path))
+                    {
+                        SafeDeleteFile(tmpPath);
+                        return;
+                    }
+                    if (File.Exists(path))
+                    {
+                        try
+                        {
+                            File.Replace(tmpPath, path, null, true);
+                        }
+                        catch
+                        {
+                            File.Copy(tmpPath, path, true);
+                            SafeDeleteFile(tmpPath);
+                        }
+                    }
+                    else
+                    {
+                        File.Move(tmpPath, path);
+                    }
+                }
+                finally
+                {
+                    SafeDeleteFile(tmpPath);
+                }
+            }
+            catch { }
+        }
+
+        private static long GetUtcNowUnixMs()
+        {
+            return (long)(DateTime.UtcNow - UnixEpochUtc).TotalMilliseconds;
+        }
+
+        internal static bool TryParseResetTimeSeconds(string errorText, DateTime nowLocal, out int remainingSec)
+        {
+            remainingSec = 0;
+            if (string.IsNullOrWhiteSpace(errorText)) return false;
+
+            // 1. Anchored 12-hour AM/PM time (e.g. "try again at 7:14 AM", "resets at 5pm", "resets 7 AM")
+            Match m12 = ResetTime12hAnchoredRegex.Match(errorText);
+            if (!m12.Success)
+            {
+                // Fallback: standalone HH:MM AM/PM (requires explicit colon)
+                m12 = ResetTime12hColonRegex.Match(errorText);
+            }
+            if (m12.Success)
+            {
+                int hour12;
+                int minute = 0;
+                if (int.TryParse(m12.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out hour12) &&
+                    hour12 >= 1 && hour12 <= 12)
+                {
+                    bool minOk = true;
+                    if (m12.Groups[2].Success && !string.IsNullOrEmpty(m12.Groups[2].Value))
+                    {
+                        minOk = int.TryParse(m12.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out minute) &&
+                                minute >= 0 && minute <= 59;
+                    }
+                    if (minOk)
+                    {
+                        string ampm = (m12.Groups[3].Value ?? string.Empty).Replace(".", string.Empty).Trim().ToLowerInvariant();
+                        int hour24 = hour12 % 12;
+                        if (ampm == "pm") hour24 += 12;
+
+                        DateTime target = new DateTime(nowLocal.Year, nowLocal.Month, nowLocal.Day, hour24, minute, 0, nowLocal.Kind);
+                        if (target <= nowLocal)
+                        {
+                            target = target.AddDays(1);
+                        }
+                        double diffSec = (target - nowLocal).TotalSeconds;
+                        if (diffSec > 0.0 && diffSec <= 86400.0)
+                        {
+                            remainingSec = (int)Math.Ceiling(diffSec);
+                            if (remainingSec < 1) remainingSec = 1;
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            // 2. Anchored 24-hour HH:MM time (e.g. "try again at 19:30", "попробуйте снова в 07:14")
+            Match m24 = ResetTime24hAnchoredRegex.Match(errorText);
+            if (m24.Success)
+            {
+                int hour24;
+                int minute;
+                if (int.TryParse(m24.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out hour24) &&
+                    int.TryParse(m24.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out minute) &&
+                    hour24 >= 0 && hour24 <= 23 && minute >= 0 && minute <= 59)
+                {
+                    DateTime target = new DateTime(nowLocal.Year, nowLocal.Month, nowLocal.Day, hour24, minute, 0, nowLocal.Kind);
+                    if (target <= nowLocal)
+                    {
+                        target = target.AddDays(1);
+                    }
+                    double diffSec = (target - nowLocal).TotalSeconds;
+                    if (diffSec > 0.0 && diffSec <= 86400.0)
+                    {
+                        remainingSec = (int)Math.Ceiling(diffSec);
+                        if (remainingSec < 1) remainingSec = 1;
+                        return true;
+                    }
+                }
+            }
+
+            // 3. Relative duration with strict unit boundaries, positive lookahead, and multi-clause scan (R2-2)
+            MatchCollection relMatches = ResetRelativeRegex.Matches(errorText);
+            for (int mi = 0; mi < relMatches.Count; mi++)
+            {
+                Match mRel = relMatches[mi];
+                if (!mRel.Success) continue;
+
+                const long maxAllowedSec = 7L * 86400L;
+                long totalSec = 0L;
+                bool matchedAny = false;
+                bool overflowed = false;
+                long val;
+                if (mRel.Groups[1].Success)
+                {
+                    if (!long.TryParse(mRel.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out val) ||
+                        val < 0L || val > 7L)
+                    {
+                        overflowed = true;
+                    }
+                    else
+                    {
+                        totalSec += val * 86400L;
+                        matchedAny = true;
+                    }
+                }
+                if (!overflowed && mRel.Groups[2].Success)
+                {
+                    if (!long.TryParse(mRel.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out val) ||
+                        val < 0L || val > 168L)
+                    {
+                        overflowed = true;
+                    }
+                    else
+                    {
+                        totalSec += val * 3600L;
+                        matchedAny = true;
+                    }
+                }
+                if (!overflowed && mRel.Groups[3].Success)
+                {
+                    if (!long.TryParse(mRel.Groups[3].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out val) ||
+                        val < 0L || val > 10080L)
+                    {
+                        overflowed = true;
+                    }
+                    else
+                    {
+                        totalSec += val * 60L;
+                        matchedAny = true;
+                    }
+                }
+                if (!overflowed && mRel.Groups[4].Success)
+                {
+                    if (!long.TryParse(mRel.Groups[4].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out val) ||
+                        val < 0L || val > maxAllowedSec)
+                    {
+                        overflowed = true;
+                    }
+                    else
+                    {
+                        totalSec += val;
+                        matchedAny = true;
+                    }
+                }
+                if (!overflowed && matchedAny && totalSec > 0L && totalSec <= maxAllowedSec)
+                {
+                    remainingSec = (int)totalSec;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        internal static string ClassifyCliFatalError(
+            string rawError,
+            out string reasonCode,
+            out string noticeRu,
+            out int defaultCooldownSec)
+        {
+            reasonCode = string.Empty;
+            noticeRu = string.Empty;
+            defaultCooldownSec = 0;
+
+            if (string.IsNullOrWhiteSpace(rawError)) return string.Empty;
+
+            string low = rawError.Trim().ToLowerInvariant();
+            if (low == "cancelled") return string.Empty;
+
+            // 1. Billing / past-due / payment / spend limit (explicit error phrases only — never bare "billing"/"payment")
+            if (low.IndexOf("past due", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("payment is past due", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("payment required", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("payment failed", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("payment declined", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("payment issue", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("settings/billing", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("pay or renew", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("billing error", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("billing_error", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("billing issue", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("billing required", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("can't use your claude subscription", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("cannot use your claude subscription", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("subscription expired", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("subscription is inactive", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("insufficient credits", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("credit balance is too low", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("out of credits", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("spendlimitexceeded", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("spend_limit_exceeded", StringComparison.Ordinal) >= 0 ||
+                ContainsExplicitHttpErrorStatus(low, "402"))
+            {
+                reasonCode = "billing_past_due";
+                noticeRu = "Подписка требует оплаты или продления — переключено на резервный ИИ";
+                defaultCooldownSec = DefaultBillingCooldownSec;
+                return reasonCode;
+            }
+
+            // 2. Auth / login required / HTTP 401 / 403 (explicit error phrases only — never bare "login"/"401"/"403")
+            if (low.IndexOf("not logged in", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("logged out", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("login required", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("login_required", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("login failed", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("login expired", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("please log in", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("please login", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("run /login", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("claude auth login", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("codex login", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("auth login", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("unauthenticated", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("unauthorized", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("no credentials", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("missing credentials", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("authentication failed", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("authentication_error", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("authentication required", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("invalid api key", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("invalid_api_key", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("invalid token", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("token expired", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("re-authenticate", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("reauthenticate", StringComparison.Ordinal) >= 0 ||
+                ContainsExplicitHttpErrorStatus(low, "401") ||
+                ContainsExplicitHttpErrorStatus(low, "403"))
+            {
+                reasonCode = "auth_required";
+                noticeRu = "Требуется вход в аккаунт CLI — переключено на резервный ИИ";
+                defaultCooldownSec = DefaultAuthCooldownSec;
+                return reasonCode;
+            }
+
+            // 3. Usage limit / quota / rate limit / HTTP 429
+            if (low.IndexOf("usagelimitexceeded", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("usage_limit_exceeded", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("hit your usage limit", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("hit your limit", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("reached your usage limit", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("reached your limit", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("usage limit exceeded", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("usage limit reached", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("ratelimitexceeded", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("rate_limit_exceeded", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("rate limit exceeded", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("rate limit reached", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("quota exceeded", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("quota_exceeded", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("insufficient_quota", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("sessionbudgetexceeded", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("too many requests", StringComparison.Ordinal) >= 0 ||
+                (low.IndexOf("try again at ", StringComparison.Ordinal) >= 0 && HasParsableResetTime(rawError)) ||
+                ContainsExplicitHttpErrorStatus(low, "429"))
+            {
+                reasonCode = "usage_limit";
+                noticeRu = "Достигнут лимит использования CLI — переключено на резервный ИИ";
+                defaultCooldownSec = DefaultQuotaCooldownSec;
+                return reasonCode;
+            }
+
+            return string.Empty;
+        }
+
+        private static bool HasParsableResetTime(string rawError)
+        {
+            int parsedSec;
+            return TryParseResetTimeSeconds(rawError, DateTime.Now, out parsedSec) && parsedSec > 0;
+        }
+
+        private static bool IsFatalCliErrorMessage(string rawError)
+        {
+            string code;
+            string notice;
+            int cooldown;
+            return !string.IsNullOrEmpty(ClassifyCliFatalError(rawError, out code, out notice, out cooldown));
+        }
+
+        private static bool ContainsExplicitHttpErrorStatus(string lowerText, string code)
+        {
+            if (string.IsNullOrEmpty(lowerText) || string.IsNullOrEmpty(code)) return false;
+            if (string.Equals(lowerText, code, StringComparison.Ordinal)) return true;
+
+            string[] prefixes = new string[]
+            {
+                "http " + code,
+                "http/" + code,
+                "http/1.0 " + code,
+                "http/1.1 " + code,
+                "http/2 " + code,
+                "http_" + code,
+                "status " + code,
+                "status: " + code,
+                "status:" + code,
+                "status=" + code,
+                "statuscode " + code,
+                "statuscode: " + code,
+                "statuscode=" + code,
+                "httpstatuscode\":" + code,
+                "httpstatuscode\": " + code,
+                "code " + code,
+                "code: " + code,
+                "code=" + code,
+                "error " + code,
+                "error: " + code,
+                "error_" + code,
+                code + " unauthorized",
+                code + " forbidden",
+                code + " payment",
+                code + " too many"
+            };
+
+            for (int i = 0; i < prefixes.Length; i++)
+            {
+                int found = lowerText.IndexOf(prefixes[i], StringComparison.Ordinal);
+                if (found < 0) continue;
+                int after = found + prefixes[i].Length;
+                if (after >= lowerText.Length || !char.IsDigit(lowerText[after]))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static string ExtractBestFatalOrErrorLine(string text, int maxLen)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+            string[] lines = text.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            string bestErrorLine = string.Empty;
+            string firstNonWarning = string.Empty;
+
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string ln = lines[i].Trim();
+                if (ln.Length == 0) continue;
+
+                string rc;
+                string nr;
+                int cd;
+                if (!string.IsNullOrEmpty(ClassifyCliFatalError(ln, out rc, out nr, out cd)))
+                {
+                    return ln.Length > maxLen ? ln.Substring(0, maxLen) : ln;
+                }
+
+                string low = ln.ToLowerInvariant();
+                bool isWarning = low.StartsWith("warning:", StringComparison.Ordinal) ||
+                                 low.StartsWith("warn:", StringComparison.Ordinal) ||
+                                 low.StartsWith("warn ", StringComparison.Ordinal);
+                if (!isWarning && string.IsNullOrEmpty(firstNonWarning))
+                {
+                    firstNonWarning = ln;
+                }
+                if (string.IsNullOrEmpty(bestErrorLine) && !isWarning &&
+                    (low.IndexOf("error", StringComparison.Ordinal) >= 0 ||
+                     low.IndexOf("failed", StringComparison.Ordinal) >= 0 ||
+                     low.IndexOf("exceeded", StringComparison.Ordinal) >= 0))
+                {
+                    bestErrorLine = ln;
+                }
+            }
+
+            string chosen = !string.IsNullOrEmpty(bestErrorLine)
+                ? bestErrorLine
+                : (!string.IsNullOrEmpty(firstNonWarning) ? firstNonWarning : FirstLineOrTrim(text, maxLen));
+            return chosen.Length > maxLen ? chosen.Substring(0, maxLen) : chosen;
+        }
+
+        private static string NormalizeBridgeKey(string bridgeName)
+        {
+            string b = (bridgeName ?? string.Empty).Trim().ToLowerInvariant();
+            if (b == "claude" || b == BridgeClaude) return BridgeClaude;
+            if (b == "codex" || b == BridgeCodex) return BridgeCodex;
+            return b;
+        }
+
+        private static string FormatBridgeDisplayName(string normalizedBridgeKey)
+        {
+            if (string.Equals(normalizedBridgeKey, BridgeClaude, StringComparison.OrdinalIgnoreCase))
+            {
+                return "Claude CLI";
+            }
+            if (string.Equals(normalizedBridgeKey, BridgeCodex, StringComparison.OrdinalIgnoreCase))
+            {
+                return "Codex CLI";
+            }
+            return string.IsNullOrEmpty(normalizedBridgeKey) ? "CLI" : normalizedBridgeKey;
+        }
+
+        private static string BuildBridgeScopedNoticeRu(string displayName, string reasonCode, string baseNoticeRu, int parsedResetSec)
+        {
+            if (string.Equals(reasonCode, "billing_past_due", StringComparison.Ordinal))
+            {
+                return displayName + ": оплата подписки просрочена — переключено на резервный ИИ";
+            }
+            if (string.Equals(reasonCode, "auth_required", StringComparison.Ordinal))
+            {
+                return displayName + ": требуется вход в аккаунт — переключено на резервный ИИ";
+            }
+            if (string.Equals(reasonCode, "usage_limit", StringComparison.Ordinal))
+            {
+                if (parsedResetSec > 0)
+                {
+                    return displayName + ": достигнут лимит (повтор через ~" + FormatCooldownDurationRu(parsedResetSec) + ") — переключено на резервный ИИ";
+                }
+                return displayName + ": достигнут лимит использования — переключено на резервный ИИ";
+            }
+            if (!string.IsNullOrEmpty(baseNoticeRu))
+            {
+                return baseNoticeRu.StartsWith(displayName, StringComparison.OrdinalIgnoreCase)
+                    ? baseNoticeRu
+                    : (displayName + ": " + baseNoticeRu);
+            }
+            return displayName + ": временно недоступен — переключено на резервный ИИ";
+        }
+
+        private static string FormatCooldownDurationRu(int seconds)
+        {
+            if (seconds < 60)
+            {
+                return seconds.ToString(CultureInfo.InvariantCulture) + " сек";
+            }
+            int totalMin = (seconds + 59) / 60;
+            if (totalMin < 60)
+            {
+                return totalMin.ToString(CultureInfo.InvariantCulture) + " мин";
+            }
+            int hours = totalMin / 60;
+            int remMin = totalMin % 60;
+            if (remMin == 0)
+            {
+                return hours.ToString(CultureInfo.InvariantCulture) + " ч";
+            }
+            return hours.ToString(CultureInfo.InvariantCulture) + " ч " + remMin.ToString(CultureInfo.InvariantCulture) + " мин";
+        }
+
+        private static void RetireWarmWorkersForBridge(string normalizedBridgeKey)
+        {
+            WarmClaudeWorker claudeActive = null;
+            WarmClaudeWorker claudeStandby = null;
+            WarmCodexAppServerWorker codexActive = null;
+
+            lock (WarmPoolLock)
+            {
+                if (string.Equals(normalizedBridgeKey, BridgeClaude, StringComparison.OrdinalIgnoreCase))
+                {
+                    claudeActive = _activeClaudeWorker;
+                    claudeStandby = _standbyClaudeWorker;
+                    _activeClaudeWorker = null;
+                    _standbyClaudeWorker = null;
+                }
+                else if (string.Equals(normalizedBridgeKey, BridgeCodex, StringComparison.OrdinalIgnoreCase))
+                {
+                    codexActive = _activeCodexWorker;
+                    _activeCodexWorker = null;
+                }
+            }
+
+            if (claudeActive != null) claudeActive.RetireAsync();
+            if (claudeStandby != null) claudeStandby.RetireAsync();
+            if (codexActive != null) codexActive.RetireAsync();
         }
 
         public static string ResolveClaudeExecutable()
@@ -682,6 +3192,12 @@ namespace DeskDiveTray
                 return fromPathExe;
             }
 
+            string fromWindowsApps = ResolveWindowsAppsCodexExecutable();
+            if (!string.IsNullOrEmpty(fromWindowsApps))
+            {
+                return fromWindowsApps;
+            }
+
             string fromPathCmd = FindOnPath("codex.cmd");
             if (!string.IsNullOrEmpty(fromPathCmd))
             {
@@ -702,6 +3218,180 @@ namespace DeskDiveTray
             }
 
             return string.Empty;
+        }
+
+        // Pure Registry / FS discovery for Microsoft Store / MSIX OpenAI.Codex_*\app\resources\codex.exe
+        internal static string ResolveWindowsAppsCodexExecutable()
+        {
+            var foundCandidates = new List<KeyValuePair<Version, string>>(4);
+
+            // 1. Registry AppModel package repository (works without admin rights even when WindowsApps dir listing is ACL-restricted)
+            try
+            {
+                const string packagesKeyPath = @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+                using (RegistryKey packagesKey = Registry.CurrentUser.OpenSubKey(packagesKeyPath, false))
+                {
+                    if (packagesKey != null)
+                    {
+                        string[] subKeys = packagesKey.GetSubKeyNames();
+                        for (int i = 0; i < subKeys.Length; i++)
+                        {
+                            string pkgName = subKeys[i];
+                            if (string.IsNullOrEmpty(pkgName) ||
+                                !pkgName.StartsWith("OpenAI.Codex_", StringComparison.OrdinalIgnoreCase))
+                            {
+                                continue;
+                            }
+
+                            try
+                            {
+                                using (RegistryKey pkgKey = packagesKey.OpenSubKey(pkgName, false))
+                                {
+                                    if (pkgKey == null) continue;
+                                    string rootFolder = pkgKey.GetValue("PackageRootFolder") as string;
+                                    if (string.IsNullOrWhiteSpace(rootFolder)) continue;
+
+                                    string exeCandidate = FindCodexCliInsidePackageRoot(rootFolder.Trim());
+                                    if (!string.IsNullOrEmpty(exeCandidate))
+                                    {
+                                        foundCandidates.Add(new KeyValuePair<Version, string>(
+                                            ParseMsixPackageVersion(pkgName),
+                                            exeCandidate));
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (foundCandidates.Count > 0)
+            {
+                return PickHighestVersionCandidate(foundCandidates);
+            }
+
+            // 2. Filesystem fallback: %ProgramFiles%\WindowsApps\OpenAI.Codex_*\app\resources\codex.exe
+            try
+            {
+                string programFiles = SafeGetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                if (!string.IsNullOrEmpty(programFiles))
+                {
+                    string windowsAppsDir = Path.Combine(programFiles, "WindowsApps");
+                    if (Directory.Exists(windowsAppsDir))
+                    {
+                        string[] dirs = Directory.GetDirectories(windowsAppsDir, "OpenAI.Codex_*");
+                        for (int i = 0; i < dirs.Length; i++)
+                        {
+                            string dir = dirs[i];
+                            string exeCandidate = FindCodexCliInsidePackageRoot(dir);
+                            if (!string.IsNullOrEmpty(exeCandidate))
+                            {
+                                string folderName = Path.GetFileName(dir) ?? string.Empty;
+                                foundCandidates.Add(new KeyValuePair<Version, string>(
+                                    ParseMsixPackageVersion(folderName),
+                                    exeCandidate));
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (foundCandidates.Count > 0)
+            {
+                return PickHighestVersionCandidate(foundCandidates);
+            }
+
+            return string.Empty;
+        }
+
+        internal static bool IsCodexAppServerSupported()
+        {
+            string exe = ResolveCodexExecutable();
+            if (string.IsNullOrEmpty(exe)) return false;
+
+            lock (CacheLock)
+            {
+                if (!string.IsNullOrEmpty(_cachedAppServerExe) &&
+                    string.Equals(_cachedAppServerExe, exe, StringComparison.OrdinalIgnoreCase))
+                {
+                    return _cachedAppServerSupported;
+                }
+            }
+
+            bool supported = false;
+            try
+            {
+                string sandboxDir = EnsureIsolatedSandboxDir();
+                ProcessRunResult helpRes = RunSubprocessWithJobObject(
+                    exe,
+                    "app-server --help",
+                    sandboxDir,
+                    null,
+                    BridgeCodex,
+                    5000,
+                    CancellationToken.None);
+
+                if (helpRes != null && helpRes.Started && !helpRes.TimedOut && helpRes.ExitCode == 0)
+                {
+                    string combined = (helpRes.StdOut ?? string.Empty) + "\n" + (helpRes.StdErr ?? string.Empty);
+                    supported = combined.IndexOf("--stdio", StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+            }
+            catch
+            {
+                supported = false;
+            }
+
+            lock (CacheLock)
+            {
+                _cachedAppServerExe = exe;
+                _cachedAppServerSupported = supported;
+            }
+
+            return supported;
+        }
+
+        private static string FindCodexCliInsidePackageRoot(string packageRoot)
+        {
+            if (string.IsNullOrWhiteSpace(packageRoot)) return string.Empty;
+            string primary = Path.Combine(packageRoot, @"app\resources\codex.exe");
+            if (IsUsableExecutableFile(primary)) return primary;
+            string secondary = Path.Combine(packageRoot, @"resources\codex.exe");
+            if (IsUsableExecutableFile(secondary)) return secondary;
+            return string.Empty;
+        }
+
+        private static Version ParseMsixPackageVersion(string packageFolderName)
+        {
+            if (string.IsNullOrWhiteSpace(packageFolderName)) return new Version(0, 0, 0, 0);
+            string[] parts = packageFolderName.Split('_');
+            if (parts.Length >= 2)
+            {
+                Version parsed;
+                if (Version.TryParse(parts[1], out parsed))
+                {
+                    return parsed;
+                }
+            }
+            return new Version(0, 0, 0, 0);
+        }
+
+        private static string PickHighestVersionCandidate(List<KeyValuePair<Version, string>> candidates)
+        {
+            if (candidates == null || candidates.Count == 0) return string.Empty;
+            int bestIdx = 0;
+            for (int i = 1; i < candidates.Count; i++)
+            {
+                int cmp = candidates[i].Key.CompareTo(candidates[bestIdx].Key);
+                if (cmp > 0 || (cmp == 0 && string.CompareOrdinal(candidates[i].Value, candidates[bestIdx].Value) > 0))
+                {
+                    bestIdx = i;
+                }
+            }
+            return candidates[bestIdx].Value;
         }
 
         public static CliBridgeStatus ProbeClaudeCodeCli()
@@ -1002,6 +3692,14 @@ namespace DeskDiveTray
         {
             if (IsCliTestMode()) return;
 
+            string cbReason;
+            string cbNotice;
+            int cbRemaining;
+            if (IsBridgeOnCircuitCooldown(BridgeClaude, out cbReason, out cbNotice, out cbRemaining))
+            {
+                return;
+            }
+
             string model = ProviderRouter.SelectSmartModelForProvider(BridgeClaude, "subscription", AiWorkload.DeepVisionGround, modelOverride);
             string compactSys = SchemaTranslator.BuildCompactCliSystemPrompt(systemPrompt, geminiTools, CompactSystemPromptMaxChars);
             string sysHash = ComputeShortSha256(compactSys);
@@ -1021,26 +3719,49 @@ namespace DeskDiveTray
         public static void ResetWarmClaudeSession(bool prewarmNext)
         {
             WarmClaudeWorker toRetire = null;
+            WarmCodexAppServerWorker codexToRetire = null;
             string preModel;
             string preEffort;
             string preSys;
             string preHash;
             bool shouldPrewarm = false;
 
+            string cbReason;
+            string cbNotice;
+            int cbRemaining;
+            bool claudeTripped = IsBridgeOnCircuitCooldown(BridgeClaude, out cbReason, out cbNotice, out cbRemaining);
+
             lock (WarmPoolLock)
             {
                 toRetire = _activeClaudeWorker;
                 _activeClaudeWorker = null;
+                if (_activeCodexWorker != null)
+                {
+                    if (!_activeCodexWorker.IsAlive || ShouldRotateWarmWorker(_activeCodexWorker.TurnsUsed, 0))
+                    {
+                        codexToRetire = _activeCodexWorker;
+                        _activeCodexWorker = null;
+                    }
+                    else
+                    {
+                        _activeCodexWorker.ForceNewThreadOnNextTurn = true;
+                        _activeCodexWorker.LastConsumedContentCount = 0;
+                    }
+                }
                 preModel = _lastPrewarmModel;
                 preEffort = _lastPrewarmEffort;
                 preSys = _lastPrewarmSysPrompt;
                 preHash = _lastPrewarmSysHash;
-                shouldPrewarm = prewarmNext && !_shutdownRequested && !string.IsNullOrEmpty(preSys) && _standbyClaudeWorker == null;
+                shouldPrewarm = prewarmNext && !claudeTripped && !_shutdownRequested && !string.IsNullOrEmpty(preSys) && _standbyClaudeWorker == null;
             }
 
             if (toRetire != null)
             {
                 toRetire.RetireAsync();
+            }
+            if (codexToRetire != null)
+            {
+                codexToRetire.RetireAsync();
             }
 
             if (shouldPrewarm)
@@ -1059,16 +3780,30 @@ namespace DeskDiveTray
         {
             WarmClaudeWorker active;
             WarmClaudeWorker standby;
+            WarmCodexAppServerWorker codexActive;
             lock (WarmPoolLock)
             {
                 _shutdownRequested = true;
                 active = _activeClaudeWorker;
                 standby = _standbyClaudeWorker;
+                codexActive = _activeCodexWorker;
                 _activeClaudeWorker = null;
                 _standbyClaudeWorker = null;
+                _activeCodexWorker = null;
             }
             if (active != null) active.KillImmediate();
             if (standby != null) standby.KillImmediate();
+            if (codexActive != null) codexActive.KillImmediate();
+
+            try
+            {
+                string sandboxDir = EnsureIsolatedSandboxDir();
+                if (!string.IsNullOrEmpty(sandboxDir))
+                {
+                    SweepStaleSandboxTempFiles(sandboxDir, true);
+                }
+            }
+            catch { }
         }
 
         public static Dictionary<string, object> TryExecuteTurn(
@@ -1117,6 +3852,21 @@ namespace DeskDiveTray
             if (cancel.IsCancellationRequested)
             {
                 errorDetail = "cancelled";
+                return null;
+            }
+
+            string cbReason;
+            string cbNotice;
+            int cbRemaining;
+            if (IsBridgeOnCircuitCooldown(bridgeName, out cbReason, out cbNotice, out cbRemaining))
+            {
+                errorDetail = "cli_circuit_open:" + cbReason + " (retry_in_" + cbRemaining.ToString(CultureInfo.InvariantCulture) + "s)";
+                TrayLogger.Log(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "CLI_CIRCUIT_BYPASS bridge={0} reason={1} remaining_s={2}",
+                    NormalizeBridgeKey(bridgeName),
+                    cbReason,
+                    cbRemaining));
                 return null;
             }
 
@@ -1174,6 +3924,21 @@ namespace DeskDiveTray
             elapsedMs = 0;
             errorDetail = string.Empty;
 
+            string cbReason;
+            string cbNotice;
+            int cbRemaining;
+            if (IsBridgeOnCircuitCooldown(BridgeClaude, out cbReason, out cbNotice, out cbRemaining))
+            {
+                errorDetail = "cli_circuit_open:" + cbReason + " (retry_in_" + cbRemaining.ToString(CultureInfo.InvariantCulture) + "s)";
+                TrayLogger.Log(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "CLI_CIRCUIT_BYPASS bridge={0} reason={1} remaining_s={2}",
+                    BridgeClaude,
+                    cbReason,
+                    cbRemaining));
+                return null;
+            }
+
             string exe = ResolveClaudeExecutable();
             if (string.IsNullOrEmpty(exe))
             {
@@ -1216,6 +3981,12 @@ namespace DeskDiveTray
             if (resp != null || cancel.IsCancellationRequested)
             {
                 return resp;
+            }
+
+            // Never retry Claude fallback model when circuit breaker just tripped on billing/auth/quota
+            if (IsBridgeOnCircuitCooldown(BridgeClaude, out cbReason, out cbNotice, out cbRemaining))
+            {
+                return null;
             }
 
             // Automatic Claude Pro resilience: if primary Sonnet hits rate-limit/overloaded/error, retry once on claude-haiku-5-5
@@ -1398,11 +4169,23 @@ namespace DeskDiveTray
             if (turn.TimedOut || turn.WorkerDied || turn.IsErrorEvent)
             {
                 worker.RetireAsync();
-                EnsureStandbyClaudeWorkerInBackground(model, effort, compactSys, sysHash);
-                errorDetail = string.IsNullOrEmpty(turn.ErrorDetail)
+                string rawFailure = !string.IsNullOrEmpty(turn.ErrorDetail) ? turn.ErrorDetail : turn.ResultText;
+                errorDetail = string.IsNullOrEmpty(rawFailure)
                     ? "claude_cli_turn_failed"
-                    : SecurityPolicy.ScrubSecretsForLog(turn.ErrorDetail);
+                    : SecurityPolicy.ScrubSecretsForLog(FirstLineOrTrim(rawFailure, 220));
                 TrayLogger.Log("CLI_BRIDGE_ERR bridge=claude_cli mode=" + modeLabel + " model=" + model + " ms=" + elapsedMs + " " + errorDetail);
+
+                string fatalCode;
+                string fatalNotice;
+                int fatalCooldown;
+                if (!string.IsNullOrEmpty(ClassifyCliFatalError(rawFailure, out fatalCode, out fatalNotice, out fatalCooldown)))
+                {
+                    TripBridgeCircuitBreaker(BridgeClaude, rawFailure);
+                }
+                else
+                {
+                    EnsureStandbyClaudeWorkerInBackground(model, effort, compactSys, sysHash);
+                }
                 return null;
             }
 
@@ -1473,6 +4256,14 @@ namespace DeskDiveTray
             if (IsCliTestMode()) return;
             if (string.IsNullOrEmpty(compactSys)) return;
 
+            string cbReason;
+            string cbNotice;
+            int cbRemaining;
+            if (IsBridgeOnCircuitCooldown(BridgeClaude, out cbReason, out cbNotice, out cbRemaining))
+            {
+                return;
+            }
+
             lock (WarmPoolLock)
             {
                 if (_shutdownRequested || _standbySpawning) return;
@@ -1494,6 +4285,14 @@ namespace DeskDiveTray
                 WarmClaudeWorker oldStandby = null;
                 try
                 {
+                    string bgReason;
+                    string bgNotice;
+                    int bgRemaining;
+                    if (IsBridgeOnCircuitCooldown(BridgeClaude, out bgReason, out bgNotice, out bgRemaining))
+                    {
+                        return;
+                    }
+
                     string exe = ResolveClaudeExecutable();
                     string sandboxDir = EnsureIsolatedSandboxDir();
                     if (!string.IsNullOrEmpty(exe))
@@ -1516,10 +4315,15 @@ namespace DeskDiveTray
                 }
                 finally
                 {
+                    string finReason;
+                    string finNotice;
+                    int finRemaining;
+                    bool trippedNow = IsBridgeOnCircuitCooldown(BridgeClaude, out finReason, out finNotice, out finRemaining);
+
                     lock (WarmPoolLock)
                     {
                         _standbySpawning = false;
-                        if (_shutdownRequested)
+                        if (_shutdownRequested || trippedNow)
                         {
                             oldStandby = spawned;
                         }
@@ -1666,6 +4470,21 @@ namespace DeskDiveTray
             elapsedMs = 0;
             errorDetail = string.Empty;
 
+            string cbReason;
+            string cbNotice;
+            int cbRemaining;
+            if (IsBridgeOnCircuitCooldown(BridgeCodex, out cbReason, out cbNotice, out cbRemaining))
+            {
+                errorDetail = "cli_circuit_open:" + cbReason + " (retry_in_" + cbRemaining.ToString(CultureInfo.InvariantCulture) + "s)";
+                TrayLogger.Log(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "CLI_CIRCUIT_BYPASS bridge={0} reason={1} remaining_s={2}",
+                    BridgeCodex,
+                    cbReason,
+                    cbRemaining));
+                return null;
+            }
+
             string exe = ResolveCodexExecutable();
             if (string.IsNullOrEmpty(exe))
             {
@@ -1682,6 +4501,491 @@ namespace DeskDiveTray
                 errorDetail = "codex_cli_sandbox_dir_unavailable";
                 return null;
             }
+
+            ulong nowTick = NativeMethods.GetTickCount64();
+            bool appServerOnBackoff;
+            lock (CacheLock)
+            {
+                appServerOnBackoff = _codexAppServerBackoffUntilTick > nowTick;
+            }
+
+            if (!appServerOnBackoff && IsCodexAppServerSupported())
+            {
+                bool handshakeFailed;
+                Dictionary<string, object> warmResp = TryExecuteCodexAppServerTurn(
+                    exe,
+                    model,
+                    "low",
+                    systemPrompt,
+                    geminiContents,
+                    geminiTools,
+                    workload,
+                    sandboxDir,
+                    timeoutMs,
+                    cancel,
+                    out usedModel,
+                    out elapsedMs,
+                    out handshakeFailed,
+                    out errorDetail);
+
+                if (warmResp != null || cancel.IsCancellationRequested)
+                {
+                    return warmResp;
+                }
+
+                // Never fall back to codex exec when a fatal billing/auth/quota error just tripped the circuit breaker
+                if (IsBridgeOnCircuitCooldown(BridgeCodex, out cbReason, out cbNotice, out cbRemaining))
+                {
+                    return null;
+                }
+
+                if (!handshakeFailed)
+                {
+                    return null;
+                }
+
+                lock (CacheLock)
+                {
+                    _codexAppServerBackoffUntilTick = NativeMethods.GetTickCount64() + CodexAppServerBackoffMs;
+                }
+                TrayLogger.Log("CLI_CODEX_APPSERVER_FALLBACK_EXEC reason=" + SecurityPolicy.ScrubSecretsForLog(FirstLineOrTrim(errorDetail, 160)));
+            }
+
+            return TryExecuteCodexExecTurn(
+                exe,
+                model,
+                systemPrompt,
+                geminiContents,
+                geminiTools,
+                workload,
+                sandboxDir,
+                timeoutMs,
+                cancel,
+                out usedModel,
+                out elapsedMs,
+                out errorDetail);
+        }
+
+        private static Dictionary<string, object> TryExecuteCodexAppServerTurn(
+            string exe,
+            string model,
+            string effort,
+            string systemPrompt,
+            List<object> geminiContents,
+            List<object> geminiTools,
+            AiWorkload workload,
+            string sandboxDir,
+            int timeoutMs,
+            CancellationToken cancel,
+            out string usedModel,
+            out long elapsedMs,
+            out bool handshakeFailed,
+            out string errorDetail)
+        {
+            usedModel = "codex_cli:" + model;
+            elapsedMs = 0;
+            handshakeFailed = false;
+            errorDetail = string.Empty;
+
+            string compactSys = SchemaTranslator.BuildCompactCliSystemPrompt(systemPrompt, geminiTools, CompactSystemPromptMaxChars);
+            string sysHash = ComputeShortSha256(compactSys);
+            int totalContents = geminiContents != null ? geminiContents.Count : 0;
+
+            WarmCodexAppServerWorker worker = null;
+            WarmCodexAppServerWorker staleToRetire = null;
+            bool isDeltaTurn = false;
+            bool needNewThread = false;
+            int deltaStartIdx = 0;
+            string modeLabel = "app_cold";
+            bool rotatedForBloat = false;
+            int rotatedTurns = 0;
+
+            lock (WarmPoolLock)
+            {
+                if (_activeCodexWorker != null)
+                {
+                    bool aliveAndFresh = _activeCodexWorker.IsAlive && !_activeCodexWorker.IsExpired(StandbyMaxIdleMs);
+                    if (!aliveAndFresh)
+                    {
+                        staleToRetire = _activeCodexWorker;
+                        _activeCodexWorker = null;
+                    }
+                    else if (ShouldRotateWarmWorker(_activeCodexWorker.TurnsUsed, 0))
+                    {
+                        rotatedForBloat = true;
+                        rotatedTurns = _activeCodexWorker.TurnsUsed;
+                        staleToRetire = _activeCodexWorker;
+                        _activeCodexWorker = null;
+                        modeLabel = "app_rotated";
+                    }
+                    else
+                    {
+                        bool activeMatchesTask =
+                            !_activeCodexWorker.ForceNewThreadOnNextTurn &&
+                            string.Equals(_activeCodexWorker.Model, model, StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(_activeCodexWorker.Effort, effort, StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(_activeCodexWorker.SysPromptHash, sysHash, StringComparison.Ordinal) &&
+                            _activeCodexWorker.LastConsumedContentCount > 0 &&
+                            totalContents > _activeCodexWorker.LastConsumedContentCount;
+
+                        worker = _activeCodexWorker;
+                        _activeCodexWorker = null;
+                        if (activeMatchesTask)
+                        {
+                            isDeltaTurn = true;
+                            deltaStartIdx = worker.LastConsumedContentCount;
+                            modeLabel = "app_warm_delta";
+                        }
+                        else
+                        {
+                            needNewThread = true;
+                            modeLabel = "app_warm_new_thread";
+                        }
+                    }
+                }
+            }
+
+            if (rotatedForBloat)
+            {
+                TrayLogger.Log(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "CLI_WARM_ROTATE_BLOAT bridge=codex_cli turns={0} mode={1}",
+                    rotatedTurns,
+                    modeLabel));
+            }
+
+            if (staleToRetire != null)
+            {
+                staleToRetire.RetireAsync();
+            }
+
+            if (worker != null && needNewThread)
+            {
+                bool threadFatal;
+                string threadErr;
+                int threadTimeout = Math.Min(CodexAppServerHandshakeTimeoutMs, timeoutMs > 0 ? timeoutMs : CodexAppServerHandshakeTimeoutMs);
+                if (!worker.StartNewThread(model, effort, compactSys, sysHash, sandboxDir, threadTimeout, cancel, out threadFatal, out threadErr))
+                {
+                    worker.RetireAsync();
+                    worker = null;
+                    if (cancel.IsCancellationRequested)
+                    {
+                        errorDetail = "cancelled";
+                        return null;
+                    }
+                    if (threadFatal || IsFatalCliErrorMessage(threadErr))
+                    {
+                        TripBridgeCircuitBreaker(BridgeCodex, threadErr);
+                        errorDetail = SecurityPolicy.ScrubSecretsForLog(FirstLineOrTrim(threadErr, 220));
+                        TrayLogger.Log("CLI_BRIDGE_ERR bridge=codex_cli mode=app_new_thread model=" + model + " " + errorDetail);
+                        return null;
+                    }
+                    modeLabel = "app_cold";
+                }
+            }
+
+            if (worker == null)
+            {
+                bool launchFatal;
+                string launchErr;
+                int hsTimeout = Math.Min(CodexAppServerHandshakeTimeoutMs, timeoutMs > 0 ? timeoutMs : CodexAppServerHandshakeTimeoutMs);
+                worker = WarmCodexAppServerWorker.TrySpawnAndInitialize(
+                    exe,
+                    model,
+                    effort,
+                    compactSys,
+                    sysHash,
+                    sandboxDir,
+                    hsTimeout,
+                    cancel,
+                    out launchFatal,
+                    out launchErr);
+
+                if (worker == null)
+                {
+                    if (cancel.IsCancellationRequested)
+                    {
+                        errorDetail = "cancelled";
+                        return null;
+                    }
+                    errorDetail = "codex_app_server_handshake_failed: " + SecurityPolicy.ScrubSecretsForLog(FirstLineOrTrim(launchErr, 220));
+                    TrayLogger.Log("CLI_BRIDGE_ERR bridge=codex_cli mode=" + modeLabel + " model=" + model + " " + errorDetail);
+                    if (launchFatal || IsFatalCliErrorMessage(launchErr))
+                    {
+                        TripBridgeCircuitBreaker(BridgeCodex, launchErr);
+                        return null;
+                    }
+                    handshakeFailed = true;
+                    return null;
+                }
+            }
+
+            string latestImgB64;
+            string latestImgMime;
+            string promptText = SchemaTranslator.BuildCliDeltaTurnPromptFromCanonical(
+                geminiContents,
+                isDeltaTurn ? deltaStartIdx : 0,
+                !isDeltaTurn,
+                out latestImgB64,
+                out latestImgMime);
+
+            string imagePath = string.Empty;
+            bool imageCleanupDelegatedToRetire = false;
+            try
+            {
+                bool includeImg = (workload != AiWorkload.TextSummary) && !string.IsNullOrEmpty(latestImgB64);
+                if (includeImg)
+                {
+                    byte[] imgBytes = null;
+                    try { imgBytes = Convert.FromBase64String(latestImgB64); } catch { imgBytes = null; }
+                    if (imgBytes != null && imgBytes.Length > 0)
+                    {
+                        string ext = (latestImgMime != null && latestImgMime.IndexOf("png", StringComparison.OrdinalIgnoreCase) >= 0) ? ".png" : ".jpg";
+                        string token = Guid.NewGuid().ToString("N").Substring(0, 12);
+                        imagePath = Path.Combine(sandboxDir, "shot_" + token + ext);
+                        File.WriteAllBytes(imagePath, imgBytes);
+                    }
+                }
+
+                Dictionary<string, object> outputSchemaObj = BuildCodexAppServerOutputSchema(geminiTools);
+                WarmTurnResult turn = worker.SendTurn(promptText, imagePath, outputSchemaObj, timeoutMs, cancel);
+                elapsedMs = turn.ElapsedMs;
+
+                if (!string.IsNullOrEmpty(turn.ResolvedModel))
+                {
+                    usedModel = "codex_cli:" + turn.ResolvedModel;
+                }
+
+                if (turn.Cancelled)
+                {
+                    imageCleanupDelegatedToRetire = !string.IsNullOrEmpty(imagePath);
+                    worker.RetireAsync(imagePath);
+                    errorDetail = "cancelled";
+                    return null;
+                }
+
+                if (turn.TimedOut || turn.WorkerDied || turn.IsErrorEvent)
+                {
+                    imageCleanupDelegatedToRetire = !string.IsNullOrEmpty(imagePath);
+                    worker.RetireAsync(imagePath);
+                    string rawErr = !string.IsNullOrEmpty(turn.ErrorDetail) ? turn.ErrorDetail : turn.ResultText;
+                    errorDetail = string.IsNullOrEmpty(rawErr)
+                        ? "codex_app_server_turn_failed"
+                        : SecurityPolicy.ScrubSecretsForLog(ExtractBestFatalOrErrorLine(rawErr, 240));
+                    TrayLogger.Log("CLI_BRIDGE_ERR bridge=codex_cli mode=" + modeLabel + " model=" + model + " ms=" + elapsedMs + " " + errorDetail);
+
+                    string fatalCode;
+                    string fatalNotice;
+                    int fatalCooldown;
+                    if (!string.IsNullOrEmpty(ClassifyCliFatalError(rawErr, out fatalCode, out fatalNotice, out fatalCooldown)))
+                    {
+                        TripBridgeCircuitBreaker(BridgeCodex, rawErr);
+                    }
+                    return null;
+                }
+
+                Dictionary<string, object> canonical = ParseCodexAppServerOutput(turn.ResultText);
+                if (canonical != null)
+                {
+                    worker.TurnsUsed++;
+                    worker.LastConsumedContentCount = totalContents;
+
+                    bool parked = false;
+                    bool retireAtLimit = ShouldRotateWarmWorker(worker.TurnsUsed, 0);
+                    lock (WarmPoolLock)
+                    {
+                        if (!_shutdownRequested && !retireAtLimit && _activeCodexWorker == null && worker.IsAlive)
+                        {
+                            _activeCodexWorker = worker;
+                            parked = true;
+                        }
+                    }
+                    if (!parked)
+                    {
+                        imageCleanupDelegatedToRetire = !string.IsNullOrEmpty(imagePath);
+                        worker.RetireAsync(imagePath);
+                    }
+
+                    TrayLogger.Log(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "CLI_BRIDGE_OK bridge=codex_cli mode={0} model={1} turn={2} ms={3} pid={4}",
+                        modeLabel,
+                        string.IsNullOrEmpty(turn.ResolvedModel) ? model : turn.ResolvedModel,
+                        worker.TurnsUsed,
+                        elapsedMs,
+                        worker.ProcessId));
+                    return canonical;
+                }
+
+                imageCleanupDelegatedToRetire = !string.IsNullOrEmpty(imagePath);
+                worker.RetireAsync(imagePath);
+                errorDetail = "codex_app_server_unparseable_response: " + SecurityPolicy.ScrubSecretsForLog(FirstLineOrTrim(turn.ResultText, 180));
+                TrayLogger.Log("CLI_BRIDGE_ERR bridge=codex_cli mode=" + modeLabel + " " + errorDetail);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                if (worker != null)
+                {
+                    imageCleanupDelegatedToRetire = !string.IsNullOrEmpty(imagePath);
+                    worker.RetireAsync(imagePath);
+                }
+                errorDetail = "codex_app_server_exception: " + SecurityPolicy.ScrubSecretsForLog(ex.Message);
+                TrayLogger.Log("CLI_BRIDGE_ERR bridge=codex_cli mode=" + modeLabel + " " + errorDetail);
+                return null;
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(imagePath))
+                {
+                    bool deletedNow = SafeDeleteFile(imagePath);
+                    if (!deletedNow && !imageCleanupDelegatedToRetire)
+                    {
+                        string pathForRetry = imagePath;
+                        ThreadPool.QueueUserWorkItem(delegate
+                        {
+                            SafeDeleteFileWithRetry(pathForRetry, 4, 80);
+                        });
+                    }
+                }
+            }
+        }
+
+        private static Dictionary<string, object> BuildCodexAppServerOutputSchema(List<object> geminiTools)
+        {
+            var toolNames = new List<object>();
+            try
+            {
+                string baseSchemaJson = SchemaTranslator.BuildCliActionEnvelopeJsonSchema(geminiTools);
+                Dictionary<string, object> parsed = SchemaTranslator.ParseJsonObject(baseSchemaJson);
+                var props = parsed != null && parsed.ContainsKey("properties") ? (parsed["properties"] as Dictionary<string, object>) : null;
+                var tcProp = props != null && props.ContainsKey("tool_calls") ? (props["tool_calls"] as Dictionary<string, object>) : null;
+                var items = tcProp != null && tcProp.ContainsKey("items") ? (tcProp["items"] as Dictionary<string, object>) : null;
+                var itemProps = items != null && items.ContainsKey("properties") ? (items["properties"] as Dictionary<string, object>) : null;
+                var nameObj = itemProps != null && itemProps.ContainsKey("name") ? (itemProps["name"] as Dictionary<string, object>) : null;
+                var enumList = nameObj != null && nameObj.ContainsKey("enum") ? (nameObj["enum"] as IList) : null;
+                if (enumList != null)
+                {
+                    for (int i = 0; i < enumList.Count; i++)
+                    {
+                        if (enumList[i] != null) toolNames.Add(enumList[i].ToString());
+                    }
+                }
+            }
+            catch { }
+
+            var nameSchema = new Dictionary<string, object>(2, StringComparer.Ordinal);
+            nameSchema["type"] = "string";
+            if (toolNames.Count > 0)
+            {
+                nameSchema["enum"] = toolNames;
+            }
+
+            var argsSchema = new Dictionary<string, object>(2, StringComparer.Ordinal);
+            argsSchema["type"] = "string";
+            argsSchema["description"] = "JSON object string of tool arguments, e.g. {}";
+
+            var itemProperties = new Dictionary<string, object>(2, StringComparer.Ordinal);
+            itemProperties["name"] = nameSchema;
+            itemProperties["args"] = argsSchema;
+
+            var itemSchema = new Dictionary<string, object>(4, StringComparer.Ordinal);
+            itemSchema["type"] = "object";
+            itemSchema["additionalProperties"] = false;
+            itemSchema["properties"] = itemProperties;
+            itemSchema["required"] = new string[] { "name", "args" };
+
+            var toolCallsSchema = new Dictionary<string, object>(2, StringComparer.Ordinal);
+            toolCallsSchema["type"] = "array";
+            toolCallsSchema["items"] = itemSchema;
+
+            var screenCheckSchema = new Dictionary<string, object>(1, StringComparer.Ordinal);
+            screenCheckSchema["type"] = "string";
+
+            var replySchema = new Dictionary<string, object>(1, StringComparer.Ordinal);
+            replySchema["type"] = "string";
+
+            var rootProperties = new Dictionary<string, object>(3, StringComparer.Ordinal);
+            rootProperties["screen_check"] = screenCheckSchema;
+            rootProperties["reply"] = replySchema;
+            rootProperties["tool_calls"] = toolCallsSchema;
+
+            var rootSchema = new Dictionary<string, object>(4, StringComparer.Ordinal);
+            rootSchema["type"] = "object";
+            rootSchema["additionalProperties"] = false;
+            rootSchema["properties"] = rootProperties;
+            rootSchema["required"] = new string[] { "screen_check", "reply", "tool_calls" };
+            return rootSchema;
+        }
+
+        private static Dictionary<string, object> ParseCodexAppServerOutput(string rawText)
+        {
+            if (string.IsNullOrWhiteSpace(rawText)) return null;
+
+            string normalizedJson = rawText;
+            try
+            {
+                Dictionary<string, object> parsed = SchemaTranslator.ParseJsonObject(rawText.Trim());
+                if (parsed != null && parsed.ContainsKey("tool_calls"))
+                {
+                    IList calls = parsed["tool_calls"] as IList;
+                    if (calls != null)
+                    {
+                        bool modified = false;
+                        for (int i = 0; i < calls.Count; i++)
+                        {
+                            var tc = calls[i] as Dictionary<string, object>;
+                            if (tc != null && !tc.ContainsKey("args") && tc.ContainsKey("args_json"))
+                            {
+                                tc["args"] = tc["args_json"];
+                                modified = true;
+                            }
+                        }
+                        if (modified)
+                        {
+                            normalizedJson = SchemaTranslator.SerializeJson(parsed);
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            Dictionary<string, object> canonical = SchemaTranslator.ConvertCliActionEnvelopeToCanonical(normalizedJson);
+            if (canonical != null)
+            {
+                return canonical;
+            }
+
+            string cleanReply = rawText.Trim();
+            if (cleanReply.Length > 0 && cleanReply.Length <= 2400 &&
+                cleanReply.IndexOf("\"tool_calls\"", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                var fallbackEnv = new Dictionary<string, object>(2, StringComparer.Ordinal);
+                fallbackEnv["reply"] = cleanReply;
+                fallbackEnv["tool_calls"] = new List<object>(0);
+                return SchemaTranslator.ConvertCliActionEnvelopeToCanonical(SchemaTranslator.SerializeJson(fallbackEnv));
+            }
+
+            return null;
+        }
+
+        private static Dictionary<string, object> TryExecuteCodexExecTurn(
+            string exe,
+            string model,
+            string systemPrompt,
+            List<object> geminiContents,
+            List<object> geminiTools,
+            AiWorkload workload,
+            string sandboxDir,
+            int timeoutMs,
+            CancellationToken cancel,
+            out string usedModel,
+            out long elapsedMs,
+            out string errorDetail)
+        {
+            usedModel = "codex_cli:" + model;
+            elapsedMs = 0;
+            errorDetail = string.Empty;
 
             string schemaJson = SchemaTranslator.BuildCliActionEnvelopeJsonSchema(geminiTools);
             string latestImgB64;
@@ -1749,20 +5053,32 @@ namespace DeskDiveTray
                 {
                     TrayLogger.Log(string.Format(
                         CultureInfo.InvariantCulture,
-                        "CLI_BRIDGE_OK bridge=codex_cli model={0} ms={1}",
+                        "CLI_BRIDGE_OK bridge=codex_cli mode=exec model={0} ms={1}",
                         model,
                         elapsedMs));
                     return canonical;
                 }
 
-                string safeErr = SecurityPolicy.ScrubSecretsForLog(FirstLineOrTrim(run.StdErr, 200));
+                // RC-11 + C5: classify fatal errors ONLY from stderr and structured JSONL error events (NEVER raw assistant stdout prose!)
+                string jsonlErrs = ExtractCodexJsonlErrorEventsOnly(run.StdOut);
+                string structuredErrSource = ((run.StdErr ?? string.Empty) + "\n" + jsonlErrs).Trim();
+                string bestErrLine = ExtractBestFatalOrErrorLine(structuredErrSource, 220);
+                string safeErr = SecurityPolicy.ScrubSecretsForLog(bestErrLine);
                 if (string.IsNullOrEmpty(safeErr))
                 {
                     safeErr = SecurityPolicy.ScrubSecretsForLog(FirstLineOrTrim(run.StdOut, 200));
                 }
                 errorDetail = "codex_cli_exit_" + run.ExitCode.ToString(CultureInfo.InvariantCulture) +
                     (string.IsNullOrEmpty(safeErr) ? string.Empty : (": " + safeErr));
-                TrayLogger.Log("CLI_BRIDGE_ERR bridge=codex_cli " + errorDetail);
+                TrayLogger.Log("CLI_BRIDGE_ERR bridge=codex_cli mode=exec " + errorDetail);
+
+                string fatalCode;
+                string fatalNotice;
+                int fatalCooldown;
+                if (!string.IsNullOrEmpty(ClassifyCliFatalError(structuredErrSource, out fatalCode, out fatalNotice, out fatalCooldown)))
+                {
+                    TripBridgeCircuitBreaker(BridgeCodex, structuredErrSource);
+                }
                 return null;
             }
             catch (Exception ex)
@@ -1775,6 +5091,69 @@ namespace DeskDiveTray
                 SafeDeleteFile(schemaPath);
                 SafeDeleteFile(imagePath);
             }
+        }
+
+        private static string ExtractCodexJsonlErrorEventsOnly(string stdout)
+        {
+            if (string.IsNullOrWhiteSpace(stdout)) return string.Empty;
+            var sb = new StringBuilder(512);
+            string[] lines = stdout.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.Length == 0 || line[0] != '{') continue;
+                Dictionary<string, object> ev = SchemaTranslator.ParseJsonObject(line);
+                if (ev == null) continue;
+
+                string evType = ReadString(ev, "type").Trim().ToLowerInvariant();
+                bool isErrorEvent =
+                    evType == "error" ||
+                    evType == "turn.failed" ||
+                    evType == "response.failed" ||
+                    evType == "failed" ||
+                    ev.ContainsKey("error") ||
+                    ev.ContainsKey("codexErrorInfo");
+
+                if (!isErrorEvent) continue;
+
+                string msg = ReadString(ev, "message").Trim();
+                string errCode = ReadString(ev, "codexErrorInfo").Trim();
+                object errObj;
+                if (ev.TryGetValue("error", out errObj) && errObj != null)
+                {
+                    var errDict = errObj as Dictionary<string, object>;
+                    if (errDict != null)
+                    {
+                        string innerCode = ReadString(errDict, "codexErrorInfo").Trim();
+                        string innerMsg = ReadString(errDict, "message").Trim();
+                        if (!string.IsNullOrEmpty(innerCode)) errCode = innerCode;
+                        if (!string.IsNullOrEmpty(innerMsg)) msg = innerMsg;
+                    }
+                    else if (string.IsNullOrEmpty(msg))
+                    {
+                        msg = errObj.ToString();
+                    }
+                }
+
+                if (sb.Length > 0) sb.Append('\n');
+                if (!string.IsNullOrEmpty(errCode) && !string.IsNullOrEmpty(msg))
+                {
+                    sb.Append(errCode).Append(": ").Append(msg);
+                }
+                else if (!string.IsNullOrEmpty(msg))
+                {
+                    sb.Append(msg);
+                }
+                else if (!string.IsNullOrEmpty(errCode))
+                {
+                    sb.Append(errCode);
+                }
+                else
+                {
+                    sb.Append(FirstLineOrTrim(line, 240));
+                }
+            }
+            return sb.ToString();
         }
 
         private static string BuildClaudeStreamJsonMessage(string promptText, string imageBase64, string imageMimeType)
@@ -2261,10 +5640,7 @@ namespace DeskDiveTray
             res.StdErr = string.Empty;
 
             var sw = Stopwatch.StartNew();
-            Process proc = null;
-            IntPtr jobHandle = IntPtr.Zero;
-            bool attachedToJob = false;
-            int childPid = 0;
+            ZeroBomChildProcess proc = null;
             object killLock = new object();
             bool terminated = false;
             int cancelCallbackFired = 0;
@@ -2275,25 +5651,14 @@ namespace DeskDiveTray
                 {
                     if (terminated) return;
                     terminated = true;
-                }
-                bool alive = false;
-                try { alive = (proc != null && !proc.HasExited); } catch { alive = false; }
-                if (alive && !attachedToJob && childPid > 0)
-                {
-                    TryKillProcessTreeFallback(childPid);
-                }
-                try
-                {
-                    if (proc != null && !proc.HasExited)
+                    try
                     {
-                        proc.Kill();
+                        if (proc != null)
+                        {
+                            proc.Kill();
+                        }
                     }
-                }
-                catch { }
-                if (jobHandle != IntPtr.Zero)
-                {
-                    try { NativeMethods.CloseJobHandleSafe(jobHandle); } catch { }
-                    jobHandle = IntPtr.Zero;
+                    catch { }
                 }
             };
 
@@ -2341,37 +5706,14 @@ namespace DeskDiveTray
                     return res;
                 }
 
-                var psi = new ProcessStartInfo();
-                psi.FileName = launchFileName;
-                psi.Arguments = launchArguments;
-
-                if (!string.IsNullOrEmpty(workingDir) && Directory.Exists(workingDir))
+                string startErr;
+                proc = ZeroBomChildProcess.TryStart(launchFileName, launchArguments, workingDir, bridgeName, out startErr);
+                if (proc == null)
                 {
-                    psi.WorkingDirectory = workingDir;
-                }
-
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.RedirectStandardInput = true;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
-                psi.StandardOutputEncoding = Utf8NoBom;
-                psi.StandardErrorEncoding = Utf8NoBom;
-
-                StripSkydiveSecretsFromCliEnv(psi, bridgeName);
-
-                proc = new Process();
-                proc.StartInfo = psi;
-                if (!proc.Start())
-                {
-                    res.LaunchError = "process_start_returned_false";
+                    res.LaunchError = string.IsNullOrEmpty(startErr) ? "process_start_returned_false" : startErr;
                     return res;
                 }
                 res.Started = true;
-                try { childPid = proc.Id; } catch { childPid = 0; }
-
-                // Attach child to Win32 KILL_ON_JOB_CLOSE Job Object so parent exit/cancel atomically kills the entire process tree.
-                attachedToJob = NativeMethods.TryAttachProcessToKillOnCloseJob(proc, out jobHandle) && jobHandle != IntPtr.Zero;
 
                 var outSb = new StringBuilder(4096);
                 var errSb = new StringBuilder(1024);
@@ -2383,7 +5725,7 @@ namespace DeskDiveTray
 
                 Thread outThread = new Thread(delegate()
                 {
-                    try { ReadStreamBounded(outReader, outSb, MaxStdoutChars); }
+                    try { if (outReader != null) ReadStreamBounded(outReader, outSb, MaxStdoutChars); }
                     catch { }
                     finally { try { outDone.Set(); } catch { } }
                 });
@@ -2393,7 +5735,7 @@ namespace DeskDiveTray
 
                 Thread errThread = new Thread(delegate()
                 {
-                    try { ReadStreamBounded(errReader, errSb, MaxStderrChars); }
+                    try { if (errReader != null) ReadStreamBounded(errReader, errSb, MaxStderrChars); }
                     catch { }
                     finally { try { errDone.Set(); } catch { } }
                 });
@@ -2424,16 +5766,16 @@ namespace DeskDiveTray
 
                 try
                 {
-                    // Stream UTF-8 NO BOM payload directly over stdin BaseStream and close stdin cleanly!
+                    // Stream UTF-8 NO BOM payload directly over raw Win32 pipe and close stdin cleanly!
                     try
                     {
-                        Stream stdinStream = proc.StandardInput.BaseStream;
-                        if (stdinBytes != null && stdinBytes.Length > 0)
+                        Stream stdinStream = proc.StandardInputStream;
+                        if (stdinStream != null && stdinBytes != null && stdinBytes.Length > 0)
                         {
                             stdinStream.Write(stdinBytes, 0, stdinBytes.Length);
                             stdinStream.Flush();
                         }
-                        stdinStream.Close();
+                        proc.CloseStandardInput();
                     }
                     catch { }
 
@@ -2511,9 +5853,13 @@ namespace DeskDiveTray
                 sw.Stop();
                 res.ElapsedMs = sw.ElapsedMilliseconds;
                 killProcessAndJob();
-                if (proc != null)
+                lock (killLock)
                 {
-                    try { proc.Dispose(); } catch { }
+                    if (proc != null)
+                    {
+                        try { proc.Dispose(); } catch { }
+                        proc = null;
+                    }
                 }
             }
         }
@@ -2576,59 +5922,6 @@ namespace DeskDiveTray
             }
         }
 
-        private static void StripSkydiveSecretsFromCliEnv(ProcessStartInfo psi, string bridgeName)
-        {
-            if (psi == null) return;
-            try
-            {
-                string[] alwaysRemove = new string[]
-                {
-                    "GEMINI_API_KEY",
-                    "GEMINI_API_KEYS",
-                    "OPENROUTER_API_KEY",
-                    "DEEPSEEK_API_KEY",
-                    "AWS_SECRET_ACCESS_KEY",
-                    "AWS_SESSION_TOKEN",
-                    "GITHUB_TOKEN",
-                    "GH_TOKEN"
-                };
-
-                for (int i = 0; i < alwaysRemove.Length; i++)
-                {
-                    RemoveEnvIgnoreCase(psi, alwaysRemove[i]);
-                }
-
-                // Isolate provider API keys so Claude CLI uses its official subscription auth and Codex CLI never sees Anthropic keys
-                if (string.Equals(bridgeName, BridgeClaude, StringComparison.OrdinalIgnoreCase))
-                {
-                    RemoveEnvIgnoreCase(psi, "OPENAI_API_KEY");
-                    RemoveEnvIgnoreCase(psi, "ANTHROPIC_API_KEY");
-                }
-                else if (string.Equals(bridgeName, BridgeCodex, StringComparison.OrdinalIgnoreCase))
-                {
-                    RemoveEnvIgnoreCase(psi, "ANTHROPIC_API_KEY");
-                }
-            }
-            catch { }
-        }
-
-        private static void RemoveEnvIgnoreCase(ProcessStartInfo psi, string targetKey)
-        {
-            var keysToRemove = new List<string>(2);
-            foreach (DictionaryEntry de in psi.EnvironmentVariables)
-            {
-                string k = de.Key as string;
-                if (!string.IsNullOrEmpty(k) && string.Equals(k, targetKey, StringComparison.OrdinalIgnoreCase))
-                {
-                    keysToRemove.Add(k);
-                }
-            }
-            for (int i = 0; i < keysToRemove.Count; i++)
-            {
-                try { psi.EnvironmentVariables.Remove(keysToRemove[i]); } catch { }
-            }
-        }
-
         private static string EnsureIsolatedSandboxDir()
         {
             try
@@ -2640,14 +5933,14 @@ namespace DeskDiveTray
                 }
 
                 string deskDiveDir = Path.Combine(baseDir, "DeskDive");
-                if (SecurityPolicy.IsReparsePointPath(deskDiveDir)) return string.Empty;
+                if (SecurityPolicy.HasReparsePointInHierarchy(deskDiveDir)) return string.Empty;
                 if (!Directory.Exists(deskDiveDir))
                 {
                     Directory.CreateDirectory(deskDiveDir);
                 }
 
                 string sandboxDir = Path.Combine(deskDiveDir, "cli_sandbox");
-                if (SecurityPolicy.IsReparsePointPath(sandboxDir)) return string.Empty;
+                if (SecurityPolicy.HasReparsePointInHierarchy(sandboxDir)) return string.Empty;
 
                 DirectorySecurity sec = BuildCurrentUserDirectorySecurity();
                 if (!Directory.Exists(sandboxDir))
@@ -2666,12 +5959,58 @@ namespace DeskDiveTray
                     try { Directory.SetAccessControl(sandboxDir, sec); } catch { }
                 }
 
-                return SecurityPolicy.IsReparsePointPath(sandboxDir) ? string.Empty : sandboxDir;
+                if (SecurityPolicy.HasReparsePointInHierarchy(sandboxDir)) return string.Empty;
+                SweepStaleSandboxTempFiles(sandboxDir, false);
+                return sandboxDir;
             }
             catch
             {
                 return string.Empty;
             }
+        }
+
+        private static void SweepStaleSandboxTempFiles(string sandboxDir, bool force)
+        {
+            if (string.IsNullOrEmpty(sandboxDir)) return;
+
+            ulong nowTick = NativeMethods.GetTickCount64();
+            lock (SandboxSweepLock)
+            {
+                if (!force && _lastSandboxSweepTick > 0UL && nowTick >= _lastSandboxSweepTick &&
+                    (nowTick - _lastSandboxSweepTick) < SandboxSweepThrottleMs)
+                {
+                    return;
+                }
+                _lastSandboxSweepTick = nowTick;
+            }
+
+            try
+            {
+                if (!Directory.Exists(sandboxDir) || SecurityPolicy.HasReparsePointInHierarchy(sandboxDir)) return;
+                DateTime cutoffUtc = DateTime.UtcNow.AddMinutes(-SandboxStaleTempAgeMinutes);
+                string[] patterns = new string[] { "shot_*.*", "schema_*.json" };
+                for (int p = 0; p < patterns.Length; p++)
+                {
+                    string[] files;
+                    try { files = Directory.GetFiles(sandboxDir, patterns[p]); }
+                    catch { continue; }
+                    for (int i = 0; i < files.Length; i++)
+                    {
+                        string f = files[i];
+                        try
+                        {
+                            if (SecurityPolicy.IsReparsePointPath(f)) continue;
+                            DateTime mtime = File.GetLastWriteTimeUtc(f);
+                            if (mtime <= cutoffUtc)
+                            {
+                                SafeDeleteFile(f);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
         }
 
         private static DirectorySecurity BuildCurrentUserDirectorySecurity()
@@ -2708,17 +6047,34 @@ namespace DeskDiveTray
             }
         }
 
-        private static void SafeDeleteFile(string path)
+        private static bool SafeDeleteFile(string path)
         {
-            if (string.IsNullOrEmpty(path)) return;
+            if (string.IsNullOrEmpty(path)) return true;
             try
             {
-                if (File.Exists(path))
+                if (!File.Exists(path)) return true;
+                if (SecurityPolicy.IsReparsePointPath(path)) return false;
+                File.Delete(path);
+                return !File.Exists(path);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void SafeDeleteFileWithRetry(string path, int maxAttempts, int delayMs)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            int attempts = maxAttempts > 0 ? maxAttempts : 1;
+            for (int i = 0; i < attempts; i++)
+            {
+                if (SafeDeleteFile(path)) return;
+                if (i + 1 < attempts && delayMs > 0)
                 {
-                    File.Delete(path);
+                    try { Thread.Sleep(delayMs); } catch { }
                 }
             }
-            catch { }
         }
 
         private static string FindOnPath(string fileName)

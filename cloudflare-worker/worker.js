@@ -9,15 +9,15 @@ const WORKER_ORIGIN = "https://skydive-releases.seryak-license-control.workers.d
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
 const RELEASE = Object.freeze({
-  version: "12.0.0",
-  tag: "v12.0.0",
-  publishedAt: "2026-12-27T20:47:29Z",
-  releaseNotesRu: "Skydive v12.0.0: пакетное выполнение действий в 1 ход с 15-мс визуальной ROI-проверкой без лишней 3–6-секундной паузы ради done, анализ экрана screen_check и защита от случайного клика по красной кнопке Stop, автофокус и 25-мс наведение в Electron/Chromium, 60–66 с диктовка без обрывов на всех 4 уровнях, удержание режима диктовки, встроенная проверка скриншотов в буфере и авто-ротация тёплого контекста Claude.",
-  releaseNotesEn: "Skydive v12.0.0: multi-action batching with 15ms global+ROI visual optimistic done verification, pre-act screen_check and Stop-button safety, Electron/Chromium focus-before-click + 25ms hover settle, 66s uncut 4-layer dictation with semantic hold and WAV pinning, safe clipboard screenshot info, and warm Claude context-bloat auto-rotation.",
+  version: "13.0.0",
+  tag: "v13.0.0",
+  publishedAt: "2026-12-28T01:02:18Z",
+  releaseNotesRu: "Skydive v13.0.0: постоянный тёплый мост OpenAI Codex CLI (codex app-server JSON-RPC 2.0, gpt-6.2-astra, ~2.7 с повторный ход, UTF-8 без BOM и Job Object), дисковый предохранитель Circuit Breaker для подписок Claude/Codex с 0 мс автопереходом на Gemini 3 Flash REST, честная индикация активной модели, диктовка и правки в чат без обрыва задачи, защита скриншота в буфере обмена, визуальная проверка вставки и ввода, стабильный потоковый ASR и расширенная очистка секретов в логах.",
+  releaseNotesEn: "Skydive v13.0.0: persistent warm OpenAI Codex CLI app-server bridge (JSON-RPC 2.0, gpt-6.2-astra, 2.7s warm turns, zero-BOM UTF-8 Win32 pipe + Job Object), disk-persisted CLI circuit-breaker with 0ms failover to Gemini 3 Flash REST, truthful active-brain badges, non-destructive live dictation steering into chat inputs, pre-loaded clipboard screenshot preservation, input-focus and paste/type visual verification, stall-free streaming ASR, and enhanced log secret scrubbing.",
   assets: Object.freeze({
     "DeskDiveTray.exe": Object.freeze({
-      sha256: "be0cfc0af127036f9616372400c8550c8fa03ebb7d375a507a15af6a7eb8cbb9",
-      sizeBytes: Number("1522688") || 0,
+      sha256: "726901bf68ed3f7d0159fd47d80d161f4d8080e9ffd34f4f0708d53d86f5d9e2",
+      sizeBytes: Number("1722880") || 0,
       contentType: "application/vnd.microsoft.portable-executable",
     }),
     "DeskDiveTray.exe.config": Object.freeze({
@@ -25,13 +25,13 @@ const RELEASE = Object.freeze({
       sizeBytes: Number("372") || 0,
       contentType: "application/xml; charset=utf-8",
     }),
-    "Skydive-v12.0.0-win-x64.zip": Object.freeze({
-      sha256: "0f2165e42122bbec98ecd6e6239d3473bba135431bee244006c32df12f85d10b",
-      sizeBytes: Number("591364") || 0,
+    "Skydive-v13.0.0-win-x64.zip": Object.freeze({
+      sha256: "90494153e90b281d3b86b32099fe422bcc167b8c5a876095d4f55ebbc7242913",
+      sizeBytes: Number("661431") || 0,
       contentType: "application/zip",
     }),
     "SHA256SUMS.txt": Object.freeze({
-      sha256: "bced2413b9510d45c3321cd065313ba6b30de2909c3fd3b09e259a3cc5c74429",
+      sha256: "7776fb8bed7d12102e830676f2d00d91946ffc32ac612aaacbe3389d409389d3",
       sizeBytes: Number("267") || 0,
       contentType: "text/plain; charset=utf-8",
     }),
@@ -42,7 +42,7 @@ function isReleaseStamped() {
   if (!RELEASE.publishedAt || RELEASE.publishedAt.includes("__")) return false;
   const exe = RELEASE.assets["DeskDiveTray.exe"];
   const cfg = RELEASE.assets["DeskDiveTray.exe.config"];
-  const zip = RELEASE.assets["Skydive-v12.0.0-win-x64.zip"];
+  const zip = RELEASE.assets["Skydive-v13.0.0-win-x64.zip"];
   return (
     SHA256_RE.test(exe.sha256) &&
     exe.sizeBytes > 0 &&
@@ -76,7 +76,7 @@ function workerMirrorUrl(fileName) {
 function buildManifest() {
   const exe = RELEASE.assets["DeskDiveTray.exe"];
   const cfg = RELEASE.assets["DeskDiveTray.exe.config"];
-  const zip = RELEASE.assets["Skydive-v12.0.0-win-x64.zip"];
+  const zip = RELEASE.assets["Skydive-v13.0.0-win-x64.zip"];
 
   return {
     schema_version: 1,
@@ -91,7 +91,7 @@ function buildManifest() {
     exe_size_bytes: exe.sizeBytes,
     config_download_url: workerMirrorUrl("DeskDiveTray.exe.config"),
     config_sha256: cfg.sha256,
-    zip_download_url: workerDownloadUrl("Skydive-v12.0.0-win-x64.zip"),
+    zip_download_url: workerDownloadUrl("Skydive-v13.0.0-win-x64.zip"),
     zip_sha256: zip.sha256,
     zip_size_bytes: zip.sizeBytes,
     files: [
@@ -114,12 +114,12 @@ function buildManifest() {
         ],
       },
       {
-        name: "Skydive-v12.0.0-win-x64.zip",
+        name: "Skydive-v13.0.0-win-x64.zip",
         size: zip.sizeBytes,
         sha256: zip.sha256,
         urls: [
-          workerDownloadUrl("Skydive-v12.0.0-win-x64.zip"),
-          githubAssetUrl("Skydive-v12.0.0-win-x64.zip"),
+          workerDownloadUrl("Skydive-v13.0.0-win-x64.zip"),
+          githubAssetUrl("Skydive-v13.0.0-win-x64.zip"),
         ],
       },
     ],
@@ -143,11 +143,11 @@ function escapeHtml(value) {
 }
 
 function renderLandingHtml() {
-  const zip = RELEASE.assets["Skydive-v12.0.0-win-x64.zip"];
+  const zip = RELEASE.assets["Skydive-v13.0.0-win-x64.zip"];
   const exe = RELEASE.assets["DeskDiveTray.exe"];
   const repoUrl = `https://github.com/${GITHUB_REPO}`;
   const releaseUrl = `${repoUrl}/releases/tag/${RELEASE.tag}`;
-  const zipHref = workerDownloadUrl("Skydive-v12.0.0-win-x64.zip");
+  const zipHref = workerDownloadUrl("Skydive-v13.0.0-win-x64.zip");
   const exeHref = workerMirrorUrl("DeskDiveTray.exe");
 
   return `<!DOCTYPE html>
@@ -738,7 +738,7 @@ export default {
         const upstream = await fetch(githubAssetUrl(fileName), {
           method: request.method,
           redirect: "follow",
-          headers: { "User-Agent": "Skydive-Release-Mirror/12.0.0" },
+          headers: { "User-Agent": "Skydive-Release-Mirror/13.0.0" },
           cf: { cacheTtl: 600, cacheEverything: true },
         });
         if (!upstream.ok) {

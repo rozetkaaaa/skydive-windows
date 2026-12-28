@@ -32,7 +32,7 @@ namespace DeskDiveTray
         public const int MinDialogTimeoutSec = 10;
         public const int MaxDialogTimeoutSec = 60;
 
-        public const int CurrentSettingsVersion = 9;
+        public const int CurrentSettingsVersion = 10;
         public const string LocalAsrAuto = "auto";
         public const string LocalAsrVadOnly = "vad_only";
         public const string LocalAsrCloudOnly = "cloud_only";
@@ -71,7 +71,7 @@ namespace DeskDiveTray
         public int DialogTimeoutSec = DefaultDialogTimeoutSec;
         public bool EnableLiveStreaming = true;
         public bool EnableScreenOverlay = true;
-        public bool EnableLiveBrainWs = true;
+        public bool EnableLiveBrainWs = false;
 
         // Skydive v11 multi-provider, CLI bridge, and auto-updater preferences (ZERO secrets in JSON!)
         public string ActiveProviderStrategy = StrategyAuto;
@@ -82,6 +82,8 @@ namespace DeskDiveTray
         public string GitHubRepoSlug = DefaultGitHubRepoSlug;
         public string PreferredSmartModel = string.Empty;
         public string PreferredFastModel = string.Empty;
+        public string PreferredClaudeCliModel = string.Empty;
+        public string PreferredCodexCliModel = string.Empty;
 
         public UserSettings()
         {
@@ -108,7 +110,7 @@ namespace DeskDiveTray
             DialogTimeoutSec = DefaultDialogTimeoutSec;
             EnableLiveStreaming = true;
             EnableScreenOverlay = true;
-            EnableLiveBrainWs = true;
+            EnableLiveBrainWs = false;
             ActiveProviderStrategy = StrategyAuto;
             EnableClaudeCliBridge = true;
             EnableCodexCliBridge = true;
@@ -117,6 +119,8 @@ namespace DeskDiveTray
             GitHubRepoSlug = DefaultGitHubRepoSlug;
             PreferredSmartModel = string.Empty;
             PreferredFastModel = string.Empty;
+            PreferredClaudeCliModel = string.Empty;
+            PreferredCodexCliModel = string.Empty;
         }
 
         public static string SettingsFilePath
@@ -261,6 +265,19 @@ namespace DeskDiveTray
                 settings.GitHubRepoSlug = ReadString(dict, "GitHubRepoSlug", settings.GitHubRepoSlug);
                 settings.PreferredSmartModel = ReadString(dict, "PreferredSmartModel", settings.PreferredSmartModel);
                 settings.PreferredFastModel = ReadString(dict, "PreferredFastModel", settings.PreferredFastModel);
+                settings.PreferredClaudeCliModel = ReadString(dict, "PreferredClaudeCliModel", settings.PreferredClaudeCliModel);
+                settings.PreferredCodexCliModel = ReadString(dict, "PreferredCodexCliModel", settings.PreferredCodexCliModel);
+
+                // Non-destructive S2-4 backfill from legacy PreferredSmartModel when bridge-specific fields are empty
+                string backfillSmart = NormalizeModelPreference(settings.PreferredSmartModel);
+                if (string.IsNullOrEmpty(settings.PreferredClaudeCliModel) && IsClaudeCliModelName(backfillSmart))
+                {
+                    settings.PreferredClaudeCliModel = backfillSmart;
+                }
+                if (string.IsNullOrEmpty(settings.PreferredCodexCliModel) && IsCodexCliModelName(backfillSmart))
+                {
+                    settings.PreferredCodexCliModel = backfillSmart;
+                }
 
                 if (loadedVersion < 8)
                 {
@@ -279,10 +296,22 @@ namespace DeskDiveTray
                     settings.OnboardingSeen = false;
                 }
 
+                if (loadedVersion < 9)
+                {
+                    // One-time migration from legacy (< 9) dialog timeout to v9 default 30s while preserving v9+ customizations
+                    settings.DialogTimeoutSec = DefaultDialogTimeoutSec;
+                }
+
+                if (loadedVersion < 10)
+                {
+                    // One-time migration from legacy (< 10) settings: disable opt-in Live Brain WS
+                    // so default Gemini routing uses reliable gemini-3-flash-preview REST (RC-2).
+                    // Explicit user toggles saved at SettingsVersion >= 10 are preserved.
+                    settings.EnableLiveBrainWs = false;
+                }
+
                 if (loadedVersion < CurrentSettingsVersion)
                 {
-                    // Upgrade legacy (< 9) dialog timeout to v9 default 30s while preserving v8 customizations
-                    settings.DialogTimeoutSec = DefaultDialogTimeoutSec;
                     settings.SettingsVersion = CurrentSettingsVersion;
                     settings.NeedsMigrationSave = true;
                     migrated = true;
@@ -307,7 +336,8 @@ namespace DeskDiveTray
                     " to=" + CurrentSettingsVersion +
                     " ExcludeFromCapture=" + settings.ExcludeFromCapture +
                     " Mode=" + settings.ListeningMode +
-                    " DialogTimeoutSec=" + settings.DialogTimeoutSec);
+                    " DialogTimeoutSec=" + settings.DialogTimeoutSec +
+                    " EnableLiveBrainWs=" + settings.EnableLiveBrainWs);
             }
 
             return settings;
@@ -517,6 +547,8 @@ namespace DeskDiveTray
             GitHubRepoSlug = NormalizeRepoSlug(GitHubRepoSlug);
             PreferredSmartModel = NormalizeModelPreference(PreferredSmartModel);
             PreferredFastModel = NormalizeModelPreference(PreferredFastModel);
+            PreferredClaudeCliModel = NormalizeModelPreference(PreferredClaudeCliModel);
+            PreferredCodexCliModel = NormalizeModelPreference(PreferredCodexCliModel);
         }
 
         public ModelTier GetModelTierEnum()
@@ -613,6 +645,28 @@ namespace DeskDiveTray
             return s;
         }
 
+        private static bool IsClaudeCliModelName(string model)
+        {
+            if (string.IsNullOrWhiteSpace(model)) return false;
+            string m = model.Trim().ToLowerInvariant();
+            return m.StartsWith("claude-", StringComparison.Ordinal) ||
+                   string.Equals(m, "sonnet", StringComparison.Ordinal) ||
+                   string.Equals(m, "haiku", StringComparison.Ordinal) ||
+                   string.Equals(m, "opus", StringComparison.Ordinal);
+        }
+
+        private static bool IsCodexCliModelName(string model)
+        {
+            if (string.IsNullOrWhiteSpace(model)) return false;
+            string m = model.Trim().ToLowerInvariant();
+            return m.StartsWith("gpt-", StringComparison.Ordinal) ||
+                   m.StartsWith("o1", StringComparison.Ordinal) ||
+                   m.StartsWith("o3", StringComparison.Ordinal) ||
+                   m.StartsWith("o4", StringComparison.Ordinal) ||
+                   m.IndexOf("codex", StringComparison.Ordinal) >= 0 ||
+                   m.IndexOf("astra", StringComparison.Ordinal) >= 0;
+        }
+
         private static bool ContainsWhitespaceOrControl(string s)
         {
             for (int i = 0; i < s.Length; i++)
@@ -707,6 +761,8 @@ namespace DeskDiveTray
             AppendJsonStringField(sb, "GitHubRepoSlug", GitHubRepoSlug, false);
             AppendJsonStringField(sb, "PreferredSmartModel", PreferredSmartModel, false);
             AppendJsonStringField(sb, "PreferredFastModel", PreferredFastModel, false);
+            AppendJsonStringField(sb, "PreferredClaudeCliModel", PreferredClaudeCliModel, false);
+            AppendJsonStringField(sb, "PreferredCodexCliModel", PreferredCodexCliModel, false);
             sb.Append('}');
             return sb.ToString();
         }

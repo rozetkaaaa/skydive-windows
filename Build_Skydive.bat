@@ -38,7 +38,7 @@ if exist "%OUT_NEW%" del /f /q "%OUT_NEW%" >nul 2>&1
 if exist "%OUT_PDB_NEW%" del /f /q "%OUT_PDB_NEW%" >nul 2>&1
 if exist "%ROOT%\DeskDiveTray.pdb.pdb" del /f /q "%ROOT%\DeskDiveTray.pdb.pdb" >nul 2>&1
 
-echo [BUILD] Compiling Skydive v12 (x64, C# 5.0, /warn:4 /warnaserror+) to %OUT_NEW% ...
+echo [BUILD] Compiling Skydive v13.0.0 (x64, C# 5.0, /warn:4 /warnaserror+) to %OUT_NEW% ...
 "%CSC%" /nologo /platform:x64 /target:winexe /optimize+ /debug:pdbonly /utf8output /warn:4 /warnaserror+ ^
     /win32manifest:"%MANIFEST%" ^
     /out:"%OUT_NEW%" ^
