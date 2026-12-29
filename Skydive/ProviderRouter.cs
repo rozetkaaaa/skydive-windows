@@ -90,6 +90,420 @@ namespace DeskDiveTray
                    isContinuationOrRecoveryTurn;
         }
 
+        private static readonly string[] SimpleCommandLeadingFillers = new string[]
+        {
+            "можешь пожалуйста",
+            "скажи пожалуйста",
+            "сделай пожалуйста",
+            "будь добра",
+            "будь добр",
+            "прямо сейчас",
+            "окей давай",
+            "окей теперь",
+            "хорошо теперь",
+            "ладно теперь",
+            "давай теперь",
+            "давай сейчас",
+            "а теперь",
+            "и теперь",
+            "ну давай",
+            "ну ладно",
+            "ну хорошо",
+            "ну теперь",
+            "так смотри",
+            "так давай",
+            "пожалуйста",
+            "быстренько",
+            "слушай",
+            "смотри",
+            "хорошо",
+            "можешь",
+            "попробуй",
+            "короче",
+            "значит",
+            "вообще",
+            "кстати",
+            "просто",
+            "быстро",
+            "срочно",
+            "привет",
+            "теперь",
+            "сейчас",
+            "please",
+            "ладно",
+            "давай",
+            "окей",
+            "okay",
+            "плиз",
+            "алло",
+            "пока",
+            "так",
+            "ага",
+            "угу",
+            "hey",
+            "все",
+            "еще",
+            "ок",
+            "ok",
+            "ну",
+            "эй",
+            "hi"
+        };
+
+        private static readonly string[] SimpleCommandTrailingFillers = new string[]
+        {
+            "прямо сейчас",
+            "пожалуйста",
+            "быстренько",
+            "сейчас",
+            "теперь",
+            "быстро",
+            "please",
+            "давай",
+            "окей",
+            "okay",
+            "плиз",
+            "ок",
+            "ok"
+        };
+
+        private static readonly string[] SimpleCommandBlockedTokens = new string[]
+        {
+            "напиши", "написать", "отправь", "отправить", "отсылай", "допиши",
+            "передай", "ответь", "промпт",
+            "агент", "очеред", "сообщен",
+            "скрин", "прикрепи", "вставь", "скопируй", "удали",
+            "редактир", "исправь", "почини", "проверь", "посмотри", "прочитай",
+            "найди", "поищи", "загугли", "введи", "напечатай", "нажми", "кликни",
+            "выдели", "переведи", "объясни", "создай", "перезапусти",
+            "деплой", "коммит", "ошибк",
+            "отмени", "отмена", "прерви", "прекрати", "останови", "стоп",
+            "почему", "зачем", "сколько", "какой", "какая", "какие",
+            "screenshot", "attach"
+        };
+
+        private static readonly string[] SimpleCommandBlockedExactWords = new string[]
+        {
+            "не", "нет", "без", "что", "кто", "где", "как", "когда", "ли",
+            "потом", "затем", "после", "чтобы", "и", "dont", "don't", "then", "and",
+            "чат", "чате", "чата", "чаты", "чату", "чатом",
+            "настрой", "настроить", "код", "кода", "коде", "коду", "баг", "баги", "бага",
+            "лог", "логи", "логов", "файл", "файла", "файле",
+            "send", "write", "type", "prompt", "prompts", "chat", "chats",
+            "agent", "agents", "queue", "queued", "edit", "delete", "click",
+            "check", "read", "search", "fix", "stop", "cancel", "why", "what", "how", "where"
+        };
+
+        private static readonly string[] SimpleNavAppPrefixes = new string[]
+        {
+            "переключиться на ",
+            "переключиться в ",
+            "переключись на ",
+            "переключись в ",
+            "переключи на ",
+            "переключи в ",
+            "вернуться на ",
+            "вернуться в ",
+            "вернись на ",
+            "вернись в ",
+            "перейти на ",
+            "перейти в ",
+            "перейди на ",
+            "перейди в ",
+            "перейди к ",
+            "покажи окно ",
+            "активируй ",
+            "фокус на ",
+            "открыть ",
+            "открой ",
+            "зайти на ",
+            "зайти в ",
+            "зайди на ",
+            "зайди в ",
+            "выведи ",
+            "switch to ",
+            "go to ",
+            "focus ",
+            "open ",
+            "launch ",
+            "show "
+        };
+
+        private static readonly string[] SimpleLaunchBlockedTargets = new string[]
+        {
+            "скрипт", "тест", "сборк", "билд", "сервер", "команд", "поиск",
+            "процесс", "проект", "задач", "script", "test", "build", "server"
+        };
+
+        private static readonly string[] SimpleExactSystemCommands = new string[]
+        {
+            "сверни", "сверни окно", "сверни все", "сверни все окна",
+            "свернуть", "свернуть окно", "свернуть все", "свернуть все окна",
+            "разверни", "разверни окно", "разверни на весь экран", "развернуть",
+            "закрой окно", "закрой текущее окно", "закрой вкладку", "закрой эту вкладку",
+            "рабочий стол", "покажи рабочий стол", "на рабочий стол", "show desktop",
+            "альт таб", "alt tab", "предыдущее окно", "следующее окно",
+            "minimize", "minimize all", "maximize", "close window", "close tab",
+            "новая вкладка", "открой новую вкладку", "следующая вкладка", "предыдущая вкладка",
+            "первая вкладка", "вторая вкладка", "третья вкладка",
+            "первую вкладку", "вторую вкладку", "третью вкладку",
+            "громче", "погромче", "сделай громче", "прибавь звук", "прибавь громкость",
+            "увеличь громкость", "звук громче", "громкость выше", "volume up", "louder",
+            "тише", "потише", "сделай тише", "убавь звук", "убавь громкость",
+            "уменьши громкость", "звук тише", "громкость ниже", "volume down", "quieter",
+            "выключи звук", "без звука", "заглуши", "включи звук", "верни звук", "mute", "unmute",
+            "пауза", "на паузу", "поставь на паузу", "продолжи музыку", "включи музыку",
+            "следующий трек", "предыдущий трек", "next track", "previous track", "play", "pause",
+            "листай вниз", "листай вверх", "прокрути вниз", "прокрути вверх",
+            "скролл вниз", "скролл вверх", "вниз", "вверх", "в самый верх", "в самый низ",
+            "scroll down", "scroll up"
+        };
+
+        public static bool ShouldForceDeepWorkloadForCommand(
+            string command,
+            bool isComplexCommand,
+            bool hasActiveOrResumedMission,
+            bool hasUiQueueOrBusySignal,
+            bool isContinuationOrRecoveryTurn)
+        {
+            if (isComplexCommand || hasActiveOrResumedMission || isContinuationOrRecoveryTurn)
+            {
+                return true;
+            }
+
+            if (!hasUiQueueOrBusySignal)
+            {
+                return false;
+            }
+
+            // Do not let an unrelated background IDE ui_queue_busy signal hijack simple navigation/focus/system commands.
+            if (IsSimpleNavigationFocusOrSystemCommand(command))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool IsSimpleNavigationFocusOrSystemCommand(string command)
+        {
+            if (string.IsNullOrWhiteSpace(command))
+            {
+                return false;
+            }
+
+            if (command.IndexOf('?') >= 0)
+            {
+                return false;
+            }
+
+            string clean = NormalizeSimpleCommandForRouting(command);
+            if (string.IsNullOrEmpty(clean) || clean.Length > 80)
+            {
+                return false;
+            }
+
+            // Residual internal comma/semicolon after stripping leading/trailing discourse wrappers indicates compound intent.
+            if (clean.IndexOf(',') >= 0 || clean.IndexOf(';') >= 0)
+            {
+                return false;
+            }
+
+            string[] words = clean.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (words.Length == 0 || words.Length > 9)
+            {
+                return false;
+            }
+
+            for (int w = 0; w < words.Length; w++)
+            {
+                string token = words[w];
+                for (int b = 0; b < SimpleCommandBlockedExactWords.Length; b++)
+                {
+                    if (string.Equals(token, SimpleCommandBlockedExactWords[b], StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+                }
+                for (int b = 0; b < SimpleCommandBlockedTokens.Length; b++)
+                {
+                    string blocked = SimpleCommandBlockedTokens[b];
+                    if (token.StartsWith(blocked, StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            for (int i = 0; i < SimpleExactSystemCommands.Length; i++)
+            {
+                if (string.Equals(clean, SimpleExactSystemCommands[i], StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            for (int i = 0; i < SimpleNavAppPrefixes.Length; i++)
+            {
+                string prefix = SimpleNavAppPrefixes[i];
+                if (clean.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    string target = clean.Substring(prefix.Length).Trim();
+                    int targetWords = CountSpaceSeparatedWords(target);
+                    if (targetWords >= 1 && targetWords <= 4)
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+            }
+
+            if (clean.StartsWith("запусти ", StringComparison.Ordinal))
+            {
+                string target = clean.Substring("запусти ".Length).Trim();
+                int targetWords = CountSpaceSeparatedWords(target);
+                if (targetWords >= 1 && targetWords <= 3)
+                {
+                    for (int i = 0; i < SimpleLaunchBlockedTargets.Length; i++)
+                    {
+                        if (target.IndexOf(SimpleLaunchBlockedTargets[i], StringComparison.Ordinal) >= 0)
+                        {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                return false;
+            }
+
+            if (clean.StartsWith("сверни ", StringComparison.Ordinal) ||
+                clean.StartsWith("свернуть ", StringComparison.Ordinal))
+            {
+                int sp = clean.IndexOf(' ');
+                int targetWords = CountSpaceSeparatedWords(clean.Substring(sp + 1).Trim());
+                return targetWords >= 1 && targetWords <= 4;
+            }
+
+            if (clean.StartsWith("разверни ", StringComparison.Ordinal) ||
+                clean.StartsWith("развернуть ", StringComparison.Ordinal))
+            {
+                int sp = clean.IndexOf(' ');
+                int targetWords = CountSpaceSeparatedWords(clean.Substring(sp + 1).Trim());
+                return targetWords >= 1 && targetWords <= 6;
+            }
+
+            if (clean.StartsWith("закрой ", StringComparison.Ordinal) ||
+                clean.StartsWith("закрыть ", StringComparison.Ordinal))
+            {
+                int sp = clean.IndexOf(' ');
+                int targetWords = CountSpaceSeparatedWords(clean.Substring(sp + 1).Trim());
+                return targetWords >= 1 && targetWords <= 3;
+            }
+
+            return false;
+        }
+
+        private static string NormalizeSimpleCommandForRouting(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return string.Empty;
+            }
+
+            var sb = new StringBuilder(raw.Length);
+            bool prevSpace = false;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char ch = char.ToLowerInvariant(raw[i]);
+                if (ch == 'ё') ch = 'е';
+                if (ch == '\'' || ch == '\u2019' || ch == '`')
+                {
+                    continue;
+                }
+                if (char.IsWhiteSpace(ch))
+                {
+                    if (!prevSpace && sb.Length > 0)
+                    {
+                        sb.Append(' ');
+                        prevSpace = true;
+                    }
+                    continue;
+                }
+                sb.Append(ch);
+                prevSpace = false;
+            }
+
+            string s = sb.ToString().Trim(' ', '.', '!', '?', ':', ';', '\u2026', '-', '\u2014', '"', '\u00ab', '\u00bb');
+            if (s.Length == 0)
+            {
+                return string.Empty;
+            }
+
+            // Strip leading conversational fillers (e.g. "О'кей, зайди в AntiGravity теперь.")
+            bool stripped = true;
+            int guard = 0;
+            while (stripped && s.Length > 0 && guard < 12)
+            {
+                stripped = false;
+                guard++;
+                for (int i = 0; i < SimpleCommandLeadingFillers.Length; i++)
+                {
+                    string f = SimpleCommandLeadingFillers[i];
+                    if (!s.StartsWith(f, StringComparison.Ordinal)) continue;
+                    if (s.Length <= f.Length) continue;
+                    char boundary = s[f.Length];
+                    if (boundary == ' ' || boundary == ',' || boundary == ':' || boundary == '-' || boundary == '\u2014' || boundary == '!' || boundary == '.')
+                    {
+                        string rest = s.Substring(f.Length).TrimStart(' ', ',', ':', '-', '\u2014', '!', '.', '\u2026');
+                        if (rest.Length > 0)
+                        {
+                            s = rest;
+                            stripped = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Strip trailing soft fillers (e.g. "... теперь", "... пожалуйста", "... сейчас")
+            stripped = true;
+            guard = 0;
+            while (stripped && s.Length > 0 && guard < 8)
+            {
+                stripped = false;
+                guard++;
+                for (int i = 0; i < SimpleCommandTrailingFillers.Length; i++)
+                {
+                    string f = SimpleCommandTrailingFillers[i];
+                    if (s.Length <= f.Length) continue;
+                    if (!s.EndsWith(f, StringComparison.Ordinal)) continue;
+                    char boundary = s[s.Length - f.Length - 1];
+                    if (boundary == ' ' || boundary == ',' || boundary == ':' || boundary == '-' || boundary == '\u2014')
+                    {
+                        string rest = s.Substring(0, s.Length - f.Length).TrimEnd(' ', ',', ':', '-', '\u2014', '!', '.', '\u2026');
+                        if (rest.Length > 0)
+                        {
+                            s = rest;
+                            stripped = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            return s.Trim();
+        }
+
+        private static int CountSpaceSeparatedWords(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return 0;
+            }
+            string[] parts = text.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            return parts.Length;
+        }
+
         public static string SelectSmartModelForProvider(string provider, string tier, AiWorkload workload, string modelOverride)
         {
             if (!string.IsNullOrWhiteSpace(modelOverride))

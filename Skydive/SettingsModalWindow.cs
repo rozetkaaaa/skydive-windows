@@ -469,6 +469,8 @@ namespace DeskDiveTray
         private ComboBox _listeningModeCombo;
         private Slider _dialogTimeoutSlider;
         private TextBlock _dialogTimeoutValueText;
+        private CheckBox _windowsAutoStartCheck;
+        private bool _suppressAutoStartToggle;
 
         // Tab 4 (index 3): Profile & Personal Knowledge Base
         private PersonalKbDocument _kbCachedDoc;
@@ -495,6 +497,8 @@ namespace DeskDiveTray
         private ListView _kbListView;
         private TextBlock _kbCountBadgeText;
         private SettingsPillButton _kbDeleteSelectedBtn;
+        private TextBlock _skillsCountBadgeText;
+        private SettingsPillButton _clearSkillsBtn;
         private WaveInRecorder _kbDictationRecorder;
         private bool _kbDictationActive;
         private int _kbMicPausedFlag;
@@ -542,7 +546,7 @@ namespace DeskDiveTray
             _lastEditedCliBridge = string.Empty;
             _liveOpCts = new CancellationTokenSource();
 
-            Title = "Skydive v15.0.0 · Настройки и AI Hub";
+            Title = "Skydive v16.0.0 · Настройки и AI Hub";
             Width = WindowWidthDip;
             Height = WindowHeightDip;
             MinWidth = 860.0;
@@ -561,7 +565,7 @@ namespace DeskDiveTray
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.Grayscale);
             RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality);
 
-            AutomationProperties.SetName(this, "Skydive v15.0.0 · Настройки и AI Hub");
+            AutomationProperties.SetName(this, "Skydive v16.0.0 · Настройки и AI Hub");
 
             if (!_isQaSnapshotMode)
             {
@@ -894,6 +898,7 @@ namespace DeskDiveTray
                     true,
                     "База обновлена · Приложений: 1, плагинов: 1, контактов: 1, аккаунтов: 1 (в сейфе: 1), фактов: 1");
                 RenderKbListItems();
+                RefreshProceduralSkillsCountUi();
                 if (_kbListView != null && _kbListView.Items.Count > 3)
                 {
                     _kbListView.SelectedIndex = 3;
@@ -1175,7 +1180,7 @@ namespace DeskDiveTray
             var titleTextStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             titleTextStack.Children.Add(new TextBlock
             {
-                Text = "Skydive v15.0.0 · Настройки и AI Hub",
+                Text = "Skydive v16.0.0 · Настройки и AI Hub",
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 14.0,
                 FontWeight = FontWeights.SemiBold,
@@ -1997,7 +2002,7 @@ namespace DeskDiveTray
             stack.Children.Add(voiceCard);
 
             // Card 2: Screen Overlay & Live Streaming toggles
-            var screenCard = CreateSectionCard("Экранный оверлей и потоковый движок", 0);
+            var screenCard = CreateSectionCard("Экранный оверлей и потоковый движок", 12);
             var screenBody = (StackPanel)screenCard.Child;
 
             CheckBox enableOverlayCheck = CreateDarkCheckBox(
@@ -2040,6 +2045,36 @@ namespace DeskDiveTray
             screenBody.Children.Add(excludeFromCaptureCheck);
 
             stack.Children.Add(screenCard);
+
+            // Card 3: Independent Windows Auto-Start
+            var startupCard = CreateSectionCard("Система и независимый автозапуск", 0);
+            var startupBody = (StackPanel)startupCard.Child;
+
+            bool initialAutoStart = false;
+            if (!_isQaSnapshotMode)
+            {
+                try { initialAutoStart = ProcessDetacher.IsWindowsAutoStartEnabled(); } catch { initialAutoStart = false; }
+            }
+
+            _windowsAutoStartCheck = CreateDarkCheckBox(
+                "Автозапуск с Windows (независимо от AntiGravity/IDE)",
+                initialAutoStart);
+            _windowsAutoStartCheck.Margin = new Thickness(0, 2, 0, 6);
+            _windowsAutoStartCheck.Checked += delegate { OnWindowsAutoStartToggled(true); };
+            _windowsAutoStartCheck.Unchecked += delegate { OnWindowsAutoStartToggled(false); };
+            startupBody.Children.Add(_windowsAutoStartCheck);
+
+            startupBody.Children.Add(new TextBlock
+            {
+                Text = "Запускает Skydive отдельно от IDE и терминала при входе в Windows (HKCU\\...\\Run с флагом --detached).",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 11.0,
+                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(24, 0, 0, 0)
+            });
+
+            stack.Children.Add(startupCard);
 
             scroll.Content = stack;
             return scroll;
@@ -2369,11 +2404,91 @@ namespace DeskDiveTray
             listBody.Children.Add(filterToolbar);
 
             _kbListView = CreateDarkKbListView();
-            _kbListView.Height = 168.0;
+            _kbListView.Height = 134.0;
             listBody.Children.Add(_kbListView);
 
             listCard.Child = listBody;
             stack.Children.Add(listCard);
+
+            // Card 4: Выученные алгоритмы (ProceduralSkillMemory)
+            var skillsCard = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = StudioTokens.Brush(StudioTokens.ElevatedBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(12, 6, 12, 6),
+                Margin = new Thickness(0, 7, 0, 0)
+            };
+
+            var skillsRow = new Grid();
+            skillsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            skillsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            skillsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var skillsTitleStack = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            skillsTitleStack.Children.Add(new TextBlock
+            {
+                Text = "Выученные алгоритмы",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 12.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+
+            _skillsCountBadgeText = new TextBlock
+            {
+                Text = "0 алгоритмов",
+                FontFamily = StudioTokens.MonoFont,
+                FontSize = 12.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright)
+            };
+            var skillsCountPill = new Border
+            {
+                CornerRadius = new CornerRadius(5),
+                Background = StudioTokens.Brush(StudioTokens.EmeraldSurface),
+                BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(7, 1, 7, 1),
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = _skillsCountBadgeText
+            };
+            skillsTitleStack.Children.Add(skillsCountPill);
+            Grid.SetColumn(skillsTitleStack, 0);
+            skillsRow.Children.Add(skillsTitleStack);
+
+            var skillsHint = new TextBlock
+            {
+                Text = "Локальная память успешных многошаговых сценариев (без паролей)",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 12.0,
+                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(10, 0, 10, 0)
+            };
+            Grid.SetColumn(skillsHint, 1);
+            skillsRow.Children.Add(skillsHint);
+
+            _clearSkillsBtn = new SettingsPillButton("Очистить алгоритмы", false, true);
+            _clearSkillsBtn.MinHeight = 25.0;
+            _clearSkillsBtn.Padding = new Thickness(10, 3, 10, 3);
+            _clearSkillsBtn.ToolTip = "Удалить все сохранённые выученные алгоритмы";
+            _clearSkillsBtn.Clicked += OnClearProceduralSkillsClicked;
+            Grid.SetColumn(_clearSkillsBtn, 2);
+            skillsRow.Children.Add(_clearSkillsBtn);
+
+            skillsCard.Child = skillsRow;
+            stack.Children.Add(skillsCard);
+
+            RefreshProceduralSkillsCountUi();
 
             scroll.Content = stack;
             return scroll;
@@ -3745,6 +3860,109 @@ namespace DeskDiveTray
         {
             LoadKbDocumentSafe();
             RenderKbListItems();
+            RefreshProceduralSkillsCountUi();
+        }
+
+        private void OnWindowsAutoStartToggled(bool enable)
+        {
+            if (_isQaSnapshotMode || _suppressAutoStartToggle) return;
+
+            string err;
+            bool ok = false;
+            try
+            {
+                ok = ProcessDetacher.SetWindowsAutoStart(enable, null, out err);
+            }
+            catch (Exception ex)
+            {
+                err = SecurityPolicy.ScrubSecretsForLog(ex.Message);
+            }
+
+            if (ok)
+            {
+                SetFooterStatus(enable
+                    ? "Автозапуск с Windows включён (независимо от AntiGravity/IDE)."
+                    : "Автозапуск с Windows отключён.");
+            }
+            else
+            {
+                if (_windowsAutoStartCheck != null)
+                {
+                    _suppressAutoStartToggle = true;
+                    try { _windowsAutoStartCheck.IsChecked = !enable; }
+                    finally { _suppressAutoStartToggle = false; }
+                }
+                SetFooterStatus("Не удалось изменить автозапуск: " +
+                    (string.IsNullOrWhiteSpace(err) ? "ошибка реестра" : SecurityPolicy.ScrubSecretsForLog(err)));
+            }
+        }
+
+        private void RefreshProceduralSkillsCountUi()
+        {
+            int count = 0;
+            if (_isQaSnapshotMode)
+            {
+                count = 2;
+            }
+            else
+            {
+                try { count = ProceduralSkillMemory.GetCount(); } catch { count = 0; }
+            }
+
+            if (_skillsCountBadgeText != null)
+            {
+                _skillsCountBadgeText.Text = FormatSkillsCountRu(count);
+            }
+        }
+
+        private static string FormatSkillsCountRu(int count)
+        {
+            if (count <= 0) return "0 алгоритмов";
+            int mod100 = count % 100;
+            int mod10 = count % 10;
+            if (mod100 >= 11 && mod100 <= 14)
+            {
+                return count.ToString(CultureInfo.InvariantCulture) + " алгоритмов";
+            }
+            if (mod10 == 1)
+            {
+                return count.ToString(CultureInfo.InvariantCulture) + " алгоритм";
+            }
+            if (mod10 >= 2 && mod10 <= 4)
+            {
+                return count.ToString(CultureInfo.InvariantCulture) + " алгоритма";
+            }
+            return count.ToString(CultureInfo.InvariantCulture) + " алгоритмов";
+        }
+
+        private void OnClearProceduralSkillsClicked()
+        {
+            if (_isQaSnapshotMode) return;
+            DisarmKbWipeConfirm();
+
+            string err;
+            bool ok = false;
+            try
+            {
+                ok = ProceduralSkillMemory.WipeAll(out err);
+            }
+            catch (Exception ex)
+            {
+                err = SecurityPolicy.ScrubSecretsForLog(ex.Message);
+            }
+
+            RefreshProceduralSkillsCountUi();
+
+            if (ok)
+            {
+                ShowKbStatusBanner(true, "Выученные алгоритмы полностью очищены.");
+                SetFooterStatus("Память выученных алгоритмов очищена.");
+            }
+            else
+            {
+                ShowKbStatusBanner(false, "Ошибка очистки алгоритмов: " +
+                    (string.IsNullOrWhiteSpace(err) ? "неизвестная ошибка" : SecurityPolicy.ScrubSecretsForLog(err)));
+            }
         }
 
         private static int CountKbEntries(PersonalKbDocument doc)
@@ -4224,6 +4442,7 @@ namespace DeskDiveTray
             if (_kbImportBtn != null) _kbImportBtn.SetDisabled(busy);
             if (_kbExportBtn != null) _kbExportBtn.SetDisabled(busy);
             if (_kbWipeBtn != null) _kbWipeBtn.SetDisabled(busy);
+            if (_clearSkillsBtn != null) _clearSkillsBtn.SetDisabled(busy);
             if (_kbDictateBtn != null && !_kbDictationActive) _kbDictateBtn.SetDisabled(busy);
         }
 

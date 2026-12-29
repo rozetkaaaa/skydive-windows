@@ -20,6 +20,12 @@ namespace DeskDiveTray
         private const int MaxToolCallIdLength = 40;
         private const string TextOnlyImageNote = "[скриншот скрыт: текстовая модель]";
 
+        private const string FlatUntrustedDataPrefix = "[[BEGIN_UNTRUSTED_DATA ";
+        private const string FlatUntrustedDataClosePrefix = "[[END_UNTRUSTED_DATA ";
+        private const string V7UntrustedDataPrefix = "<UNTRUSTED_DATA_";
+        private const string LegacyScreenOpenTag = "<UNTRUSTED_SCREEN_DATA>";
+        private const string LegacyScreenCloseTag = "</UNTRUSTED_SCREEN_DATA>";
+
         internal const string MissionStateStartTag = "[MISSION_STATE]";
         internal const string MissionStateEndTag = "[/MISSION_STATE]";
         internal const string UiStateSignalsTag = "[UI_STATE_SIGNALS]";
@@ -1381,13 +1387,13 @@ namespace DeskDiveTray
                 }
                 AppendCanonicalHistorySlice(sb, geminiContents, safeStart, out latestImageBase64, out latestImageMimeType);
 
-                // v15 continuity: preserve latest [MISSION_STATE] and [UI_STATE_SIGNALS] across compact delta turns
-                // even when the delta slice itself did not repeat an earlier state block.
+                // v15/v16 continuity (SEC-R3-01 hardened): preserve latest trusted [MISSION_STATE] (strictly outside
+                // untrusted spans) and carried [UI_STATE_SIGNALS] (ALWAYS wrapped in WrapUntrustedData) across compact delta turns.
                 if (safeStart > 0)
                 {
                     string deltaBody = sb.ToString();
-                    bool hasMission = deltaBody.IndexOf(MissionStateStartTag, StringComparison.OrdinalIgnoreCase) >= 0;
-                    bool hasUiSignals = deltaBody.IndexOf(UiStateSignalsTag, StringComparison.OrdinalIgnoreCase) >= 0;
+                    bool hasMission = HasTagOutsideUntrustedSpans(deltaBody, MissionStateStartTag);
+                    bool hasUiSignals = ExtractLatestUiSignalsLine(deltaBody).Length > 0;
 
                     if (!hasMission || !hasUiSignals)
                     {
@@ -1400,14 +1406,21 @@ namespace DeskDiveTray
 
                         if (carriedMission.Length > 0 || carriedSignals.Length > 0)
                         {
-                            var prefixSb = new StringBuilder(carriedMission.Length + carriedSignals.Length + deltaBody.Length + 8);
+                            string wrappedSignals = string.Empty;
+                            if (carriedSignals.Length > 0)
+                            {
+                                string deltaNonce = SecurityPolicy.GeneratePromptNonce();
+                                wrappedSignals = SecurityPolicy.WrapUntrustedData("screen_context_signals", carriedSignals, deltaNonce, 400);
+                            }
+
+                            var prefixSb = new StringBuilder(carriedMission.Length + wrappedSignals.Length + deltaBody.Length + 16);
                             if (carriedMission.Length > 0)
                             {
                                 prefixSb.AppendLine(carriedMission);
                             }
-                            if (carriedSignals.Length > 0)
+                            if (wrappedSignals.Length > 0)
                             {
-                                prefixSb.AppendLine(carriedSignals);
+                                prefixSb.AppendLine(wrappedSignals);
                             }
                             prefixSb.Append(deltaBody);
                             sb = prefixSb;
@@ -1617,20 +1630,27 @@ namespace DeskDiveTray
             return s;
         }
 
-        private static string FindLatestStateBlockInHistory(
+        internal static string FindLatestStateBlockInHistory(
             List<object> geminiContents,
             int maxIdx,
             string startTag,
             string endTag,
             bool allowSingleLineFallback)
         {
-            if (geminiContents == null || maxIdx < 0) return string.Empty;
+            if (geminiContents == null || maxIdx < 0 || string.IsNullOrEmpty(startTag)) return string.Empty;
             int upper = maxIdx < geminiContents.Count ? maxIdx : (geminiContents.Count - 1);
+            bool isMissionTag = string.Equals(startTag, MissionStateStartTag, StringComparison.OrdinalIgnoreCase);
+            bool isUiSignalsTag = string.Equals(startTag, UiStateSignalsTag, StringComparison.OrdinalIgnoreCase);
 
             for (int i = upper; i >= 0; i--)
             {
                 var msg = geminiContents[i] as Dictionary<string, object>;
                 if (msg == null) continue;
+                string role = ReadString(msg, "role").ToLowerInvariant();
+                if ((isMissionTag || isUiSignalsTag) && (role == "model" || role == "assistant"))
+                {
+                    continue;
+                }
                 IList parts = GetList(msg, "parts");
                 if (parts == null) continue;
 
@@ -1640,7 +1660,21 @@ namespace DeskDiveTray
                     if (part == null || IsThoughtPart(part)) continue;
                     string txt = ReadString(part, "text");
                     if (txt.Length == 0) continue;
-                    string found = ExtractLatestTaggedBlock(txt, startTag, endTag, allowSingleLineFallback);
+
+                    string found;
+                    if (isMissionTag)
+                    {
+                        found = ExtractLatestTrustedTaggedBlock(txt, startTag, endTag, allowSingleLineFallback);
+                    }
+                    else if (isUiSignalsTag)
+                    {
+                        found = ExtractLatestUiSignalsLine(txt);
+                    }
+                    else
+                    {
+                        found = ExtractLatestTaggedBlock(txt, startTag, endTag, allowSingleLineFallback);
+                    }
+
                     if (found.Length > 0)
                     {
                         return found;
@@ -1649,6 +1683,441 @@ namespace DeskDiveTray
             }
 
             return string.Empty;
+        }
+
+        private static string ExtractLatestTrustedTaggedBlock(
+            string text,
+            string startTag,
+            string endTag,
+            bool allowSingleLineFallback)
+        {
+            if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(startTag))
+            {
+                return string.Empty;
+            }
+
+            int searchEnd = text.Length - 1;
+            while (searchEnd >= 0)
+            {
+                int startIdx = text.LastIndexOf(startTag, searchEnd, StringComparison.OrdinalIgnoreCase);
+                if (startIdx < 0)
+                {
+                    return string.Empty;
+                }
+
+                if (!IsIndexInsideUntrustedSpan(text, startIdx))
+                {
+                    int endPos;
+                    string candidate = SliceTaggedBlockAt(text, startIdx, startTag, endTag, allowSingleLineFallback, out endPos);
+                    bool endSafe = (endPos <= startIdx) || !IsIndexInsideUntrustedSpan(text, endPos - 1);
+                    if (endSafe && candidate.Length > 0 && !ContainsUntrustedBoundaryMarker(candidate))
+                    {
+                        return candidate;
+                    }
+                }
+
+                searchEnd = startIdx - 1;
+            }
+
+            return string.Empty;
+        }
+
+        internal static string ExtractLatestUiSignalsLine(string text)
+        {
+            if (string.IsNullOrEmpty(text) || text.IndexOf(UiStateSignalsTag, StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                return string.Empty;
+            }
+
+            int searchEnd = text.Length - 1;
+            while (searchEnd >= 0)
+            {
+                int idx = text.LastIndexOf(UiStateSignalsTag, searchEnd, StringComparison.OrdinalIgnoreCase);
+                if (idx < 0)
+                {
+                    return string.Empty;
+                }
+
+                // SEC-R3-01 + SEC-R1-03: Reject spoofed [UI_STATE_SIGNALS] injected inside V7 untrusted spans
+                // or any flat untrusted span whose source is not explicitly screen_context / screen_context_signals
+                // (fail-closed even when source= is omitted or empty).
+                if (IsIndexInsideV7UntrustedSpan(text, idx))
+                {
+                    searchEnd = idx - 1;
+                    continue;
+                }
+
+                string enclosingSource;
+                if (TryGetEnclosingFlatUntrustedSource(text, idx, out enclosingSource) &&
+                    !string.Equals(enclosingSource, "screen_context", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(enclosingSource, "screen_context_signals", StringComparison.OrdinalIgnoreCase))
+                {
+                    searchEnd = idx - 1;
+                    continue;
+                }
+
+                int lineEnd = text.IndexOfAny(new char[] { '\r', '\n' }, idx);
+                string line = (lineEnd >= 0 ? text.Substring(idx, lineEnd - idx) : text.Substring(idx)).Trim();
+                int endMarkerIdx = line.IndexOf(UiStateSignalsEndTag, StringComparison.OrdinalIgnoreCase);
+                if (endMarkerIdx > 0)
+                {
+                    line = line.Substring(0, endMarkerIdx).TrimEnd();
+                }
+
+                if (line.Length > 0 &&
+                    line.IndexOf(MissionStateStartTag, StringComparison.OrdinalIgnoreCase) < 0 &&
+                    line.IndexOf(MissionStateEndTag, StringComparison.OrdinalIgnoreCase) < 0 &&
+                    !ContainsUntrustedBoundaryMarker(line))
+                {
+                    return TruncateUtf16Safe(line, 360);
+                }
+
+                searchEnd = idx - 1;
+            }
+
+            return string.Empty;
+        }
+
+        private static string SliceTaggedBlockAt(
+            string text,
+            int startIdx,
+            string startTag,
+            string endTag,
+            bool allowSingleLineFallback,
+            out int endPos)
+        {
+            endPos = startIdx;
+            if (!string.IsNullOrEmpty(endTag))
+            {
+                int endIdx = text.IndexOf(endTag, startIdx + startTag.Length, StringComparison.OrdinalIgnoreCase);
+                if (endIdx >= 0)
+                {
+                    endPos = endIdx + endTag.Length;
+                    return text.Substring(startIdx, endPos - startIdx).Trim();
+                }
+            }
+
+            if (allowSingleLineFallback)
+            {
+                int lineEnd = text.IndexOfAny(new char[] { '\r', '\n' }, startIdx);
+                endPos = lineEnd >= 0 ? lineEnd : text.Length;
+                return text.Substring(startIdx, endPos - startIdx).Trim();
+            }
+
+            int nextBlank = text.IndexOf("\n\n", startIdx, StringComparison.Ordinal);
+            if (nextBlank > startIdx)
+            {
+                endPos = nextBlank;
+                return text.Substring(startIdx, endPos - startIdx).Trim();
+            }
+
+            string tail = text.Substring(startIdx).Trim();
+            string capped = TruncateUtf16Safe(tail, 900);
+            endPos = startIdx + Math.Min(capped.Length, text.Length - startIdx);
+            return capped;
+        }
+
+        private static bool HasTagOutsideUntrustedSpans(string source, string tag)
+        {
+            if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(tag)) return false;
+            int searchEnd = source.Length - 1;
+            while (searchEnd >= 0)
+            {
+                int idx = source.LastIndexOf(tag, searchEnd, StringComparison.OrdinalIgnoreCase);
+                if (idx < 0) return false;
+                if (!IsIndexInsideUntrustedSpan(source, idx))
+                {
+                    return true;
+                }
+                searchEnd = idx - 1;
+            }
+            return false;
+        }
+
+        private static bool ContainsUntrustedBoundaryMarker(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            return text.IndexOf("BEGIN_UNTRUSTED_DATA", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   text.IndexOf("END_UNTRUSTED_DATA", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   text.IndexOf(V7UntrustedDataPrefix, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   text.IndexOf("</UNTRUSTED_DATA_", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   text.IndexOf(LegacyScreenOpenTag, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   text.IndexOf(LegacyScreenCloseTag, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        // SEC-R3-01: Nonce-paired & legacy untrusted span isolation (immune to forged inner closing tags).
+        private static bool IsIndexInsideUntrustedSpan(string source, int index)
+        {
+            if (string.IsNullOrEmpty(source) || index <= 0) return false;
+            if (index > source.Length) index = source.Length;
+
+            if (IsIndexInsideFlatUntrustedSpan(source, index)) return true;
+            if (IsIndexInsideV7UntrustedSpan(source, index)) return true;
+            if (IsIndexInsideLegacyUntrustedSpan(source, index)) return true;
+            return false;
+        }
+
+        private static bool TryGetEnclosingFlatUntrustedSource(string source, int index, out string sourceLabel)
+        {
+            sourceLabel = string.Empty;
+            if (string.IsNullOrEmpty(source) || index <= 0) return false;
+            if (index > source.Length) index = source.Length;
+
+            int pos = 0;
+            while (pos >= 0 && pos < index)
+            {
+                int openIdx = source.IndexOf(FlatUntrustedDataPrefix, pos, index - pos, StringComparison.OrdinalIgnoreCase);
+                if (openIdx < 0) break;
+
+                int attrStart = openIdx + FlatUntrustedDataPrefix.Length;
+                int openEnd = source.IndexOf("]]", attrStart, StringComparison.Ordinal);
+                if (openEnd < 0)
+                {
+                    return true;
+                }
+
+                int spanEnd = ComputeFlatUntrustedSpanEnd(source, attrStart, openEnd);
+                if (index >= openIdx && index < spanEnd)
+                {
+                    sourceLabel = TryExtractAttrFromBracketHeader(source, attrStart, openEnd, "source=");
+                    return true;
+                }
+                pos = spanEnd;
+            }
+            return false;
+        }
+
+        private static bool IsIndexInsideFlatUntrustedSpan(string source, int index)
+        {
+            int pos = 0;
+            while (pos >= 0 && pos < index)
+            {
+                int openIdx = source.IndexOf(FlatUntrustedDataPrefix, pos, index - pos, StringComparison.OrdinalIgnoreCase);
+                if (openIdx < 0) break;
+
+                int attrStart = openIdx + FlatUntrustedDataPrefix.Length;
+                int openEnd = source.IndexOf("]]", attrStart, StringComparison.Ordinal);
+                if (openEnd < 0)
+                {
+                    return true;
+                }
+
+                int spanEnd = ComputeFlatUntrustedSpanEnd(source, attrStart, openEnd);
+                if (index >= openIdx && index < spanEnd)
+                {
+                    return true;
+                }
+                pos = spanEnd;
+            }
+            return false;
+        }
+
+        private static int ComputeFlatUntrustedSpanEnd(string source, int attrStart, int openEnd)
+        {
+            string openNonce = TryExtractAttrFromBracketHeader(source, attrStart, openEnd, "nonce=");
+            if (IsValidUntrustedNonceToken(openNonce))
+            {
+                int nextSameBegin = FindNextFlatBeginWithNonce(source, openEnd + 2, source.Length, openNonce);
+                int matchedAfter = FindLastFlatEndWithNonceBefore(source, openEnd + 2, nextSameBegin, openNonce);
+                return (matchedAfter > openEnd + 2) ? matchedAfter : source.Length;
+            }
+
+            int lastClosePrefix = FindLastClosingTagBefore(source, FlatUntrustedDataClosePrefix, openEnd + 2, source.Length);
+            if (lastClosePrefix >= 0)
+            {
+                int closeBracket = source.IndexOf("]]", lastClosePrefix + FlatUntrustedDataClosePrefix.Length, StringComparison.Ordinal);
+                return (closeBracket >= 0) ? (closeBracket + 2) : source.Length;
+            }
+            return source.Length;
+        }
+
+        private static bool IsIndexInsideV7UntrustedSpan(string source, int index)
+        {
+            int pos = 0;
+            while (pos >= 0 && pos < index)
+            {
+                int openIdx = source.IndexOf(V7UntrustedDataPrefix, pos, index - pos, StringComparison.OrdinalIgnoreCase);
+                if (openIdx < 0) break;
+
+                int tokStart = openIdx + V7UntrustedDataPrefix.Length;
+                int gtIdx = source.IndexOf('>', tokStart);
+                if (gtIdx < 0)
+                {
+                    return true;
+                }
+
+                string tok = source.Substring(tokStart, gtIdx - tokStart);
+                if (!IsValidUntrustedNonceToken(tok))
+                {
+                    pos = gtIdx + 1;
+                    continue;
+                }
+
+                string exactOpen = V7UntrustedDataPrefix + tok + ">";
+                string exactClose = "</UNTRUSTED_DATA_" + tok + ">";
+                int nextSameOpen = source.IndexOf(exactOpen, gtIdx + 1, StringComparison.OrdinalIgnoreCase);
+                int searchEnd = (nextSameOpen >= 0) ? nextSameOpen : source.Length;
+                int lastClose = FindLastClosingTagBefore(source, exactClose, gtIdx + 1, searchEnd);
+                int spanEnd = (lastClose >= 0) ? (lastClose + exactClose.Length) : source.Length;
+
+                if (index >= openIdx && index < spanEnd)
+                {
+                    return true;
+                }
+                pos = spanEnd;
+            }
+            return false;
+        }
+
+        private static bool IsIndexInsideLegacyUntrustedSpan(string source, int index)
+        {
+            int pos = 0;
+            while (pos >= 0 && pos < index)
+            {
+                int openIdx = source.IndexOf(LegacyScreenOpenTag, pos, index - pos, StringComparison.OrdinalIgnoreCase);
+                if (openIdx < 0) break;
+
+                int afterOpen = openIdx + LegacyScreenOpenTag.Length;
+                int lastClose = source.LastIndexOf(LegacyScreenCloseTag, StringComparison.OrdinalIgnoreCase);
+                if (lastClose >= afterOpen)
+                {
+                    int spanEnd = lastClose + LegacyScreenCloseTag.Length;
+                    if (index >= openIdx && index < spanEnd)
+                    {
+                        return true;
+                    }
+                    pos = spanEnd;
+                    continue;
+                }
+
+                int p = openIdx - 1;
+                bool atLineStart = true;
+                while (p >= 0 && source[p] != '\n' && source[p] != '\r')
+                {
+                    if (!char.IsWhiteSpace(source[p]))
+                    {
+                        atLineStart = false;
+                        break;
+                    }
+                    p--;
+                }
+                if (atLineStart)
+                {
+                    return true;
+                }
+                pos = afterOpen;
+            }
+            return false;
+        }
+
+        private static bool IsValidUntrustedNonceToken(string token)
+        {
+            if (string.IsNullOrEmpty(token) || token.Length > 64) return false;
+            for (int i = 0; i < token.Length; i++)
+            {
+                char c = token[i];
+                bool ok = (c >= '0' && c <= '9') ||
+                          (c >= 'a' && c <= 'z') ||
+                          (c >= 'A' && c <= 'Z') ||
+                          c == '_' || c == '-';
+                if (!ok) return false;
+            }
+            return true;
+        }
+
+        private static string TryExtractAttrFromBracketHeader(string source, int attrStart, int closeBracketIdx, string attrKey)
+        {
+            if (string.IsNullOrEmpty(source) || attrStart < 0 || closeBracketIdx <= attrStart || closeBracketIdx > source.Length)
+            {
+                return string.Empty;
+            }
+
+            int pos = attrStart;
+            while (pos < closeBracketIdx)
+            {
+                int keyIdx = source.IndexOf(attrKey, pos, closeBracketIdx - pos, StringComparison.OrdinalIgnoreCase);
+                if (keyIdx < 0) return string.Empty;
+
+                bool boundaryOk = (keyIdx == attrStart) || char.IsWhiteSpace(source[keyIdx - 1]);
+                if (boundaryOk)
+                {
+                    int valStart = keyIdx + attrKey.Length;
+                    int valEnd = valStart;
+                    while (valEnd < closeBracketIdx && !char.IsWhiteSpace(source[valEnd]))
+                    {
+                        valEnd++;
+                    }
+                    if (valEnd > valStart)
+                    {
+                        return source.Substring(valStart, valEnd - valStart);
+                    }
+                }
+                pos = keyIdx + attrKey.Length;
+            }
+            return string.Empty;
+        }
+
+        private static int FindNextFlatBeginWithNonce(string source, int startIdx, int exclusiveLimit, string expectedNonce)
+        {
+            int limit = (exclusiveLimit < 0 || exclusiveLimit > source.Length) ? source.Length : exclusiveLimit;
+            int pos = startIdx;
+            while (pos >= 0 && pos <= limit - FlatUntrustedDataPrefix.Length)
+            {
+                int openIdx = source.IndexOf(FlatUntrustedDataPrefix, pos, limit - pos, StringComparison.OrdinalIgnoreCase);
+                if (openIdx < 0) break;
+                int closeBracket = source.IndexOf("]]", openIdx + FlatUntrustedDataPrefix.Length, limit - (openIdx + FlatUntrustedDataPrefix.Length), StringComparison.Ordinal);
+                if (closeBracket < 0) break;
+
+                string foundNonce = TryExtractAttrFromBracketHeader(source, openIdx + FlatUntrustedDataPrefix.Length, closeBracket, "nonce=");
+                if (!string.IsNullOrEmpty(foundNonce) &&
+                    string.Equals(foundNonce, expectedNonce, StringComparison.OrdinalIgnoreCase))
+                {
+                    return openIdx;
+                }
+                pos = closeBracket + 2;
+            }
+            return limit;
+        }
+
+        private static int FindLastFlatEndWithNonceBefore(string source, int minStartIdx, int exclusiveLimit, string expectedNonce)
+        {
+            int limit = (exclusiveLimit < 0 || exclusiveLimit > source.Length) ? source.Length : exclusiveLimit;
+            int lastAfterClose = -1;
+            int pos = minStartIdx;
+            while (pos >= 0 && pos <= limit - FlatUntrustedDataClosePrefix.Length)
+            {
+                int closeIdx = source.IndexOf(FlatUntrustedDataClosePrefix, pos, limit - pos, StringComparison.OrdinalIgnoreCase);
+                if (closeIdx < 0) break;
+                int attrStart = closeIdx + FlatUntrustedDataClosePrefix.Length;
+                int closeBracket = source.IndexOf("]]", attrStart, limit - attrStart, StringComparison.Ordinal);
+                if (closeBracket < 0) break;
+
+                string foundNonce = TryExtractAttrFromBracketHeader(source, attrStart, closeBracket, "nonce=");
+                if (!string.IsNullOrEmpty(foundNonce) &&
+                    string.Equals(foundNonce, expectedNonce, StringComparison.OrdinalIgnoreCase))
+                {
+                    lastAfterClose = closeBracket + 2;
+                }
+                pos = closeBracket + 2;
+            }
+            return lastAfterClose;
+        }
+
+        private static int FindLastClosingTagBefore(string source, string closingTag, int minStartIdx, int exclusiveLimit)
+        {
+            if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(closingTag)) return -1;
+            int limit = (exclusiveLimit < 0 || exclusiveLimit > source.Length) ? source.Length : exclusiveLimit;
+            if (minStartIdx < 0) minStartIdx = 0;
+            int last = -1;
+            int pos = minStartIdx;
+            while (pos <= limit - closingTag.Length)
+            {
+                int idx = source.IndexOf(closingTag, pos, limit - pos, StringComparison.OrdinalIgnoreCase);
+                if (idx < 0) break;
+                last = idx;
+                pos = idx + closingTag.Length;
+            }
+            return last;
         }
 
         private static string ExtractLatestTaggedBlock(
@@ -1668,32 +2137,8 @@ namespace DeskDiveTray
                 return string.Empty;
             }
 
-            if (!string.IsNullOrEmpty(endTag))
-            {
-                int endIdx = text.IndexOf(endTag, startIdx + startTag.Length, StringComparison.OrdinalIgnoreCase);
-                if (endIdx >= 0)
-                {
-                    return text.Substring(startIdx, (endIdx + endTag.Length) - startIdx).Trim();
-                }
-            }
-
-            if (allowSingleLineFallback)
-            {
-                int lineEnd = text.IndexOf('\n', startIdx);
-                if (lineEnd < 0)
-                {
-                    return text.Substring(startIdx).Trim();
-                }
-                return text.Substring(startIdx, lineEnd - startIdx).Trim();
-            }
-
-            int nextBlank = text.IndexOf("\n\n", startIdx, StringComparison.Ordinal);
-            if (nextBlank > startIdx)
-            {
-                return text.Substring(startIdx, nextBlank - startIdx).Trim();
-            }
-
-            return TruncateUtf16Safe(text.Substring(startIdx).Trim(), 900);
+            int unusedEndPos;
+            return SliceTaggedBlockAt(text, startIdx, startTag, endTag, allowSingleLineFallback, out unusedEndPos);
         }
 
         internal static string TruncatePreservingStateBlocks(string text, int maxLen)

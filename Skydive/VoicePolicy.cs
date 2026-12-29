@@ -1652,6 +1652,207 @@ namespace DeskDiveTray
             "а также"
         };
 
+        // v16: Dictation openers signalling extended thinking-pause tolerance in WaveInRecorder
+        private static readonly string[] DictationPauseOpenerPhrases = new string[]
+        {
+            "напиши ему",
+            "напиши ей",
+            "напиши им",
+            "напиши агенту",
+            "напиши в чат",
+            "напиши промпт",
+            "в промпте",
+            "в промпт",
+            "к промпту",
+            "к этому промпту",
+            "отправь промпт",
+            "добавь в промпт",
+            "допиши в промпт",
+            "допиши к промпту",
+            "диктую",
+            "надиктую",
+            "продиктую",
+            "передай агенту",
+            "передай ему",
+            "передай ей",
+            "передай в чат",
+            "допиши в чат",
+            "допиши ему",
+            "добавь в чат"
+        };
+
+        // v16: Trailing multi-word incomplete thought / hesitation markers for partial pause tolerance (normalized: ё->е)
+        private static readonly string[] IncompleteThoughtTrailingMultiWordPhrases = new string[]
+        {
+            "то есть",
+            "как бы",
+            "а именно",
+            "в котором",
+            "в которой",
+            "в которых",
+            "с которым",
+            "с которой",
+            "о котором",
+            "о которой",
+            "на котором",
+            "на которой",
+            "а также",
+            "и плюс",
+            "плюс еще",
+            "а еще",
+            "и еще",
+            "а пусть",
+            "пусть он",
+            "пусть она",
+            "пусть они",
+            "чтобы он",
+            "чтобы она",
+            "чтобы они",
+            "чтобы ты",
+            "чтобы мы"
+        };
+
+        // v16: Trailing single-word hesitation / dangling thought markers for partial pause tolerance (normalized: ё->е)
+        private static readonly HashSet<string> IncompleteThoughtTrailingSingleTokens = BuildNormalizedSet(new string[]
+        {
+            "и",
+            "но",
+            "а",
+            "чтобы",
+            "чтоб",
+            "получается",
+            "который",
+            "которая",
+            "которое",
+            "которые",
+            "которого",
+            "которой",
+            "которому",
+            "которую",
+            "которым",
+            "которых",
+            "которыми",
+            "где",
+            "плюс",
+            "допустим",
+            "условно",
+            "значит",
+            "типа"
+        });
+
+        // v16: Relative and continuation clause starters that ALWAYS classify as LIVE_STEERING
+        // and NEVER as standalone new tasks (fixes 20:05:34 comma/relative continuation barge-in bug).
+        private static readonly string[] RelativeOrContinuationStarters = new string[]
+        {
+            "в котором",
+            "в которой",
+            "в которых",
+            "на котором",
+            "на которой",
+            "на которых",
+            "с которым",
+            "с которой",
+            "с которыми",
+            "о котором",
+            "о которой",
+            "о которых",
+            "к которому",
+            "к которой",
+            "к которым",
+            "из которого",
+            "из которой",
+            "из которых",
+            "про который",
+            "про которую",
+            "про которые",
+            "по которому",
+            "по которой",
+            "по которым",
+            "у которого",
+            "у которой",
+            "у которых",
+            "тот который",
+            "та которая",
+            "то которое",
+            "те которые",
+            "который",
+            "которая",
+            "которое",
+            "которые",
+            "которого",
+            "которому",
+            "которую",
+            "которым",
+            "которых",
+            "которыми",
+            "где мы",
+            "где он",
+            "где она",
+            "где они",
+            "где я",
+            "где ты",
+            "где вы",
+            "где был",
+            "где была",
+            "где были",
+            "где работал",
+            "где работала",
+            "где работали",
+            "чтобы он",
+            "чтобы она",
+            "чтобы они",
+            "чтобы ты",
+            "чтобы вы",
+            "чтобы мы",
+            "чтобы я",
+            "чтобы оно",
+            "чтоб он",
+            "чтоб она",
+            "чтоб они",
+            "чтоб ты",
+            "чтоб мы",
+            "и чтобы",
+            "а чтобы",
+            "а пусть",
+            "и пусть",
+            "пусть он",
+            "пусть она",
+            "пусть они",
+            "пусть оно",
+            "пусть также",
+            "пусть еще",
+            "пусть заодно",
+            "и плюс",
+            "а плюс",
+            "плюс еще",
+            "плюс ко всему",
+            "плюс к этому",
+            "плюс добавь",
+            "плюс напиши",
+            "плюс открой",
+            "плюс проверь",
+            "плюс отправь",
+            "плюс прикрепи",
+            "а также",
+            "и также",
+            "и заодно",
+            "а заодно"
+        };
+
+        private static readonly HashSet<string> RelativeContinuationLeadInFillers = BuildNormalizedSet(new string[]
+        {
+            "ну",
+            "вот",
+            "да",
+            "так",
+            "и",
+            "а",
+            "но",
+            "короче",
+            "типа",
+            "получается"
+        });
+
         // v13 Active task goal stems & phrases indicating prompt/chat/screenshot composition or attachment
         private static readonly string[] ActiveComposeGoalStems = new string[]
         {
@@ -2591,6 +2792,97 @@ namespace DeskDiveTray
             return ContainsAnyStandalonePhrase(norm, DictationHoldPhrases);
         }
 
+        // v16: Detects live partial transcripts that open prompt/chat dictation OR pause mid-thought
+        // on a trailing comma/ellipsis/hesitation marker so WaveInRecorder extends thinking-pause grace (~2200-2600ms).
+        public static bool LooksLikeDictationOrIncompleteThoughtPause(string partialTranscript)
+        {
+            if (string.IsNullOrWhiteSpace(partialTranscript)) return false;
+
+            string trimmed = partialTranscript.Trim();
+            if (trimmed.Length == 0) return false;
+
+            string withoutTags = AnyBracketedTagRegex.Replace(trimmed, " ").Trim();
+            if (withoutTags.Length == 0) return false;
+
+            // Crisp standalone stop/cancel commands MUST release immediately without extended pause tolerance
+            if (IsStopCommand(withoutTags) || IsPureCancellationNotSteering(withoutTags))
+            {
+                return false;
+            }
+
+            if (CountSpeechLetters(withoutTags) < 2)
+            {
+                return false;
+            }
+
+            string trimmedForPunct = withoutTags.TrimEnd(' ', '"', '\'', '«', '»', '`', ')', ']');
+            if (trimmedForPunct.Length == 0) return false;
+
+            bool endsWithCommaOrEllipsis =
+                trimmedForPunct.EndsWith(",", StringComparison.Ordinal) ||
+                trimmedForPunct.EndsWith("...", StringComparison.Ordinal) ||
+                trimmedForPunct.EndsWith("\u2026", StringComparison.Ordinal) ||
+                trimmedForPunct.EndsWith(":", StringComparison.Ordinal);
+
+            bool endsWithQuestion =
+                trimmedForPunct.EndsWith("?", StringComparison.Ordinal) ||
+                trimmedForPunct.EndsWith("?!", StringComparison.Ordinal) ||
+                trimmedForPunct.EndsWith("!?", StringComparison.Ordinal);
+
+            string norm = NormalizePhrase(withoutTags);
+            if (norm.Length == 0) return false;
+
+            // 1. Dictation openers & hold cues ("напиши ему", "напиши агенту", "в промпте", "диктую", "передай агенту", "допиши в чат", ...)
+            if (ContainsAnyStandalonePhrase(norm, DictationPauseOpenerPhrases) ||
+                IsDictationHoldCommand(withoutTags))
+            {
+                return true;
+            }
+
+            // 2. Trailing comma / ellipsis / colon signals an unfinished thought pause
+            if (endsWithCommaOrEllipsis)
+            {
+                return true;
+            }
+
+            // 3. Trailing multi-word incomplete thought / hesitation markers ("то есть", "как бы", "а именно", "в котором", "а также", ...)
+            for (int i = 0; i < IncompleteThoughtTrailingMultiWordPhrases.Length; i++)
+            {
+                string phrase = IncompleteThoughtTrailingMultiWordPhrases[i];
+                if (endsWithQuestion && phrase.StartsWith("то есть", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                if (EndsWithNormalizedPhrase(norm, phrase))
+                {
+                    return true;
+                }
+            }
+
+            // 4. Trailing single-word hesitation / dangling connector markers ("и", "но", "а", "чтобы", "получается", "который", "которая", "где", "плюс", "допустим", "условно", ...)
+            int lastSpace = norm.LastIndexOf(' ');
+            string lastWord = (lastSpace >= 0) ? norm.Substring(lastSpace + 1) : norm;
+            if (lastWord.Length > 0 && IncompleteThoughtTrailingSingleTokens.Contains(lastWord))
+            {
+                if (endsWithQuestion &&
+                    (lastSpace < 0 ||
+                     string.Equals(lastWord, "где", StringComparison.Ordinal) ||
+                     CompleteQuestionTrailingTokens.Contains(lastWord)))
+                {
+                    return false;
+                }
+                return true;
+            }
+
+            // 5. Existing incomplete Russian/EN clause endings (prepositions, "потому что", "о том", etc.)
+            if (IsIncompleteRussianClause(withoutTags))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
         private static bool EndsWithNormalizedPhrase(string norm, string phrase)
         {
             if (norm.Length < phrase.Length) return false;
@@ -3396,6 +3688,13 @@ namespace DeskDiveTray
             if (IsPromptEchoOrTimestampHallucination(normalized)) return false;
             if (IsPureCancellationNotSteering(normalized)) return false;
 
+            // v16: Transcripts starting with leading comma/continuation punctuation (", в котором GPT работал...")
+            // are ALWAYS continuations, NEVER standalone new tasks.
+            if (StartsWithContinuationPunctuation(normalized))
+            {
+                return false;
+            }
+
             string working = normalized;
             string wakeStripped;
             if (TryStripWakeWord(working, out wakeStripped) && wakeStripped.Length > 0)
@@ -4196,7 +4495,14 @@ namespace DeskDiveTray
                 return false;
             }
 
-            // 1. Explicit continuation / dictation / referential phrasing (any length — NO 25-char cap!)
+            // v16: Transcripts starting with leading comma/continuation punctuation (", в котором GPT работал...")
+            // ALWAYS classify as LIVE_STEERING, even when activeTaskGoal is not a compose goal.
+            if (StartsWithContinuationPunctuation(normalized))
+            {
+                return true;
+            }
+
+            // 1. Explicit continuation / dictation / referential / relative phrasing (any length — NO 25-char cap!)
             if (ContainsContinuationOrDictationMarker(norm) || IsDictationHoldCommand(working))
             {
                 return true;
@@ -4222,6 +4528,11 @@ namespace DeskDiveTray
         {
             if (string.IsNullOrEmpty(norm)) return false;
 
+            if (StartsWithRelativeOrContinuationClause(norm))
+            {
+                return true;
+            }
+
             if (ContainsAnyStandalonePhrase(norm, ContinuationOrDictationPhrases))
             {
                 return true;
@@ -4237,6 +4548,81 @@ namespace DeskDiveTray
                 }
             }
 
+            return false;
+        }
+
+        private static bool StartsWithContinuationPunctuation(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return false;
+
+            string trimmed = StripMatchingOuterQuotes(text);
+            if (trimmed.Length == 0) return false;
+
+            char first = trimmed[0];
+            if (first == ',' || first == ';' || first == ':' ||
+                first == '\u2026' || first == '\u2014' || first == '\u2013')
+            {
+                return true;
+            }
+
+            if (trimmed.StartsWith("...", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (first == '-' && trimmed.Length >= 2 && char.IsWhiteSpace(trimmed[1]))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool StartsWithRelativeOrContinuationClause(string norm)
+        {
+            if (string.IsNullOrEmpty(norm)) return false;
+
+            // Preserve standalone time queries ("который час", "который сейчас час")
+            if (ContainsAnyStandalonePhrase(norm, StandaloneTimeDatePhrases) ||
+                FindStandalonePhrase(norm, "который сейчас час") >= 0)
+            {
+                return false;
+            }
+
+            if (MatchesAnyNormalizedStarter(norm, RelativeOrContinuationStarters))
+            {
+                return true;
+            }
+
+            string[] tokens = norm.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length < 2) return false;
+
+            int idx = 0;
+            while (idx < tokens.Length && idx < 2 && RelativeContinuationLeadInFillers.Contains(tokens[idx]))
+            {
+                idx++;
+                if (idx >= tokens.Length) return false;
+                string tail = string.Join(" ", tokens, idx, tokens.Length - idx);
+                if (MatchesAnyNormalizedStarter(tail, RelativeOrContinuationStarters))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool MatchesAnyNormalizedStarter(string norm, string[] starters)
+        {
+            for (int i = 0; i < starters.Length; i++)
+            {
+                string starter = starters[i];
+                if (norm.Equals(starter, StringComparison.Ordinal) ||
+                    norm.StartsWith(starter + " ", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
             return false;
         }
 

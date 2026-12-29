@@ -41,7 +41,7 @@ namespace DeskDiveTray
 
         private const int DefaultFastTimeoutMs = 18000;
         private const int DefaultDeepTimeoutMs = 35000;
-        internal const int CodexAppServerHandshakeTimeoutMs = 4500;
+        internal const int CodexAppServerHandshakeTimeoutMs = 2800;
         private const int MaxStdoutChars = 2 * 1024 * 1024;
         private const int MaxStderrChars = 65536;
         private const ulong StatusCacheTtlMs = 20000UL;
@@ -107,6 +107,7 @@ namespace DeskDiveTray
         private static WarmCodexAppServerWorker _standbyCodexWorker;
         private static bool _standbySpawning;
         private static bool _codexStandbySpawning;
+        private static bool _codexBridgeActivated;
         private static CancellationTokenSource _codexStandbyCts;
         private static bool _shutdownRequested;
         private static string _lastPrewarmSysPrompt = string.Empty;
@@ -1435,7 +1436,7 @@ namespace DeskDiveTray
                     var clientInfo = new Dictionary<string, object>(3, StringComparer.Ordinal);
                     clientInfo["name"] = "skydive";
                     clientInfo["title"] = "Skydive Desktop Agent";
-                    clientInfo["version"] = "15.0.0";
+                    clientInfo["version"] = "16.0.0";
 
                     var capabilities = new Dictionary<string, object>(1, StringComparer.Ordinal);
                     capabilities["experimentalApi"] = true;
@@ -4153,7 +4154,22 @@ namespace DeskDiveTray
                 return;
             }
 
-            EnsureStandbyCodexWorkerInBackground(!explicitCodexOrHybrid);
+            lock (WarmPoolLock)
+            {
+                _codexBridgeActivated = true;
+            }
+
+            TriggerCodexStandbyPrewarmAsync(!explicitCodexOrHybrid);
+        }
+
+        internal static void TriggerCodexStandbyPrewarmAsync(bool requireLoginProbe)
+        {
+            EnsureStandbyCodexWorkerInBackground(requireLoginProbe);
+        }
+
+        internal static void EnsureCodexStandbyWarming()
+        {
+            EnsureStandbyCodexWorkerInBackground(false);
         }
 
         private static void EnsureStandbyCodexWorkerInBackground(bool requireLoginProbe)
@@ -4181,20 +4197,10 @@ namespace DeskDiveTray
             {
                 if (_shutdownRequested || _codexStandbySpawning) return;
 
-                // Already have a healthy warm standby ready for 0ms promotion
+                // Already have a healthy warm standby ready for <150ms promotion
                 if (_standbyCodexWorker != null &&
                     _standbyCodexWorker.IsAlive &&
                     !_standbyCodexWorker.IsExpired(StandbyMaxIdleMs))
-                {
-                    return;
-                }
-
-                // If an active Codex worker is already warm and well below the 18-turn standby threshold,
-                // don't hold a second idle app-server process yet.
-                if (_activeCodexWorker != null &&
-                    _activeCodexWorker.IsAlive &&
-                    !_activeCodexWorker.IsExpired(StandbyMaxIdleMs) &&
-                    _activeCodexWorker.TurnsUsed < CodexStandbyPrewarmTurnThreshold)
                 {
                     return;
                 }
@@ -4355,12 +4361,15 @@ namespace DeskDiveTray
                     {
                         _activeCodexWorker.ForceNewThreadOnNextTurn = true;
                         _activeCodexWorker.LastConsumedContentCount = 0;
-                        if (_activeCodexWorker.TurnsUsed >= CodexStandbyPrewarmTurnThreshold &&
-                            prewarmNext && !codexTripped && !_shutdownRequested && _standbyCodexWorker == null)
+                        if (prewarmNext && !codexTripped && !_shutdownRequested && _standbyCodexWorker == null)
                         {
                             shouldPrewarmCodex = true;
                         }
                     }
+                }
+                else if (_codexBridgeActivated && prewarmNext && !codexTripped && !_shutdownRequested && _standbyCodexWorker == null)
+                {
+                    shouldPrewarmCodex = true;
                 }
                 preModel = _lastPrewarmModel;
                 preEffort = _lastPrewarmEffort;
@@ -4384,7 +4393,7 @@ namespace DeskDiveTray
             }
             if (shouldPrewarmCodex)
             {
-                EnsureStandbyCodexWorkerInBackground(false);
+                EnsureCodexStandbyWarming();
             }
         }
 
@@ -5225,6 +5234,11 @@ namespace DeskDiveTray
                 return null;
             }
 
+            lock (WarmPoolLock)
+            {
+                _codexBridgeActivated = true;
+            }
+
             string sandboxDir = EnsureIsolatedSandboxDir();
             if (string.IsNullOrEmpty(sandboxDir))
             {
@@ -5256,6 +5270,7 @@ namespace DeskDiveTray
                 WarmCodexAppServerWorker worker = null;
                 WarmCodexAppServerWorker staleActive = null;
                 WarmCodexAppServerWorker staleStandby = null;
+                bool promotedStandby = false;
                 string modeLabel = "util_app_cold";
 
                 lock (WarmPoolLock)
@@ -5282,6 +5297,7 @@ namespace DeskDiveTray
                         {
                             worker = _standbyCodexWorker;
                             _standbyCodexWorker = null;
+                            promotedStandby = true;
                             modeLabel = "util_app_standby";
                         }
                         else
@@ -5294,6 +5310,7 @@ namespace DeskDiveTray
 
                 if (staleActive != null) staleActive.RetireAsync();
                 if (staleStandby != null) staleStandby.RetireAsync();
+                if (promotedStandby) EnsureCodexStandbyWarming();
 
                 int totalHsBudgetMs = Math.Min(CodexAppServerHandshakeTimeoutMs, timeoutMs > 0 ? timeoutMs : CodexAppServerHandshakeTimeoutMs);
                 bool handshakeFailed = false;
@@ -5309,6 +5326,7 @@ namespace DeskDiveTray
                         worker = null;
                         if (cancel.IsCancellationRequested)
                         {
+                            EnsureCodexStandbyWarming();
                             errorDetail = "cancelled";
                             return null;
                         }
@@ -5363,6 +5381,7 @@ namespace DeskDiveTray
                         {
                             if (cancel.IsCancellationRequested)
                             {
+                                EnsureCodexStandbyWarming();
                                 errorDetail = "cancelled";
                                 return null;
                             }
@@ -5379,10 +5398,13 @@ namespace DeskDiveTray
 
                 if (worker != null)
                 {
+                    EnsureCodexStandbyWarming();
+
                     int remTurnMs = timeoutMs - (int)totalSw.ElapsedMilliseconds;
                     if (remTurnMs <= 0)
                     {
                         worker.RetireAsync();
+                        EnsureCodexStandbyWarming();
                         errorDetail = "codex_utility_timeout_" + timeoutMs.ToString(CultureInfo.InvariantCulture) + "ms";
                         RecordCliTimeout(BridgeCodex, errorDetail);
                         return null;
@@ -5397,6 +5419,7 @@ namespace DeskDiveTray
                     if (turn.Cancelled)
                     {
                         worker.RetireAsync();
+                        EnsureCodexStandbyWarming();
                         errorDetail = "cancelled";
                         return null;
                     }
@@ -5417,9 +5440,13 @@ namespace DeskDiveTray
                         {
                             TripBridgeCircuitBreaker(BridgeCodex, rawErr);
                         }
-                        else if (turn.TimedOut)
+                        else
                         {
-                            RecordCliTimeout(BridgeCodex, rawErr);
+                            if (turn.TimedOut)
+                            {
+                                RecordCliTimeout(BridgeCodex, rawErr);
+                            }
+                            EnsureCodexStandbyWarming();
                         }
                         return null;
                     }
@@ -5434,7 +5461,6 @@ namespace DeskDiveTray
 
                         bool parked = false;
                         bool retireAtLimit = ShouldRotateWarmCodexProcess(worker.TurnsUsed);
-                        bool shouldPrewarmStandby = worker.TurnsUsed >= CodexStandbyPrewarmTurnThreshold || retireAtLimit;
                         lock (WarmPoolLock)
                         {
                             if (!_shutdownRequested && !retireAtLimit && _activeCodexWorker == null && worker.IsAlive)
@@ -5447,10 +5473,7 @@ namespace DeskDiveTray
                         {
                             worker.RetireAsync();
                         }
-                        if (shouldPrewarmStandby)
-                        {
-                            EnsureStandbyCodexWorkerInBackground(false);
-                        }
+                        EnsureCodexStandbyWarming();
 
                         TrayLogger.Log(string.Format(
                             CultureInfo.InvariantCulture,
@@ -5464,6 +5487,7 @@ namespace DeskDiveTray
                     }
 
                     worker.RetireAsync();
+                    EnsureCodexStandbyWarming();
                     errorDetail = "codex_utility_empty_response";
                     return null;
                 }
@@ -5793,6 +5817,11 @@ namespace DeskDiveTray
                 return null;
             }
 
+            lock (WarmPoolLock)
+            {
+                _codexBridgeActivated = true;
+            }
+
             string model = ProviderRouter.SelectSmartModelForProvider(BridgeCodex, "subscription", workload, modelOverride);
             usedModel = "codex_cli:" + model;
 
@@ -5968,6 +5997,7 @@ namespace DeskDiveTray
             WarmCodexAppServerWorker staleStandbyToRetire = null;
             bool isDeltaTurn = false;
             bool needNewThread = false;
+            bool promotedStandby = false;
             int deltaStartIdx = 0;
             string modeLabel = "app_cold";
             bool rotatedForBloat = false;
@@ -6018,7 +6048,7 @@ namespace DeskDiveTray
                     }
                 }
 
-                // Double-buffer promotion: promote pre-initialized standby codex app-server instantaneously (0ms boot/init!)
+                // Double-buffer promotion: promote pre-initialized standby codex app-server instantaneously (<150ms!)
                 if (worker == null && _standbyCodexWorker != null)
                 {
                     if (_standbyCodexWorker.IsAlive && !_standbyCodexWorker.IsExpired(StandbyMaxIdleMs))
@@ -6026,6 +6056,7 @@ namespace DeskDiveTray
                         worker = _standbyCodexWorker;
                         _standbyCodexWorker = null;
                         needNewThread = true;
+                        promotedStandby = true;
                         modeLabel = rotatedForBloat ? "app_standby_rotated" : "app_standby_promoted";
                     }
                     else
@@ -6054,6 +6085,10 @@ namespace DeskDiveTray
             {
                 staleStandbyToRetire.RetireAsync();
             }
+            if (promotedStandby)
+            {
+                EnsureCodexStandbyWarming();
+            }
 
             if (worker != null && needNewThread)
             {
@@ -6066,6 +6101,7 @@ namespace DeskDiveTray
                     worker = null;
                     if (cancel.IsCancellationRequested)
                     {
+                        EnsureCodexStandbyWarming();
                         elapsedMs = turnTotalSw.ElapsedMilliseconds;
                         errorDetail = "cancelled";
                         return null;
@@ -6082,7 +6118,7 @@ namespace DeskDiveTray
                         return null;
                     }
 
-                    // Enforce single shared 4500ms handshake deadline: do not chain a cold spawn if budget is nearly spent
+                    // Enforce single shared 2800ms handshake deadline: do not chain a cold spawn if budget is nearly spent
                     int remAfterThreadMs = totalHsBudgetMs - (int)turnTotalSw.ElapsedMilliseconds;
                     if (remAfterThreadMs < 800)
                     {
@@ -6129,6 +6165,7 @@ namespace DeskDiveTray
                     elapsedMs = turnTotalSw.ElapsedMilliseconds;
                     if (cancel.IsCancellationRequested)
                     {
+                        EnsureCodexStandbyWarming();
                         errorDetail = "cancelled";
                         return null;
                     }
@@ -6144,6 +6181,10 @@ namespace DeskDiveTray
                     return null;
                 }
             }
+
+            // v16: Always keep a hot standby Codex app-server warming in background during active turns
+            // so preemption/steering/barge-in promotes in <150ms instead of 10.5s app_cold restarts.
+            EnsureCodexStandbyWarming();
 
             string latestImgB64;
             string latestImgMime;
@@ -6177,6 +6218,7 @@ namespace DeskDiveTray
                 {
                     imageCleanupDelegatedToRetire = !string.IsNullOrEmpty(imagePath);
                     worker.RetireAsync(imagePath);
+                    EnsureCodexStandbyWarming();
                     elapsedMs = turnTotalSw.ElapsedMilliseconds;
                     timedOut = true;
                     errorDetail = "codex_app_server_timeout_" + effectiveTotalTimeoutMs.ToString(CultureInfo.InvariantCulture) + "ms";
@@ -6196,6 +6238,7 @@ namespace DeskDiveTray
                 {
                     imageCleanupDelegatedToRetire = !string.IsNullOrEmpty(imagePath);
                     worker.RetireAsync(imagePath);
+                    EnsureCodexStandbyWarming();
                     errorDetail = "cancelled";
                     return null;
                 }
@@ -6218,6 +6261,10 @@ namespace DeskDiveTray
                     {
                         TripBridgeCircuitBreaker(BridgeCodex, rawErr);
                     }
+                    else
+                    {
+                        EnsureCodexStandbyWarming();
+                    }
                     return null;
                 }
 
@@ -6230,7 +6277,6 @@ namespace DeskDiveTray
 
                     bool parked = false;
                     bool retireAtLimit = ShouldRotateWarmCodexProcess(worker.TurnsUsed);
-                    bool shouldPrewarmStandby = worker.TurnsUsed >= CodexStandbyPrewarmTurnThreshold || retireAtLimit;
                     lock (WarmPoolLock)
                     {
                         if (!_shutdownRequested && !retireAtLimit && _activeCodexWorker == null && worker.IsAlive)
@@ -6244,10 +6290,7 @@ namespace DeskDiveTray
                         imageCleanupDelegatedToRetire = !string.IsNullOrEmpty(imagePath);
                         worker.RetireAsync(imagePath);
                     }
-                    if (shouldPrewarmStandby)
-                    {
-                        EnsureStandbyCodexWorkerInBackground(false);
-                    }
+                    EnsureCodexStandbyWarming();
 
                     TrayLogger.Log(string.Format(
                         CultureInfo.InvariantCulture,
@@ -6262,6 +6305,7 @@ namespace DeskDiveTray
 
                 imageCleanupDelegatedToRetire = !string.IsNullOrEmpty(imagePath);
                 worker.RetireAsync(imagePath);
+                EnsureCodexStandbyWarming();
                 errorDetail = "codex_app_server_unparseable_response: " + SecurityPolicy.ScrubSecretsForLog(FirstLineOrTrim(turn.ResultText, 180));
                 TrayLogger.Log("CLI_BRIDGE_ERR bridge=codex_cli mode=" + modeLabel + " " + errorDetail);
                 return null;
@@ -6273,6 +6317,7 @@ namespace DeskDiveTray
                     imageCleanupDelegatedToRetire = !string.IsNullOrEmpty(imagePath);
                     worker.RetireAsync(imagePath);
                 }
+                EnsureCodexStandbyWarming();
                 elapsedMs = turnTotalSw.ElapsedMilliseconds;
                 errorDetail = "codex_app_server_exception: " + SecurityPolicy.ScrubSecretsForLog(ex.Message);
                 TrayLogger.Log("CLI_BRIDGE_ERR bridge=codex_cli mode=" + modeLabel + " " + errorDetail);

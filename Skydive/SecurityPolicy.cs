@@ -19,50 +19,63 @@ namespace DeskDiveTray
         private static readonly object RngLock = new object();
         private static readonly RNGCryptoServiceProvider Rng = new RNGCryptoServiceProvider();
 
-        // Compiled regexes for secret scrubbing
+        // Compiled regexes for secret scrubbing (SEC-R1-04: explicit 500ms per-Regex timeout)
+        private static readonly TimeSpan ScrubRegexTimeout = TimeSpan.FromMilliseconds(500);
+
         private static readonly Regex GoogleApiKeyRegex = new Regex(
             @"\bAIza[0-9A-Za-z_\-]{16,}\b",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex GoogleAqApiKeyRegex = new Regex(
             @"\bAQ\.[0-9A-Za-z_\-]{16,}\b",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex OpenAiOrSkKeyRegex = new Regex(
             @"\bsk-(?:proj-|ant-|or-v1-|live-|test-)?[0-9A-Za-z_\-]{16,}\b",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex GitHubTokenRegex = new Regex(
             @"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,})\b",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex AwsKeyRegex = new Regex(
             @"\bAKIA[0-9A-Z]{16}\b",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex BearerTokenRegex = new Regex(
             @"(?i)\b(Bearer\s+)[0-9A-Za-z\-._~+/]+=*",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex SlackTokenRegex = new Regex(
             @"(?<![0-9A-Za-z_\-])xox[baprs]-[0-9A-Za-z\-]{8,}(?![0-9A-Za-z\-])",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex TelegramBotTokenRegex = new Regex(
             @"(?i)(?:(?<![0-9A-Za-z_\-])|(?<=\bbot))\d{8,12}:[A-Za-z0-9_\-]{30,}(?![A-Za-z0-9_\-])",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex JwtTokenRegex = new Regex(
             @"(?<![0-9A-Za-z_\-])eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}(?![A-Za-z0-9_\-])",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex KeyHeaderOrEnvRegex = new Regex(
-            @"(?i)(?<![\p{L}\p{N}_])((?:x-goog-api-key|gemini_api_key|api[_-]?key|api[_-]?secret|client[_-]?secret|secret[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|password|passcode|парол[ьяею])\s*[:=]\s*)(?!(?:true|false|null)(?=$|[\s,;""'\)\]}]))[^\s,;""']+",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            @"(?i)(?<![\p{L}\p{N}_])((?:x-goog-api-key|gemini_api_key|api[_-]?key|api[_-]?secret|client[_-]?secret|secret[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|password|passcode|парол[ьяею]|токен(?:[ауе]|ом)?|секрет(?:[ауе]|ом)?|(?<![a-z_])(?:token|secret))\s*[:=]\s*)(?!(?:true|false|null)(?=$|[\s,;""'\)\]}]))[^\s,;""']+",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex QuerySecretParamRegex = new Regex(
             @"(?i)([?&](?:key|api_key|apikey|token|access_token|auth|sig|tl|marl)=)[^&\s""']+",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         // v13 R1/RC-8 Russian & English OTP/2FA and spoken password/PIN scrubbers (ReDoS-safe linear character classes)
         private static readonly Regex OtpAfterLabelRegex = new Regex(
@@ -76,13 +89,15 @@ namespace DeskDiveTray
             @"|(?:verification|security|one[\s\-]?time|auth|access)\s+code)" +
             @"(?:\s+(?:это|is|equals))?\s*[:=\-\u2013\u2014]?\s*)" +
             @"(?:\d{4,8}|\d{2,3}[\s\-]\d{2,3}(?:[\s\-]\d{2,3})?)(?![а-яёa-z0-9])",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex OtpSplitLabelRegex = new Regex(
             @"(?i)(?<![а-яёa-z0-9])(код(?:а|у)?\s*[:=\-\u2013\u2014]?\s+)" +
             @"(?:\d{4,8}|\d{2,3}[\s\-]\d{2,3}(?:[\s\-]\d{2,3})?)" +
             @"(\s+(?:(?:это\s+)?(?:из\s+(?:смс|с\s+м\s+с|sms|эсэмэс)|(?:для\s+)?подтверждения|доступа|безопасности|верификации|авторизации|входа|активации)))(?![а-яёa-z0-9])",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex OtpBeforeLabelRegex = new Regex(
             @"(?i)(?<![а-яёa-z0-9])(?:\d{4,8}|\d{2,3}[\s\-]\d{2,3}(?:[\s\-]\d{2,3})?)" +
@@ -93,32 +108,39 @@ namespace DeskDiveTray
             @"|(?:смс|sms|эсэмэс)[\s\-]?код" +
             @"|(?:2fa|2фа|otp|totp)(?:[\s\-]+(?:код|code))?" +
             @"|(?:verification|security|one[\s\-]?time)\s+code))(?![а-яёa-z0-9])",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex LeadingPasswordOrPinRegex = new Regex(
             @"(?i)(?<![\p{L}\p{N}_])((?:парол[ьяею]|пин[\s\-]?код|pin[\s\-]?code|password|passcode)(?:\s+(?:это|is))?\s*[:=\-\u2013\u2014]\s*(?:(?:это|is)\s+)?|(?:парол[ьяею]|пин[\s\-]?код|pin[\s\-]?code|password|passcode)\s+(?:(?:это|is)\s+)?(?=[A-Za-z0-9_\-!@#$%^&*]*\d))(?!(?:true|false|null)(?=$|[\s,;""'\)\]}]))[^\s,;""']+",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex TrailingPasswordOrPinRegex = new Regex(
             @"(?i)(?<![\p{L}\p{N}_])(?:[0-9]{3,16}|[A-Za-z_\-!@#$%^&*]+[0-9][A-Za-z0-9_\-!@#$%^&*]{0,63}|[0-9]+[A-Za-z_\-!@#$%^&*][A-Za-z0-9_\-!@#$%^&*]{1,63})(\s*[,:\-\u2013\u2014]?\s+(?:это\s+)?(?:(?:мой|мои|наш|новый|старый|текущий|my|the)\s+)?(?:парол[ьяею]|password|passcode|пин[\s\-]?код|pin[\s\-]?code))(?![\p{L}\p{N}_])",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         // Prompt injection marker scrubbing
         private static readonly Regex FlatUntrustedBracketRegex = new Regex(
             @"\[\[\s*(?:BEGIN|END)_UNTRUSTED_DATA\b",
-            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex UntrustedMarkerRegex = new Regex(
             @"(?:BEGIN_|END_)?UNTRUSTED_(?:DATA)?",
-            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex UserCmdStartMarkerRegex = new Regex(
             @"===\s*КОМАНДА",
-            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex UserCmdEndMarkerRegex = new Regex(
             @"===\s*КОНЕЦ",
-            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         // SEC-R1-02: Trusted v15 prompt/control delimiters that untrusted data must never forge
         private static readonly string[] TrustedV15Delimiters = new string[]
@@ -284,7 +306,8 @@ namespace DeskDiveTray
         // Hardened local/loopback CDP port 9222 detector across CLI flags, assignments, and quotes
         private static readonly Regex BlockedLocalCdpPortRegex = new Regex(
             @"(?i)(?:(?:https?|wss?)://)?(?:(?:[a-z0-9\-]+\.)*localhost|ip6-localhost|ip6-loopback|\[[0-9a-f:.]+\]|127(?:\.\d{1,3}){3}|0\.0\.0\.0)\s*:\s*9222(?![0-9])",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         // Reserved Windows DOS device names
         private static readonly HashSet<string> ReservedDeviceNames = new HashSet<string>(
@@ -309,11 +332,13 @@ namespace DeskDiveTray
 
         private static readonly Regex UriSchemeRegex = new Regex(
             @"^([a-zA-Z][a-zA-Z0-9+\-.]{1,}):",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex SafeAppsFolderRegex = new Regex(
             @"^shell:AppsFolder\\[A-Za-z0-9._!\-]+$",
-            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         // Interpreters / LOLBins whose arguments are forbidden in OpenApp
         private static readonly HashSet<string> DisallowedInterpreterArgTargets = new HashSet<string>(
@@ -379,11 +404,13 @@ namespace DeskDiveTray
 
         private static readonly Regex DangerousBrowserFlagRegex = new Regex(
             @"(?i)(?:^|[\s""'=;,])(?:--|-|/)(?:remote-debugging-port|remote-debugging-pipe|remote-allow-origins|load-extension|disable-extensions-except|disable-web-security|user-data-dir|proxy-server|proxy-pac-url|gpu-launcher|utility-cmd-prefix|renderer-cmd-prefix|browser-subprocess-path|allow-file-access-from-files|disable-gpu-sandbox|no-sandbox|js-flags|host-resolver-rules|app)(?:$|=|\s|:|[""';,])",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex HwndTokenRegex = new Regex(
             @"\[hwnd=[0-9A-Za-z_xX\-]+\]",
-            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         // Blocked browser navigation schemes
         private static readonly string[] BlockedBrowserNavigationPrefixes = new string[]
@@ -413,59 +440,71 @@ namespace DeskDiveTray
         // Shell hard-block patterns (secret exfiltration)
         private static readonly Regex ShellSecretHardBlockRegex = new Regex(
             @"(?i)(deskdive[\\/]+env\b|\.config[\\/]+deskdive|\.gemini[\\/]+config(?:[\\/]|$|\b)|\bauth\.toml\b|\bconfig\.json\b|(?:^|[\\/\s""'])\.env(?:\.[a-z0-9_\-]+)?\b|\bcredentials\.(?:json|toml)\b|\.(?:pem|key|pfx|p12|kdbx|ppk|jks|dpapi)\b|\.(?:git-credentials|netrc|npmrc|pypirc)\b|gemini_api_key|api_key\.dpapi|\baccount_credentials|\bprovider_vault|\bpersonal_kb|(?:appdata[\\/]+roaming|\$\{?env:appdata\}?|%appdata%)[\\/]+deskdive\b|\bcrypt32(?:\.dll)?\b|\bwin32crypt\b|agent-desktop-apps\.json|\.ssh[\\/]+id_|[\\/]\.ssh(?:[\\/]|$)|\blogin\s+data\b|\bweb\s+data(?:-journal)?\b|\bsecure\s+preferences\b|\blocal\s+state\b|\bcookies(?:-journal)?\b|\btdata\b|microsoft[\\/]+protect|[\\/]+protect\b|cryptunprotectdata|protecteddata|key4\.db|logins\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.gnupg[\\/]|(?:get-childitem|gci|get-item|gi|dir|ls|get-content|gc|cat|type|set-location|sl|cd|chdir|push-location|pushd)\b[^\r\n|;]*?\benv\s*:|(?:^|[\s""'=:;(\[,|{])env\s*:|\benvironment\s*::|\bgetenvironmentvariables?\b|\bcmd(?:\.exe)?\b[^\r\n]*?[-/][ckr](?:\s*[""'(]*\s*|(?:\s|[""'(])[^\r\n]*?[&|(\s""'])set\b)",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         // Non-env subset of ShellSecretHardBlockRegex (defense-in-depth inside IsSafeClipboardImageCheckShell)
         private static readonly Regex ShellSecretHardBlockNonEnvRegex = new Regex(
             @"(?i)(deskdive[\\/]+env\b|\.config[\\/]+deskdive|\.gemini[\\/]+config(?:[\\/]|$|\b)|\bauth\.toml\b|\bconfig\.json\b|(?:^|[\\/\s""'])\.env(?:\.[a-z0-9_\-]+)?\b|\bcredentials\.(?:json|toml)\b|\.(?:pem|key|pfx|p12|kdbx|ppk|jks|dpapi)\b|\.(?:git-credentials|netrc|npmrc|pypirc)\b|gemini_api_key|api_key\.dpapi|\baccount_credentials|\bprovider_vault|\bpersonal_kb|(?:appdata[\\/]+roaming|\$\{?env:appdata\}?|%appdata%)[\\/]+deskdive\b|\bcrypt32(?:\.dll)?\b|\bwin32crypt\b|agent-desktop-apps\.json|\.ssh[\\/]+id_|[\\/]\.ssh(?:[\\/]|$)|\blogin\s+data\b|\bweb\s+data(?:-journal)?\b|\bsecure\s+preferences\b|\blocal\s+state\b|\bcookies(?:-journal)?\b|\btdata\b|microsoft[\\/]+protect|[\\/]+protect\b|cryptunprotectdata|protecteddata|key4\.db|logins\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.gnupg[\\/]|(?:^|[\s""'=:;(\[,|{])env\s*:|\benvironment\s*::|\bgetenvironmentvariables?\b|\bcmd(?:\.exe)?\b[^\r\n]*?[-/][ckr](?:\s*[""'(]*\s*|(?:\s|[""'(])[^\r\n]*?[&|(\s""'])set\b)",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         // Shell hard-block patterns for clipboard text/data/image exfiltration
         // (strictly NO Get-Clipboard/gcb/GetClipboardData/OpenClipboard/GetText/GetData/GetDataObject/GetFileDropList/GetContent/GetImage in ANY order or alias)
         private static readonly Regex ShellClipboardExfilHardBlockRegex = new Regex(
             @"(?i)(?:\bget-clipboard\b|\bgcb\b|\bgetclipboarddata\b|\bopenclipboard\b|\bgetdataobject\s*\(|\bgetfiledroplist\s*\(|::\s*(?:gettext|getdata|getdataobject|getfiledroplist|getcontent|getimage|getaudiostream)\b|\bclipboard\b.*?\b(?:gettext|getdata|getdataobject|getfiledroplist|getcontent|getimage|getaudiostream)\b|\b(?:gettext|getdata|getdataobject|getfiledroplist|getcontent|getimage|getaudiostream)\b.*?\bclipboard\b)",
-            RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         // Colon-less local CDP port 9222 detector in shell commands (e.g. -Port 9222, TcpClient('127.0.0.1', 9222), localhost 9222)
         private static readonly Regex StandalonePort9222Regex = new Regex(
             @"(?<![0-9])9222(?![0-9])",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex ColonlessCdpContextRegex = new Regex(
             @"(?i)(?:[-/](?:local|remote)?port\b|\bport\s*[:=]\s*9222(?![0-9])|\b(?:127(?:\.\d{1,3}){3}|localhost|ip6-localhost|ip6-loopback|0\.0\.0\.0)\b|(?:^|[\s""'(\[,=])::1(?=$|[\s""')\],;/])|\b(?:tcpclient|udpclient|socket|sockets|connect|create_connection|test-netconnection|tnc|nc|ncat|netcat|telnet|socat|http|https|ws|wss|websocket|wscat|curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod|webclient|httpclient|chrome|chromium|msedge|edge|opera|brave|vivaldi|electron|antigravity|cdp|devtools|debugger|remote-debugging)\b)",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         // Safe read-only Add-Type for WinForms/WPF Clipboard assembly ONLY (no -TypeDefinition / -Path / C# compile)
         private static readonly Regex SafeClipboardAddTypeStmtRegex = new Regex(
             @"^(?i)Add-Type\s+-(?:AssemblyName|Assembly)\s+(?:System\.Windows\.Forms|PresentationCore|System\.Drawing|'(?:System\.Windows\.Forms|PresentationCore|System\.Drawing)'|""(?:System\.Windows\.Forms|PresentationCore|System\.Drawing)"")(?:\s*,\s*(?:System\.Windows\.Forms|PresentationCore|System\.Drawing|'(?:System\.Windows\.Forms|PresentationCore|System\.Drawing)'|""(?:System\.Windows\.Forms|PresentationCore|System\.Drawing)""))*$",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         // Safe read-only Clipboard::ContainsImage() existence probe (strictly NO GetText/GetData/GetImage/Get-Clipboard)
         private static readonly Regex SafeClipboardContainsImageStmtRegex = new Regex(
             @"^(?i)(?:(?:Write-Output|Write-Host|echo)\s+)?(?:\(\s*)?(?:(?:'[A-Za-z0-9_=\-:\s]{0,40}'|""[A-Za-z0-9_=\-:\s]{0,40}"")\s*\+\s*)?\[(?:System\.)?Windows(?:\.Forms)?\.Clipboard\]\s*::\s*ContainsImage\s*\(\s*\)(?:\s*\))?(?:\s*\|\s*Out-String)?$",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         // Safe read-only interpolated string containing ONLY $([...Clipboard]::ContainsImage())
         private static readonly Regex SafeClipboardContainsImageInterpStmtRegex = new Regex(
             @"^(?i)(?:(?:Write-Output|Write-Host|echo)\s+)?""[A-Za-z0-9_=\-:\s]{0,40}\$\(\s*\[(?:System\.)?Windows(?:\.Forms)?\.Clipboard\]\s*::\s*ContainsImage\s*\(\s*\)\s*\)[A-Za-z0-9_=\-:\s]{0,20}""(?:\s*\|\s*Out-String)?$",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         // Safe screenshots directory patterns (strictly Pictures\Screenshots, Рисунки\Screenshots, or OneDrive variants; NO traversal/secrets)
         private static readonly Regex SafeScreenshotsDirPathRegex = new Regex(
             @"^(?i)(?:\$env:USERPROFILE\\(?:OneDrive(?: - [A-Za-z0-9_\u0400-\u04FF ]{1,32})?\\)?|\$env:OneDrive\\|%USERPROFILE%\\(?:OneDrive(?: - [A-Za-z0-9_\u0400-\u04FF ]{1,32})?\\)?|~\\(?:OneDrive(?: - [A-Za-z0-9_\u0400-\u04FF ]{1,32})?\\)?|\$HOME\\(?:OneDrive(?: - [A-Za-z0-9_\u0400-\u04FF ]{1,32})?\\)?|[A-Za-z]:\\Users\\[^\\/:*?""<>|\s][^\\/:*?""<>|]{0,80}\\(?:OneDrive(?: - [A-Za-z0-9_\u0400-\u04FF ]{1,32})?\\)?|(?:OneDrive\\)?)(?:Pictures|Рисунки)\\(?:Screenshots|Снимки экрана)(?:\\(?:\*|\*\.(?:png|jpg|jpeg|bmp|webp|gif)))?$",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex SafeScreenshotsFilterPatternRegex = new Regex(
             @"^[A-Za-z0-9_.*?,\-\s]{1,48}$",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex SafeDigitsRegex = new Regex(
             @"^\d{1,4}$",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex SafeWhereLiteralRegex = new Regex(
             @"^(?i)(?:\$true|\$false|\d{1,12}|'[A-Za-z0-9_.*?\-\\()|^$+]{1,48}'|""[A-Za-z0-9_.*?\-\\()|^$+]{1,48}""|\.[A-Za-z0-9]{1,8})$",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly HashSet<string> SafeScreenshotsListCmdlets = new HashSet<string>(
             new string[] { "get-childitem", "gci", "dir", "ls" },
@@ -495,19 +534,23 @@ namespace DeskDiveTray
         // Shell high-risk patterns requiring 1-click inline confirmation
         private static readonly Regex ShellDownloadExecRegex = new Regex(
             @"(?i)(?:\b(?:iex|invoke-expression)\b.*?\b(?:iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|downloadfile|webclient|curl|wget)\b|\b(?:iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|downloadfile|webclient|curl|wget)\b.*?(?:\||;|\r|\n).*?\b(?:iex|invoke-expression)\b)",
-            RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex ShellEncodedCommandRegex = new Regex(
             @"(?i)(?:^|\s)[-/\u2013\u2014\u2015](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?:\s|:|$)",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex ShellDestructiveOrPersistenceRegex = new Regex(
             @"(?i)(?:\bvssadmin\b.*?\b(?:delete|resize)\b|\bwbadmin\b.*?\bdelete\b|\b(?:format-volume|clear-disk|initialize-disk|diskpart)\b|\bbcdedit\b|\bwevtutil\b\s+cl\b|\bclear-eventlog\b|\b(?:set|add|remove)-mppreference\b|\bdisablerealtimemonitoring\b|\bschtasks(?:\.exe)?\b.*?/create\b|\bregister-scheduledtask\b|currentversion[\\/]+run(?:once)?\b|start\s+menu[\\/]+programs[\\/]+startup\b|[\\/]+startup(?:\b|[\\/])|\bnew-service\b|\bsc(?:\.exe)?\s+create\b|\bcipher\s+/w\b|\b(?:stop-computer|restart-computer)\b|\bshutdown(?:\.exe)?\b\s+[-/][sr]\b)",
-            RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         private static readonly Regex ShellRecursiveForceDeleteRegex = new Regex(
             @"(?i)\b(?:remove-item|rm|ri|del|erase|rd|rmdir)\b(?:(?=.*?(?:\s-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?\b|(?:\s|(?<=rd|rmdir|del|erase)|/[a-z])/s(?=$|[\s/""'])))(?=.*?(?:\s-fo(?:r(?:c(?:e)?)?)?\b|(?:\s|(?<=rd|rmdir|del|erase)|/[a-z])/q(?=$|[\s/""'])))|(?=.*?(?:\s-rf\b|\s-fr\b)))",
-            RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled);
+            RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled,
+            ScrubRegexTimeout);
 
         static SecurityPolicy()
         {
@@ -567,6 +610,20 @@ namespace DeskDiveTray
             return ScrubSecretsForLog(text);
         }
 
+        private static bool TryScrubRegex(Regex regex, ref string value, string replacement)
+        {
+            try
+            {
+                value = regex.Replace(value, replacement);
+                return true;
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                value = "[redacted_timeout]";
+                return false;
+            }
+        }
+
         private static string ScrubSecretsInternal(string text, bool stripNewlines)
         {
             if (string.IsNullOrEmpty(text)) return string.Empty;
@@ -590,53 +647,57 @@ namespace DeskDiveTray
                 }
             }
 
+            // R3-COMBAT-MIN-01: Guard every regex evaluation against global REGEX_DEFAULT_MATCH_TIMEOUT (500ms),
+            // failing closed to "[redacted_timeout]" on any matched sensitive path so scrubbing can never throw.
             if (s.IndexOf("AIza", StringComparison.Ordinal) >= 0)
             {
-                s = GoogleApiKeyRegex.Replace(s, "[REDACTED_API_KEY]");
+                if (!TryScrubRegex(GoogleApiKeyRegex, ref s, "[REDACTED_API_KEY]")) return "[redacted_timeout]";
             }
             if (s.IndexOf("AQ.", StringComparison.Ordinal) >= 0)
             {
-                s = GoogleAqApiKeyRegex.Replace(s, "[REDACTED_API_KEY]");
+                if (!TryScrubRegex(GoogleAqApiKeyRegex, ref s, "[REDACTED_API_KEY]")) return "[redacted_timeout]";
             }
             if (s.IndexOf("sk-", StringComparison.Ordinal) >= 0)
             {
-                s = OpenAiOrSkKeyRegex.Replace(s, "[REDACTED_API_KEY]");
+                if (!TryScrubRegex(OpenAiOrSkKeyRegex, ref s, "[REDACTED_API_KEY]")) return "[redacted_timeout]";
             }
             if (s.IndexOf("gh", StringComparison.Ordinal) >= 0 || s.IndexOf("github_pat_", StringComparison.Ordinal) >= 0)
             {
-                s = GitHubTokenRegex.Replace(s, "[REDACTED_TOKEN]");
+                if (!TryScrubRegex(GitHubTokenRegex, ref s, "[REDACTED_TOKEN]")) return "[redacted_timeout]";
             }
             if (s.IndexOf("AKIA", StringComparison.Ordinal) >= 0)
             {
-                s = AwsKeyRegex.Replace(s, "[REDACTED_AWS_KEY]");
+                if (!TryScrubRegex(AwsKeyRegex, ref s, "[REDACTED_AWS_KEY]")) return "[redacted_timeout]";
             }
             if (s.IndexOf("bearer", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                s = BearerTokenRegex.Replace(s, "$1[REDACTED_TOKEN]");
+                if (!TryScrubRegex(BearerTokenRegex, ref s, "$1[REDACTED_TOKEN]")) return "[redacted_timeout]";
             }
             if (s.IndexOf("xox", StringComparison.Ordinal) >= 0)
             {
-                s = SlackTokenRegex.Replace(s, "[REDACTED_TOKEN]");
+                if (!TryScrubRegex(SlackTokenRegex, ref s, "[REDACTED_TOKEN]")) return "[redacted_timeout]";
             }
             if (s.IndexOf(':') >= 0)
             {
-                s = TelegramBotTokenRegex.Replace(s, "[REDACTED_TOKEN]");
+                if (!TryScrubRegex(TelegramBotTokenRegex, ref s, "[REDACTED_TOKEN]")) return "[redacted_timeout]";
             }
             if (s.IndexOf("eyJ", StringComparison.Ordinal) >= 0)
             {
-                s = JwtTokenRegex.Replace(s, "[REDACTED_JWT]");
+                if (!TryScrubRegex(JwtTokenRegex, ref s, "[REDACTED_JWT]")) return "[redacted_timeout]";
             }
             if (s.IndexOf("key", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 s.IndexOf("secret", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 s.IndexOf("token", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 s.IndexOf("pass", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                s.IndexOf("парол", StringComparison.OrdinalIgnoreCase) >= 0)
+                s.IndexOf("парол", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("токен", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("секрет", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                s = KeyHeaderOrEnvRegex.Replace(s, "$1[REDACTED_API_KEY]");
+                if (!TryScrubRegex(KeyHeaderOrEnvRegex, ref s, "$1[REDACTED_API_KEY]")) return "[redacted_timeout]";
             }
             if (s.IndexOf('?') >= 0 || s.IndexOf('&') >= 0)
             {
-                s = QuerySecretParamRegex.Replace(s, "$1[REDACTED]");
+                if (!TryScrubRegex(QuerySecretParamRegex, ref s, "$1[REDACTED]")) return "[redacted_timeout]";
             }
             if (HasAnyAsciiDigit(s))
             {
@@ -649,9 +710,9 @@ namespace DeskDiveTray
                     s.IndexOf("code", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     s.IndexOf("эсэмэс", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    s = OtpAfterLabelRegex.Replace(s, "$1[REDACTED_OTP]");
-                    s = OtpSplitLabelRegex.Replace(s, "$1[REDACTED_OTP]$2");
-                    s = OtpBeforeLabelRegex.Replace(s, "[REDACTED_OTP]$1");
+                    if (!TryScrubRegex(OtpAfterLabelRegex, ref s, "$1[REDACTED_OTP]")) return "[redacted_timeout]";
+                    if (!TryScrubRegex(OtpSplitLabelRegex, ref s, "$1[REDACTED_OTP]$2")) return "[redacted_timeout]";
+                    if (!TryScrubRegex(OtpBeforeLabelRegex, ref s, "[REDACTED_OTP]$1")) return "[redacted_timeout]";
                 }
                 if (s.IndexOf("парол", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     s.IndexOf("password", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -659,8 +720,8 @@ namespace DeskDiveTray
                     s.IndexOf("пин", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     s.IndexOf("pin", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    s = LeadingPasswordOrPinRegex.Replace(s, "$1[REDACTED_SECRET]");
-                    s = TrailingPasswordOrPinRegex.Replace(s, "[REDACTED_SECRET]$1");
+                    if (!TryScrubRegex(LeadingPasswordOrPinRegex, ref s, "$1[REDACTED_SECRET]")) return "[redacted_timeout]";
+                    if (!TryScrubRegex(TrailingPasswordOrPinRegex, ref s, "[REDACTED_SECRET]$1")) return "[redacted_timeout]";
                 }
             }
 
@@ -819,16 +880,37 @@ namespace DeskDiveTray
 
             if (s.IndexOf("UNTRUSTED_", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                s = FlatUntrustedBracketRegex.Replace(s, "[DATA_BOUNDARY");
-                s = UntrustedMarkerRegex.Replace(s, "[DATA_]");
+                try
+                {
+                    s = FlatUntrustedBracketRegex.Replace(s, "[DATA_BOUNDARY");
+                    s = UntrustedMarkerRegex.Replace(s, "[DATA_]");
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    s = ReplaceOrdinalIgnoreCase(s, "UNTRUSTED_", "[DATA_]");
+                }
             }
             if (s.IndexOf("КОМАНДА", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                s = UserCmdStartMarkerRegex.Replace(s, "[КОМАНДА]");
+                try
+                {
+                    s = UserCmdStartMarkerRegex.Replace(s, "[КОМАНДА]");
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    s = ReplaceOrdinalIgnoreCase(s, "КОМАНДА", "[КОМАНДА]");
+                }
             }
             if (s.IndexOf("КОНЕЦ", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                s = UserCmdEndMarkerRegex.Replace(s, "[КОНЕЦ]");
+                try
+                {
+                    s = UserCmdEndMarkerRegex.Replace(s, "[КОНЕЦ]");
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    s = ReplaceOrdinalIgnoreCase(s, "КОНЕЦ", "[КОНЕЦ]");
+                }
             }
 
             if (s.IndexOf('[') >= 0)
@@ -953,17 +1035,26 @@ namespace DeskDiveTray
                 string rightRaw = scrubbed.Substring(pipeIdx + 1);
 
                 var hwndTokens = new List<string>();
-                MatchCollection hwndMatches = HwndTokenRegex.Matches(rightRaw);
-                for (int i = 0; i < hwndMatches.Count; i++)
+                string rightWithoutHwnd;
+                try
                 {
-                    string tok = hwndMatches[i].Value;
-                    if (!string.IsNullOrEmpty(tok))
+                    MatchCollection hwndMatches = HwndTokenRegex.Matches(rightRaw);
+                    for (int i = 0; i < hwndMatches.Count; i++)
                     {
-                        hwndTokens.Add(tok);
+                        string tok = hwndMatches[i].Value;
+                        if (!string.IsNullOrEmpty(tok))
+                        {
+                            hwndTokens.Add(tok);
+                        }
                     }
-                }
 
-                string rightWithoutHwnd = HwndTokenRegex.Replace(rightRaw, string.Empty).Trim();
+                    rightWithoutHwnd = HwndTokenRegex.Replace(rightRaw, string.Empty).Trim();
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    hwndTokens.Clear();
+                    rightWithoutHwnd = "[redacted_timeout]";
+                }
                 var outSb = new StringBuilder(leftPart.Length + 48);
                 if (leftPart.Length > 0)
                 {

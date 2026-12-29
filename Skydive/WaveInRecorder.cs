@@ -139,17 +139,20 @@ namespace DeskDiveTray
         internal const int StreamingDialogShortSpeechSilenceChunks = 20; // Legacy v11 ABI constant (1000ms) preserved for v11_g07
         internal const int DialogLongSpeechSilenceChunks = 25;          // 1250ms long-dictation tail (voicedMs >= 4200 || speechDurationMs >= 5000)
         internal const int DialogVeryLongSpeechSilenceChunks = 30;      // 1500ms very-long-dictation tail (voicedMs >= 5000)
+        internal const int DictationPauseToleranceBaseSilenceChunks = 44;     // 2200ms thinking-pause grace when DictationPauseToleranceActive (v16)
+        internal const int DictationPauseToleranceLongSilenceChunks = 48;     // 2400ms extended thinking-pause grace for medium/long dictation (v16)
+        internal const int DictationPauseToleranceVeryLongSilenceChunks = 52; // 2600ms max thinking-pause grace for very long uncut dictation (v16)
         private const int ShortCommandMaxVoicedMs = 2000;
         private const int ShortCommandMaxDurationMs = 2600;
         private const int MediumCommandMaxVoicedMs = 4200;
         private const int LongDictationMinDurationMs = 5000;
         private const int VeryLongSpeechVoicedMs = 5000;
         private const int NoSpeechTimeoutChunks = 190;                  // 9.5s no-speech auto-cancel (single-shot mode only)
-        internal const int MaxUtteranceChunksV12 = 1200;                // 60s continuous uncut dictation (v12)
-        private const int MaxChunks = MaxUtteranceChunksV12;            // 60s soft safety cap per utterance (utteranceChunks only)
+        internal const int MaxUtteranceChunksV12 = 2400;                // 120s continuous uncut dictation (v16, raised from 1200)
+        private const int MaxChunks = MaxUtteranceChunksV12;            // 120s soft safety cap per utterance (utteranceChunks only)
         internal const int SoftCapGraceChunks = 24;                     // +1200ms soft-boundary grace when actively voiced at MaxChunks
         private const int SoftCapSilenceBoundaryChunks = 3;             // 150ms natural breath/silence boundary during soft-cap grace (>100ms plosive closure)
-        private const int MaxPcmBytes = BytesPerSecond * 66;            // Accommodates full 60s utterance + 1.2s soft-cap grace + pre-roll
+        private const int MaxPcmBytes = BytesPerSecond * 126;           // Accommodates full 120s utterance + 1.2s soft-cap grace + pre-roll
         private const int ContinuousPreSpeechKeepBytes = BytesPerMs * 400; // Keep 400ms rolling pre-roll in continuous mode
         private const int ContinuousPreSpeechCompactAt = BytesPerSecond * 2;
         private const double LevelChangeDeadband = 0.025;               // 0 LevelChanged events/sec in silence
@@ -299,6 +302,7 @@ namespace DeskDiveTray
         private long _stopEpoch = 0;
 
         public volatile bool FastBargeInMode = false;
+        public volatile bool DictationPauseToleranceActive = false;
 
         public event Action SpeechStarted;
         public event Action SpeechEnded;
@@ -542,6 +546,22 @@ namespace DeskDiveTray
 
         internal int GetAdaptiveSilenceTailChunks(int speechDurationMs, int voicedMs)
         {
+            // v16: Dynamically extend thinking-pause silence tolerance (~2200-2600ms) while
+            // live ASR partial indicates dictation or an incomplete thought pause, keeping normal
+            // short commands fast (450-650ms) when false.
+            if (DictationPauseToleranceActive)
+            {
+                if (voicedMs >= VeryLongSpeechVoicedMs)
+                {
+                    return DictationPauseToleranceVeryLongSilenceChunks;
+                }
+                if (voicedMs >= ShortCommandMaxVoicedMs || speechDurationMs >= ShortCommandMaxDurationMs)
+                {
+                    return DictationPauseToleranceLongSilenceChunks;
+                }
+                return DictationPauseToleranceBaseSilenceChunks;
+            }
+
             if (FastBargeInMode)
             {
                 if (speechDurationMs <= FastBargeInShortMaxMs)
@@ -563,7 +583,7 @@ namespace DeskDiveTray
                     : ShortSpeechSilenceChunks;
             }
 
-            // Preserve 1250-1500ms tail for long dictations so 60-66s speech never chops mid-breath
+            // Preserve 1250-1500ms tail for long dictations so 120s speech never chops mid-breath
             if (voicedMs >= VeryLongSpeechVoicedMs)
             {
                 return DialogVeryLongSpeechSilenceChunks;
@@ -863,6 +883,7 @@ namespace DeskDiveTray
                                                 speechEndByte,
                                                 utteranceStartTickMs);
                                             PreserveContinuousPreRoll(pcm);
+                                            DictationPauseToleranceActive = false;
                                             hadSpeech = false;
                                             utteranceChunks = 0;
                                             speechChunks = 0;
@@ -1064,6 +1085,7 @@ namespace DeskDiveTray
                                                     speechEndByte,
                                                     utteranceStartTickMs);
                                                 PreserveContinuousPreRoll(pcm);
+                                                DictationPauseToleranceActive = false;
                                                 hadSpeech = false;
                                                 utteranceChunks = 0;
                                                 speechChunks = 0;
@@ -1183,6 +1205,7 @@ namespace DeskDiveTray
                                             speechEndByte,
                                             utteranceStartTickMs);
                                         PreserveContinuousPreRoll(pcm);
+                                        DictationPauseToleranceActive = false;
                                         hadSpeech = false;
                                         utteranceChunks = 0;
                                         speechChunks = 0;
@@ -1593,6 +1616,7 @@ namespace DeskDiveTray
 
                 if (!_disposed && !superseded)
                 {
+                    DictationPauseToleranceActive = false;
                     EmitLevelIfChanged(0.0, ref lastEmittedLevel);
 
                     if (!string.IsNullOrEmpty(errMsg))

@@ -38,6 +38,8 @@ namespace DeskDiveTray
         private const int FrameBytes = BytesPerMs * FrameMs;                 // 3200 B (100ms)
         internal const int AutoEndSilenceMs = 1750;                          // Safety fallback > WaveInRecorder 1600ms long-dictation dialog tail (never preempts SpeechEnded)
         private const int AutoEndSilenceBytes = BytesPerMs * AutoEndSilenceMs;
+        internal const int DictationAutoEndSilenceMs = 2800;                 // Thinking-pause tolerance > WaveInRecorder 2200-2600ms dictation tail
+        internal const int DictationAutoEndSilenceBytes = BytesPerMs * DictationAutoEndSilenceMs;
         private const ulong ActivePartialSpeechWindowMs = 1400UL;
         private const ulong ActiveServerActivityWindowMs = 8000UL;
         private const int UnackedConfirmedTurnsStallThreshold = 3;
@@ -163,6 +165,7 @@ namespace DeskDiveTray
         private volatile bool _isConnected = false;
         private volatile string _activeModel = string.Empty;
         private volatile bool _isEnabled = true;
+        public volatile bool DictationPauseToleranceActive;
         private volatile bool _disposed = false;
         private volatile bool _waitForSpeechBeforeReconnect = false;
         private volatile bool _reconnectAfterTurn = false;
@@ -442,7 +445,10 @@ namespace DeskDiveTray
                     else
                     {
                         _trailingSilentBytes += copyLen;
-                        if (_trailingSilentBytes >= AutoEndSilenceBytes)
+                        int autoEndLimitBytes = DictationPauseToleranceActive
+                            ? DictationAutoEndSilenceBytes
+                            : AutoEndSilenceBytes;
+                        if (_trailingSilentBytes >= autoEndLimitBytes)
                         {
                             EndSpeechLocked(nowTick, ref shouldSignal);
                             speechAutoEnded = true;

@@ -738,6 +738,12 @@ namespace DeskDiveTray
         private const string ApiHost = "https://generativelanguage.googleapis.com/";
         private const string ApiModelsPrefix = "https://generativelanguage.googleapis.com/v1beta/models/";
 
+        internal const int SmartFastPrimaryHedgeDelayMs = 1500;
+        internal const int DeepSmartPrimaryHedgeDelayMs = 2000;
+        internal const int AdaptivePromotedLeadHedgeDelayMs = 2000;
+        internal const int AdaptiveHedgeWinsToPromote = 2;
+        internal const ulong AdaptiveFastPromotionTtlMs = 120000UL;
+
         private const int AsrTimeoutMsBg = 4800;
         private const int AsrTimeoutMsInteractive = 6200;
         private const int AsrHedgeMs = 2600;
@@ -813,10 +819,10 @@ namespace DeskDiveTray
             "gemini-3.5-flash-lite"
         };
 
-        // v13 Agent chains: gemini-3-flash-preview PRIMARY (LOW/MINIMAL/MEDIUM) -> gemini-3.1-flash-lite / gemini-3.5-flash-lite
+        // v16 Agent chains: gemini-3-flash-preview PRIMARY (LOW/MINIMAL/MEDIUM) with accelerated hedge (1500ms/2000ms) -> flash-lite fallback
         private static readonly ModelSpec[] SmartFastChain = new ModelSpec[]
         {
-            new ModelSpec("gemini-3-flash-preview", "LOW", 8500, 1536, 4000),
+            new ModelSpec("gemini-3-flash-preview", "LOW", 8500, 1536, SmartFastPrimaryHedgeDelayMs),
             new ModelSpec("gemini-3.1-flash-lite", "LOW", 6500, 1024, 3200),
             new ModelSpec("gemini-3.5-flash-lite", "LOW", 6500, 1024, 0)
         };
@@ -830,7 +836,7 @@ namespace DeskDiveTray
 
         private static readonly ModelSpec[] DeepSmartChain = new ModelSpec[]
         {
-            new ModelSpec("gemini-3-flash-preview", "MEDIUM", 14000, 2048, 6500),
+            new ModelSpec("gemini-3-flash-preview", "MEDIUM", 14000, 2048, DeepSmartPrimaryHedgeDelayMs),
             new ModelSpec("gemini-3.5-flash-lite", "MEDIUM", 10000, 1536, 0),
             new ModelSpec("gemini-3.1-flash-lite", "MEDIUM", 10000, 1536, 0)
         };
@@ -870,6 +876,14 @@ namespace DeskDiveTray
             }
         }
 
+        private sealed class AdaptiveHedgePromotionState
+        {
+            public int ConsecutiveHedgeWins;
+            public string LastHedgeWinnerModel;
+            public string PromotedModel;
+            public ulong PromotedUntilMs;
+        }
+
         private readonly object _stateLock = new object();
         private readonly object _cliProbeCacheLock = new object();
         private readonly Dictionary<string, ulong> _cooldownUntilMs = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
@@ -880,6 +894,7 @@ namespace DeskDiveTray
         private readonly Dictionary<string, double> _ewmaLatencyMs = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, ulong> _demotedUntilMs = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Queue<ulong>> _sentTimestampsByModel = new Dictionary<string, Queue<ulong>>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, AdaptiveHedgePromotionState> _adaptiveHedgeState = new Dictionary<string, AdaptiveHedgePromotionState>(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _noThinkingModels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Random _jitterRng = new Random();
         private readonly LiveMultimodalBrain _liveBrain = new LiveMultimodalBrain();
@@ -976,6 +991,7 @@ namespace DeskDiveTray
                 _last503TickByModel.Clear();
                 _consecutiveZeroErrors.Clear();
                 _demotedUntilMs.Clear();
+                _adaptiveHedgeState.Clear();
                 _hedgeDisabledUntilMs = 0UL;
                 _apiKey = null;
             }
@@ -3723,7 +3739,7 @@ namespace DeskDiveTray
                     !IsHedgeCircuitBreakerActive() &&
                     (idx + 1 < orderedSpecs.Length) &&
                     (IsLiteModel(primary.Model) || IsFlashPreviewModel(primary.Model)) &&
-                    IsLiteModel(orderedSpecs[idx + 1].Model) &&
+                    (IsLiteModel(orderedSpecs[idx + 1].Model) || IsFlashPreviewModel(orderedSpecs[idx + 1].Model)) &&
                     !IsModelCooledDown(orderedSpecs[idx + 1].Model) &&
                     secondaryKeys != null &&
                     secondaryKeys.Count == 1 &&
@@ -3746,6 +3762,7 @@ namespace DeskDiveTray
 
                     if (winner != null && winner.Parsed != null)
                     {
+                        RecordHedgeOutcome(primary.Model, winner.Model, winner.WasHedgeWinner);
                         totalSw.Stop();
                         usedModel = winner.Model;
                         _lastServedModel = winner.Model ?? string.Empty;
@@ -3771,6 +3788,7 @@ namespace DeskDiveTray
                         cancel);
                     if (single != null && single.Parsed != null)
                     {
+                        RecordHedgeOutcome(single.Model, single.Model, false);
                         totalSw.Stop();
                         usedModel = single.Model;
                         _lastServedModel = single.Model ?? string.Empty;
@@ -6148,21 +6166,25 @@ namespace DeskDiveTray
             {
                 if (string.Equals(effectiveThinking, "MINIMAL", StringComparison.OrdinalIgnoreCase))
                 {
-                    return 3200;
+                    return SmartFastPrimaryHedgeDelayMs;
                 }
                 if (string.Equals(effectiveThinking, "LOW", StringComparison.OrdinalIgnoreCase))
                 {
-                    return 4000;
+                    return SmartFastPrimaryHedgeDelayMs;
                 }
                 if (string.Equals(effectiveThinking, "MEDIUM", StringComparison.OrdinalIgnoreCase))
                 {
-                    return 6500;
+                    return DeepSmartPrimaryHedgeDelayMs;
                 }
                 if (string.Equals(effectiveThinking, "HIGH", StringComparison.OrdinalIgnoreCase))
                 {
-                    return 7500;
+                    return DeepSmartPrimaryHedgeDelayMs;
                 }
                 return spec.HedgeDelayMs;
+            }
+            if (spec.HedgeDelayMs == AdaptivePromotedLeadHedgeDelayMs)
+            {
+                return AdaptivePromotedLeadHedgeDelayMs;
             }
             if (string.Equals(effectiveThinking, "MINIMAL", StringComparison.OrdinalIgnoreCase))
             {
@@ -6551,6 +6573,161 @@ namespace DeskDiveTray
             return names;
         }
 
+        public void RecordHedgeOutcome(string primaryModel, string winnerModel, bool wasHedgeWinner)
+        {
+            string primary = (primaryModel ?? string.Empty).Trim();
+            string winner = (winnerModel ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(primary) || string.IsNullOrEmpty(winner))
+            {
+                return;
+            }
+
+            ulong nowMs = NativeMethods.GetTickCount64();
+            bool logPromoted = false;
+            int loggedWins = 0;
+            bool logReset = false;
+            string resetPrimary = string.Empty;
+            string resetPrevPromoted = string.Empty;
+
+            lock (_stateLock)
+            {
+                // If winnerModel was previously demoted by adaptive promotion, it has recovered: reset cleanly.
+                AdaptiveHedgePromotionState winnerAsPrimaryState;
+                if (_adaptiveHedgeState.TryGetValue(winner, out winnerAsPrimaryState) && winnerAsPrimaryState != null)
+                {
+                    bool wasWinnerPromoted =
+                        winnerAsPrimaryState.PromotedUntilMs != 0UL &&
+                        nowMs < winnerAsPrimaryState.PromotedUntilMs &&
+                        !string.IsNullOrEmpty(winnerAsPrimaryState.PromotedModel);
+                    if (wasWinnerPromoted)
+                    {
+                        logReset = true;
+                        resetPrimary = winner;
+                        resetPrevPromoted = winnerAsPrimaryState.PromotedModel;
+                    }
+                    winnerAsPrimaryState.ConsecutiveHedgeWins = 0;
+                    winnerAsPrimaryState.LastHedgeWinnerModel = string.Empty;
+                    winnerAsPrimaryState.PromotedModel = string.Empty;
+                    winnerAsPrimaryState.PromotedUntilMs = 0UL;
+                }
+
+                if (!string.Equals(primary, winner, StringComparison.OrdinalIgnoreCase) &&
+                    wasHedgeWinner &&
+                    IsLiteModel(winner))
+                {
+                    AdaptiveHedgePromotionState st;
+                    if (!_adaptiveHedgeState.TryGetValue(primary, out st) || st == null)
+                    {
+                        st = new AdaptiveHedgePromotionState();
+                        _adaptiveHedgeState[primary] = st;
+                    }
+
+                    if (st.PromotedUntilMs != 0UL && nowMs >= st.PromotedUntilMs)
+                    {
+                        st.ConsecutiveHedgeWins = 0;
+                        st.LastHedgeWinnerModel = string.Empty;
+                        st.PromotedModel = string.Empty;
+                        st.PromotedUntilMs = 0UL;
+                    }
+
+                    bool alreadyPromotedSame =
+                        st.PromotedUntilMs != 0UL &&
+                        nowMs < st.PromotedUntilMs &&
+                        string.Equals(st.PromotedModel, winner, StringComparison.OrdinalIgnoreCase);
+
+                    if (string.Equals(st.LastHedgeWinnerModel, winner, StringComparison.OrdinalIgnoreCase))
+                    {
+                        st.ConsecutiveHedgeWins++;
+                    }
+                    else
+                    {
+                        st.LastHedgeWinnerModel = winner;
+                        st.ConsecutiveHedgeWins = 1;
+                    }
+
+                    if (st.ConsecutiveHedgeWins >= AdaptiveHedgeWinsToPromote)
+                    {
+                        st.PromotedModel = winner;
+                        st.PromotedUntilMs = nowMs + AdaptiveFastPromotionTtlMs;
+                        if (!alreadyPromotedSame)
+                        {
+                            logPromoted = true;
+                            loggedWins = st.ConsecutiveHedgeWins;
+                        }
+                    }
+                }
+            }
+
+            if (logReset)
+            {
+                TrayLogger.Log(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "API_ADAPTIVE_FAST_RESET primary={0} prev_promoted={1} reason=primary_recovered",
+                    resetPrimary,
+                    resetPrevPromoted));
+            }
+
+            if (logPromoted)
+            {
+                TrayLogger.Log(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "API_ADAPTIVE_FAST_PROMOTED primary={0} promoted={1} wins={2} ttl_sec={3} hedge_ms={4}",
+                    primary,
+                    winner,
+                    loggedWins,
+                    AdaptiveFastPromotionTtlMs / 1000UL,
+                    AdaptivePromotedLeadHedgeDelayMs));
+            }
+        }
+
+        public bool ShouldPreferFastFallbackFirst(string primaryModel)
+        {
+            string primary = (primaryModel ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(primary))
+            {
+                return false;
+            }
+
+            ulong nowMs = NativeMethods.GetTickCount64();
+            string promotedModel;
+            lock (_stateLock)
+            {
+                return TryGetPromotedFastFallbackModelLocked(primary, nowMs, out promotedModel);
+            }
+        }
+
+        private bool TryGetPromotedFastFallbackModelLocked(string primaryModel, ulong nowMs, out string promotedModel)
+        {
+            promotedModel = string.Empty;
+            if (string.IsNullOrEmpty(primaryModel))
+            {
+                return false;
+            }
+
+            AdaptiveHedgePromotionState st;
+            if (!_adaptiveHedgeState.TryGetValue(primaryModel, out st) || st == null)
+            {
+                return false;
+            }
+
+            if (st.PromotedUntilMs == 0UL || string.IsNullOrEmpty(st.PromotedModel))
+            {
+                return false;
+            }
+
+            if (nowMs >= st.PromotedUntilMs)
+            {
+                st.ConsecutiveHedgeWins = 0;
+                st.LastHedgeWinnerModel = string.Empty;
+                st.PromotedModel = string.Empty;
+                st.PromotedUntilMs = 0UL;
+                return false;
+            }
+
+            promotedModel = st.PromotedModel;
+            return true;
+        }
+
         private ModelSpec[] GetOrderedModelChain(bool preferDeepModel, string preferredStickyModel)
         {
             ModelSpec[] baseChain;
@@ -6572,6 +6749,7 @@ namespace DeskDiveTray
             var cooled = new List<ModelSpec>(baseChain.Length);
             ModelSpec stickyReady = null;
             int rpdSkippedCount = 0;
+            string promotedFallbackModel = string.Empty;
 
             lock (_stateLock)
             {
@@ -6582,6 +6760,11 @@ namespace DeskDiveTray
                     (_cooldownUntilMs.TryGetValue(deepPrimaryModel, out deepUntilMs) && nowMs < deepUntilMs) ||
                     (_rpdExhaustedUntilMs.TryGetValue(deepPrimaryModel, out deepRpdUntilMs) && nowMs < deepRpdUntilMs);
                 bool allowSticky = !preferDeepModel || deepFlashCooled;
+
+                if (baseChain.Length > 0)
+                {
+                    TryGetPromotedFastFallbackModelLocked(baseChain[0].Model, nowMs, out promotedFallbackModel);
+                }
 
                 for (int i = 0; i < baseChain.Length; i++)
                 {
@@ -6617,14 +6800,76 @@ namespace DeskDiveTray
                 }
             }
 
-            if (rpdSkippedCount == 0 && cooled.Count == 0 && stickyReady == null)
+            // Skydive v16: Adaptive Fast-Winner Promotion — promote fast fallback to lead with 2000ms hedge back to baseChain[0].
+            ModelSpec promotedLead = null;
+            ModelSpec promotedHedgeTarget = null;
+            if (!string.IsNullOrEmpty(promotedFallbackModel) && baseChain.Length > 0)
+            {
+                ModelSpec matchedFallback = null;
+                if (stickyReady != null &&
+                    string.Equals(stickyReady.Model, promotedFallbackModel, StringComparison.OrdinalIgnoreCase))
+                {
+                    matchedFallback = stickyReady;
+                    stickyReady = null;
+                }
+                else
+                {
+                    for (int i = 0; i < ready.Count; i++)
+                    {
+                        if (string.Equals(ready[i].Model, promotedFallbackModel, StringComparison.OrdinalIgnoreCase))
+                        {
+                            matchedFallback = ready[i];
+                            ready.RemoveAt(i);
+                            break;
+                        }
+                    }
+                }
+
+                if (matchedFallback != null)
+                {
+                    promotedLead = new ModelSpec(
+                        matchedFallback.Model,
+                        matchedFallback.ThinkingLevel,
+                        matchedFallback.TimeoutMs,
+                        matchedFallback.MaxOutputTokens,
+                        AdaptivePromotedLeadHedgeDelayMs);
+
+                    string primaryName = baseChain[0].Model;
+                    if (stickyReady != null &&
+                        string.Equals(stickyReady.Model, primaryName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        promotedHedgeTarget = stickyReady;
+                        stickyReady = null;
+                    }
+                    else
+                    {
+                        for (int i = 0; i < ready.Count; i++)
+                        {
+                            if (string.Equals(ready[i].Model, primaryName, StringComparison.OrdinalIgnoreCase))
+                            {
+                                promotedHedgeTarget = ready[i];
+                                ready.RemoveAt(i);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (rpdSkippedCount == 0 && cooled.Count == 0 && stickyReady == null && promotedLead == null)
             {
                 return baseChain;
             }
 
-            int totalCount = (stickyReady != null ? 1 : 0) + ready.Count + cooled.Count;
+            int totalCount = (promotedLead != null ? 1 : 0) +
+                             (promotedHedgeTarget != null ? 1 : 0) +
+                             (stickyReady != null ? 1 : 0) +
+                             ready.Count +
+                             cooled.Count;
             var result = new ModelSpec[totalCount];
             int idx = 0;
+            if (promotedLead != null) result[idx++] = promotedLead;
+            if (promotedHedgeTarget != null) result[idx++] = promotedHedgeTarget;
             if (stickyReady != null) result[idx++] = stickyReady;
             for (int i = 0; i < ready.Count; i++) result[idx++] = ready[i];
             for (int i = 0; i < cooled.Count; i++) result[idx++] = cooled[i];

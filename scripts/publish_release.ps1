@@ -18,7 +18,7 @@ try {
     # 2. Run CLI verification gates unless skipped
     if (-not $SkipTests) {
         $env:DESKDIVE_ALLOW_CLI_TESTS = "1"
-        foreach ($flag in @("--test-v15", "--test-v14", "--test-v13", "--test-v12-gates", "--test-v11-gates", "--test-v10-gates", "--test-ux")) {
+        foreach ($flag in @("--test-v16", "--test-kb-local", "--test-v15", "--test-v14", "--test-v13", "--test-v12-gates", "--test-v11-gates", "--test-v10-gates", "--test-ux")) {
             & (Join-Path $repoDir "DeskDiveTray.exe") $flag
             if ($LASTEXITCODE -ne 0) { throw "Gate suite failed: $flag" }
         }
@@ -34,7 +34,7 @@ try {
         Copy-Item (Join-Path $repoDir $asset) (Join-Path $relDir $asset) -Force
         Copy-Item (Join-Path $repoDir $asset) $zipStage -Force
     }
-    foreach ($doc in @("skydive_asr_sidecar.py", "README.md", "LICENSE")) {
+    foreach ($doc in @("Launch_DeskDive.bat", "skydive_asr_sidecar.py", "README.md", "LICENSE")) {
         Copy-Item (Join-Path $repoDir $doc) $zipStage -Force
     }
 

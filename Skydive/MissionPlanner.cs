@@ -19,6 +19,7 @@ namespace DeskDiveTray
     {
         public string Id;        // "S1", "S2", ...
         public string Title;     // <= 72 chars concise Russian/original clause
+        public string FullTitle; // Full untruncated Russian/original clause for HUD context summary
         public MissionSubgoalStatus Status;
         public string Evidence;  // <= 140 chars verified evidence
         public string AppHint;   // optional app/domain hint (e.g. "Chrome", "Antigravity", "Opera")
@@ -96,8 +97,8 @@ namespace DeskDiveTray
             RegexOptions.CultureInvariant | RegexOptions.IgnoreCase,
             RegexMatchTimeout);
 
-        // Multi-step explicit marker hints (normalized lowercase, ё -> е)
-        private static readonly string[] ExplicitSequenceMarkers = new string[]
+        // Strong sequential multi-stage markers (excludes spatial/ambiguous bare "дальше" or "в конце")
+        private static readonly string[] StrongSequenceMarkers = new string[]
         {
             "потом",
             "затем",
@@ -105,23 +106,310 @@ namespace DeskDiveTray
             "после этого",
             "после того как",
             "далее",
-            "дальше",
             "и в конце",
-            "в конце",
-            "сначала",
-            "во-первых",
             "во-вторых",
             "в-третьих",
-            "первым делом",
-            "шаг 1",
             "шаг 2",
             "after that",
             "afterwards",
             "and then",
             "finally",
-            "step 1",
             "step 2"
         };
+
+        // Sequence opener markers that qualify when paired with a tail marker ("сначала ... дальше/в конце")
+        private static readonly string[] SequenceLeadMarkers = new string[]
+        {
+            "сначала",
+            "во-первых",
+            "первым делом",
+            "шаг 1",
+            "first",
+            "step 1"
+        };
+
+        // Secondary tail markers valid only when paired with a SequenceLeadMarker
+        private static readonly string[] WeakSequenceTailMarkers = new string[]
+        {
+            "дальше",
+            "в конце",
+            "then"
+        };
+
+        // Spoken leading fillers stripped before question/complaint or dictation opener checks (normalized ё -> е)
+        private static readonly string[] SpokenLeadingFillers = new string[]
+        {
+            "пожалуйста",
+            "плиз",
+            "слушай",
+            "смотри",
+            "короче",
+            "ладно",
+            "давай",
+            "окей",
+            "ок",
+            "о'кей",
+            "ну",
+            "а",
+            "но",
+            "и",
+            "да",
+            "эй",
+            "блин",
+            "погоди",
+            "подожди",
+            "стой",
+            "кстати",
+            "теперь",
+            "сейчас",
+            "скажи",
+            "объясни",
+            "подскажи",
+            "уточни",
+            "скайдайв",
+            "skydive",
+            "hey",
+            "please",
+            "wait",
+            "okay",
+            "ok"
+        };
+
+        // User questions / complaints that must NEVER start a long-horizon mission (normalized ё -> е, flattened punctuation)
+        private static readonly string[] QuestionOrComplaintStarters = new string[]
+        {
+            "почему ",
+            "отчего ",
+            "из-за чего ",
+            "из за чего ",
+            "зачем ",
+            "нафига ",
+            "для чего ",
+            "что ты ",
+            "что вы ",
+            "что это ",
+            "что такое ",
+            "что значит ",
+            "что происходит",
+            "что случилось",
+            "что пошло не так",
+            "что не так",
+            "что за ",
+            "как это ",
+            "как оно ",
+            "как работает",
+            "как устроен",
+            "как мне ",
+            "куда ты ",
+            "где ты ",
+            "откуда ты ",
+            "откуда ",
+            "кто ты ",
+            "кто это ",
+            "когда ты ",
+            "ты почему ",
+            "ты зачем ",
+            "ты что ",
+            "ты куда ",
+            "ты где ",
+            "ты же ",
+            "ты мне не ",
+            "ты ему ",
+            "ты не ",
+            "вы почему ",
+            "вы зачем ",
+            "вы что ",
+            "why ",
+            "what are you ",
+            "what did you ",
+            "what is ",
+            "what happened",
+            "how does ",
+            "how do ",
+            "how is ",
+            "where did you "
+        };
+
+        // Polite execution request starters that may end with '?' yet still express a workflow command
+        private static readonly string[] PoliteRequestStarters = new string[]
+        {
+            "можешь",
+            "сможешь",
+            "не мог бы",
+            "не могла бы",
+            "мог бы",
+            "could you",
+            "can you",
+            "would you"
+        };
+
+        // Direct single-chat prompt dictation / prompt-writing openers (normalized ё -> е, flattened punctuation)
+        private static readonly string[] DirectChatDictationOpeners = new string[]
+        {
+            "напиши агенту",
+            "напиши этому агенту",
+            "напиши в чат",
+            "напиши в этот чат",
+            "напиши в чате",
+            "напиши ему в чат",
+            "напиши ей в чат",
+            "напиши им в чат",
+            "напиши туда в чат",
+            "напиши сюда в чат",
+            "напиши промпт",
+            "напиши в промпт",
+            "напиши в промпте",
+            "напиши ему промпт",
+            "напиши сообщение в чат",
+            "напиши сообщение агенту",
+            "напиши ему сообщение",
+            "напиши ему",
+            "напиши ей",
+            "напиши им",
+            "напиши туда",
+            "в промпте",
+            "в промпт",
+            "в этом промпте",
+            "к этому промпту",
+            "в чат агенту",
+            "в чате агенту",
+            "в чат напиши",
+            "в чате напиши",
+            "в сообщении агенту",
+            "отправь промпт",
+            "отправь этот промпт",
+            "отправь агенту",
+            "отправь этому агенту",
+            "отправь в чат",
+            "отправь в этот чат",
+            "отправь ему в чат",
+            "отправь сообщение в чат",
+            "отправь сообщение агенту",
+            "отправь ему сообщение",
+            "отправь ему",
+            "допиши к этому промпту",
+            "допиши к промпту",
+            "допиши в промпт",
+            "допиши в промпте",
+            "допиши в чат",
+            "допиши в этот чат",
+            "допиши агенту",
+            "допиши ему",
+            "добавь к этому промпту",
+            "добавь к промпту",
+            "добавь в промпт",
+            "добавь в промпте",
+            "добавь в чат",
+            "передай агенту",
+            "передай этому агенту",
+            "передай в чат",
+            "передай ему в чат",
+            "передай ему",
+            "продиктуй",
+            "диктую",
+            "запиши в чат",
+            "введи в чат",
+            "вставь в промпт",
+            "спроси агента",
+            "спроси у агента",
+            "попроси агента",
+            "скажи агенту",
+            "ответь агенту",
+            "ответь в чат",
+            "ответь ему в чат",
+            "write a prompt",
+            "write prompt",
+            "send a prompt",
+            "send prompt",
+            "write to the agent",
+            "write to agent",
+            "add to the prompt",
+            "add to prompt",
+            "in the prompt",
+            "type in chat"
+        };
+
+        // Mid-sentence chat/prompt dictation cues (checked after single-app open prefix)
+        private static readonly string[] MidSentenceChatDictationCues = new string[]
+        {
+            "напиши агенту",
+            "напиши этому агенту",
+            "напиши в чат",
+            "напиши в этот чат",
+            "напиши ему в чат",
+            "напиши туда в чат",
+            "напиши промпт",
+            "напиши в промпт",
+            "напиши в промпте",
+            "напиши сообщение в чат",
+            "напиши ему сообщение",
+            "в промпте",
+            "к этому промпту",
+            "в этом промпте",
+            "отправь промпт",
+            "отправь этот промпт",
+            "отправь агенту",
+            "отправь в чат",
+            "отправь ему в чат",
+            "отправь сообщение в чат",
+            "отправь ему сообщение",
+            "допиши к этому промпту",
+            "допиши к промпту",
+            "допиши в промпт",
+            "допиши в промпте",
+            "допиши в чат",
+            "добавь к этому промпту",
+            "добавь к промпту",
+            "добавь в промпт",
+            "добавь в промпте",
+            "передай агенту",
+            "передай в чат",
+            "продиктуй",
+            "диктую"
+        };
+
+        // Cues that unconditionally edit/dictate prompt content rather than trigger a post-send cross-app transfer
+        private static readonly string[] PromptBodyEditCues = new string[]
+        {
+            "в промпте",
+            "к этому промпту",
+            "в этом промпте",
+            "допиши к этому промпту",
+            "допиши к промпту",
+            "допиши в промпт",
+            "допиши в промпте",
+            "допиши в чат",
+            "добавь к этому промпту",
+            "добавь к промпту",
+            "добавь в промпт",
+            "добавь в промпте",
+            "продиктуй",
+            "диктую"
+        };
+
+        // Words introducing dictated message/prompt content after a chat dictation cue
+        private static readonly string[] DictatedContentIntroducers = new string[]
+        {
+            "что",
+            "чтобы",
+            "пусть",
+            "мол",
+            "о том",
+            "про то",
+            "обязательно напиши",
+            "текст",
+            "следующее",
+            "that"
+        };
+
+        // Browser & web-domain app labels used to distinguish 1 browser + 1 site from genuine multi-app workflows
+        private static readonly HashSet<string> BrowserAppLabels = new HashSet<string>(
+            new string[] { "Chrome", "Opera", "Edge", "Firefox", "Yandex" },
+            StringComparer.Ordinal);
+
+        private static readonly HashSet<string> WebDomainAppLabels = new HashSet<string>(
+            new string[] { "Google", "Gmail", "YouTube", "GitHub", "Vektor", "ChatGPT", "OpenAI", "Claude", "Gemini" },
+            StringComparer.Ordinal);
 
         // Cross-target / transfer markers (normalized lowercase, ё -> е)
         private static readonly string[] CrossTargetTransferMarkers = new string[]
@@ -234,6 +522,27 @@ namespace DeskDiveTray
             "я входила",
             "я заходил",
             "я заходила",
+            "я в него входил",
+            "я в него входила",
+            "я в него заходил",
+            "я в него заходила",
+            "я в нее входил",
+            "я в нее входила",
+            "я в нее заходил",
+            "я в нее заходила",
+            "я туда входил",
+            "я туда входила",
+            "я туда заходил",
+            "я туда заходила",
+            "мы только что с тобой общались",
+            "мы только что общались",
+            "мы с тобой общались",
+            "в котором мы общались",
+            "в котором мы только что общались",
+            "в которой мы общались",
+            "в которой мы только что общались",
+            "где мы общались",
+            "где мы только что общались",
             "я пробовал",
             "я пробовала",
             "мы пробовали",
@@ -768,6 +1077,36 @@ namespace DeskDiveTray
                 return false;
             }
 
+            // Short checkpoint resume utterances (e.g. "Всё, я подтвердил вход, дальше как-то сам")
+            // must resume an existing mission instead of starting a new one.
+            if (wordCount <= 10 && IsCheckpointResumePhrase(trimmed))
+            {
+                return false;
+            }
+
+            // Strip conditional fallback sentences and narrative backstory sentences for workflow analysis.
+            string mainText = ExtractNonConditionalMainText(trimmed);
+            string mainNorm = NormalizeForMatch(mainText);
+            if (mainNorm.Length == 0)
+            {
+                return false;
+            }
+
+            // v16 S3: Questions and complaints ("Почему ты ему написал...", "Что ты делаешь...", "Как это работает...")
+            // are NEVER long-horizon missions.
+            if (IsUserQuestionOrComplaint(trimmed, norm, mainNorm))
+            {
+                return false;
+            }
+
+            // v16 S3: Single-chat dictation and prompt-writing requests ("напиши агенту в чат...",
+            // "в промпте обязательно напиши...", "отправь промпт...", "допиши к этому промпту...")
+            // are NEVER long-horizon missions.
+            if (IsSingleChatDictationCommand(mainText, mainNorm))
+            {
+                return false;
+            }
+
             // Pure conditional hints are steering guidance, NOT new standalone missions.
             if (StartsWithConditionalStarter(norm))
             {
@@ -779,24 +1118,12 @@ namespace DeskDiveTray
                 }
             }
 
-            // Short checkpoint resume utterances (e.g. "Всё, я подтвердил вход, дальше как-то сам")
-            // must resume an existing mission instead of starting a new one.
-            if (wordCount <= 10 && IsCheckpointResumePhrase(trimmed))
-            {
-                return false;
-            }
+            bool hasStrongSeqMarker = HasExplicitSequenceWorkflow(mainNorm);
+            bool hasTransferMarker = ContainsAnyWordBounded(mainNorm, CrossTargetTransferMarkers);
 
-            bool hasSeqMarker = ContainsAnyWordBounded(norm, ExplicitSequenceMarkers)
-                || ContainsWordBounded(norm, "then");
-            bool hasTransferMarker = ContainsAnyWordBounded(norm, CrossTargetTransferMarkers);
-            bool hasSetupAndPattern = HasSetupAndSecondActionPattern(norm);
-            bool hasMultiSentenceMarker = trimmed.IndexOf('\n') >= 0
-                || trimmed.IndexOf(';') >= 0
-                || HasInternalSentencePunctuation(trimmed);
-
-            // Fast exit for short single-step commands (<= 6 words without multi-step markers):
+            // Fast exit for short single-step commands (<= 6 words without explicit sequential or transfer markers):
             // zero decomposition overhead.
-            if (wordCount <= 6 && !hasSeqMarker && !hasTransferMarker && !hasSetupAndPattern && !hasMultiSentenceMarker)
+            if (wordCount <= 6 && !hasStrongSeqMarker && !hasTransferMarker)
             {
                 return false;
             }
@@ -805,14 +1132,16 @@ namespace DeskDiveTray
             List<MissionSubgoal> subgoals = DecomposeDeterministic(trimmed, out hints);
             int subgoalCount = subgoals.Count;
 
+            string subgoalsNorm = BuildSubgoalsNormalizedText(subgoals);
+            int distinctTargets = CountDistinctWorkflowTargets(subgoalsNorm.Length > 0 ? subgoalsNorm : mainNorm);
+
             if (subgoalCount < 2)
             {
-                // Long >= 14-word spoken commands spanning >= 2 distinct apps and >= 2 action verbs
-                if (wordCount >= 14)
+                // Long >= 14-word spoken commands spanning >= 2 distinct target apps/domains and >= 2 action verbs
+                if (wordCount >= 14 && distinctTargets >= 2)
                 {
-                    int appCount = CountDistinctAppHints(norm);
-                    int verbCount = CountDistinctActionVerbs(norm);
-                    if (appCount >= 2 && verbCount >= 2)
+                    int verbCount = CountDistinctActionVerbs(subgoalsNorm.Length > 0 ? subgoalsNorm : mainNorm);
+                    if (verbCount >= 2)
                     {
                         return true;
                     }
@@ -820,34 +1149,16 @@ namespace DeskDiveTray
                 return false;
             }
 
-            if (hasSeqMarker || hasTransferMarker || hasSetupAndPattern)
+            // v16 S3: Return TRUE ONLY for genuine multi-stage / multi-app workflows:
+            // 1) >= 2 distinct target apps/domains with >= 2 subgoals (e.g. Chrome -> Antigravity, Antigravity -> Telegram)
+            if (distinctTargets >= 2)
             {
                 return true;
             }
 
-            if (hasMultiSentenceMarker && subgoalCount >= 2)
-            {
-                return true;
-            }
-
-            if (wordCount <= 6)
-            {
-                return false;
-            }
-
-            // >= 7 words with >= 3 chained action subgoals (e.g. "Открой Telegram, найди чат и отправь файл")
-            if (subgoalCount >= 3)
-            {
-                return true;
-            }
-
-            int distinctApps = CountDistinctAppHints(norm);
-            if (distinctApps >= 2 && subgoalCount >= 2)
-            {
-                return true;
-            }
-
-            if (wordCount >= 14 && subgoalCount >= 2)
+            // 2) >= 2 explicit sequential distinct actions separated by "сначала ... потом ... затем ..."
+            //    (single-chat prompt dictations were already excluded above).
+            if (hasStrongSeqMarker)
             {
                 return true;
             }
@@ -1060,6 +1371,7 @@ namespace DeskDiveTray
             for (int i = 0; i < mainClauses.Count; i++)
             {
                 string rawClause = mainClauses[i];
+                string fullTitle = FormatFullSubgoalTitle(rawClause);
                 string safeTitle = FormatSubgoalTitle(rawClause);
                 if (safeTitle.Length == 0)
                 {
@@ -1069,6 +1381,7 @@ namespace DeskDiveTray
                 var sub = new MissionSubgoal();
                 sub.Id = "S" + (result.Count + 1).ToString(CultureInfo.InvariantCulture);
                 sub.Title = safeTitle;
+                sub.FullTitle = fullTitle.Length > 0 ? fullTitle : safeTitle;
                 sub.Status = (result.Count == 0) ? MissionSubgoalStatus.Active : MissionSubgoalStatus.Pending;
                 sub.Evidence = string.Empty;
                 sub.AppHint = InferAppHint(rawClause);
@@ -1513,6 +1826,7 @@ namespace DeskDiveTray
                     var singleSub = new MissionSubgoal();
                     singleSub.Id = "S1";
                     singleSub.Title = ClipSingleLine(cleanReason, MaxSubgoalTitleChars);
+                    singleSub.FullTitle = cleanReason;
                     singleSub.Status = MissionSubgoalStatus.AwaitingUser;
                     singleSub.Evidence = ClipSingleLine(SecurityPolicy.ScrubSecretsForLog(replyText ?? string.Empty), MaxSubgoalEvidenceChars);
                     singleSub.AppHint = InferAppHint((reason ?? string.Empty) + " " + (replyText ?? string.Empty));
@@ -1625,6 +1939,7 @@ namespace DeskDiveTray
                         var subCopy = new MissionSubgoal();
                         subCopy.Id = src.Id;
                         subCopy.Title = src.Title;
+                        subCopy.FullTitle = src.FullTitle;
                         subCopy.Status = src.Status;
                         subCopy.Evidence = src.Evidence;
                         subCopy.AppHint = src.AppHint;
@@ -1661,6 +1976,122 @@ namespace DeskDiveTray
             {
                 ExpireIfStaleLocked(GetNowTickMs());
                 return BuildHudProgressBadgeLocked(out awaitingUser);
+            }
+        }
+
+        public string GetFullActiveContextSummary(
+            out List<string> stepLines,
+            out bool awaitingUser,
+            out string checkpointReason)
+        {
+            stepLines = new List<string>();
+            awaitingUser = false;
+            checkpointReason = string.Empty;
+
+            lock (_lock)
+            {
+                ExpireIfStaleLocked(GetNowTickMs());
+                if (_active == null || _active.Subgoals == null || _active.Subgoals.Count == 0)
+                {
+                    return string.Empty;
+                }
+
+                if (!_active.AwaitingUserAction && !HasUnfinishedSubgoalsLocked(_active))
+                {
+                    return string.Empty;
+                }
+
+                int total = _active.Subgoals.Count;
+                var lines = new List<string>(total);
+                for (int i = 0; i < total; i++)
+                {
+                    MissionSubgoal sub = _active.Subgoals[i];
+                    string marker;
+                    switch (sub.Status)
+                    {
+                        case MissionSubgoalStatus.Done:
+                            marker = "\u2713";
+                            break;
+                        case MissionSubgoalStatus.Active:
+                        case MissionSubgoalStatus.AwaitingUser:
+                            marker = "\u25CF";
+                            break;
+                        case MissionSubgoalStatus.Blocked:
+                            marker = "\u2715";
+                            break;
+                        default:
+                            marker = "\u25CB";
+                            break;
+                    }
+
+                    string fullDesc = !string.IsNullOrWhiteSpace(sub.FullTitle)
+                        ? sub.FullTitle
+                        : (sub.Title ?? string.Empty);
+                    string idPart = !string.IsNullOrWhiteSpace(sub.Id)
+                        ? sub.Id
+                        : ("S" + (i + 1).ToString(CultureInfo.InvariantCulture));
+                    lines.Add(marker + " " + idPart + ": " + fullDesc);
+                }
+
+                stepLines = lines;
+                awaitingUser = _active.AwaitingUserAction;
+                checkpointReason = _active.CheckpointReason ?? string.Empty;
+
+                if (_active.AwaitingUserAction)
+                {
+                    int pausedIdx = FindSubgoalIndexByStatusLocked(_active, MissionSubgoalStatus.AwaitingUser);
+                    if (pausedIdx < 0)
+                    {
+                        pausedIdx = FindSubgoalIndexByStatusLocked(_active, MissionSubgoalStatus.Active);
+                    }
+                    if (pausedIdx < 0)
+                    {
+                        pausedIdx = FindSubgoalIndexByStatusLocked(_active, MissionSubgoalStatus.Pending);
+                    }
+                    if (pausedIdx < 0)
+                    {
+                        pausedIdx = total - 1;
+                    }
+
+                    MissionSubgoal pausedSub = _active.Subgoals[pausedIdx];
+                    string stepDesc = !string.IsNullOrWhiteSpace(pausedSub.FullTitle)
+                        ? pausedSub.FullTitle
+                        : (pausedSub.Title ?? string.Empty);
+                    string reasonText = !string.IsNullOrWhiteSpace(checkpointReason)
+                        ? checkpointReason
+                        : "Ожидаю подтверждения пользователя";
+
+                    string prefix = "Пауза (шаг " + (pausedIdx + 1).ToString(CultureInfo.InvariantCulture) + " из " +
+                        total.ToString(CultureInfo.InvariantCulture) + "): " + reasonText;
+                    if (!string.IsNullOrWhiteSpace(stepDesc)
+                        && !string.Equals(stepDesc, reasonText, StringComparison.OrdinalIgnoreCase)
+                        && reasonText.IndexOf(stepDesc, StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        return prefix + " — " + stepDesc;
+                    }
+                    return prefix;
+                }
+
+                int activeIdx = FindSubgoalIndexByStatusLocked(_active, MissionSubgoalStatus.Active);
+                if (activeIdx < 0)
+                {
+                    activeIdx = FindSubgoalIndexByStatusLocked(_active, MissionSubgoalStatus.Pending);
+                }
+                if (activeIdx < 0)
+                {
+                    activeIdx = FindSubgoalIndexByStatusLocked(_active, MissionSubgoalStatus.Blocked);
+                }
+                if (activeIdx < 0)
+                {
+                    return string.Empty;
+                }
+
+                MissionSubgoal activeSub = _active.Subgoals[activeIdx];
+                string activeDesc = !string.IsNullOrWhiteSpace(activeSub.FullTitle)
+                    ? activeSub.FullTitle
+                    : (activeSub.Title ?? string.Empty);
+                return "Шаг " + (activeIdx + 1).ToString(CultureInfo.InvariantCulture) + " из " +
+                    total.ToString(CultureInfo.InvariantCulture) + ": " + activeDesc;
             }
         }
 
@@ -2382,7 +2813,7 @@ namespace DeskDiveTray
             return ClipSingleLine(s, 160);
         }
 
-        private static string FormatSubgoalTitle(string rawClause)
+        private static string FormatFullSubgoalTitle(string rawClause)
         {
             string clean = CleanMainClause(rawClause);
             if (clean.Length == 0)
@@ -2393,7 +2824,18 @@ namespace DeskDiveTray
             clean = SecurityPolicy.ScrubSecretsForLog(clean);
             clean = CollapseWhitespaceSingleLine(clean);
             clean = CapitalizeFirstLetter(clean);
-            return ClipSingleLine(clean, MaxSubgoalTitleChars);
+            return clean;
+        }
+
+        private static string FormatSubgoalTitle(string rawClause)
+        {
+            string full = FormatFullSubgoalTitle(rawClause);
+            if (full.Length == 0)
+            {
+                return string.Empty;
+            }
+
+            return ClipSingleLine(full, MaxSubgoalTitleChars);
         }
 
         private static int FindBestMergeIndex(List<string> clauses)
@@ -2433,15 +2875,6 @@ namespace DeskDiveTray
                 }
             }
             return bestIdx;
-        }
-
-        private static bool StartsWithActionClause(string text)
-        {
-            if (string.IsNullOrWhiteSpace(text))
-            {
-                return false;
-            }
-            return StartsWithActionClauseAt(text, 0);
         }
 
         // O(1) prefix word peek: reads at most 3 words starting at startIndex without allocating substrings.
@@ -3132,56 +3565,429 @@ namespace DeskDiveTray
             return false;
         }
 
-        private static bool HasSetupAndSecondActionPattern(string norm)
+        private static bool HasExplicitSequenceWorkflow(string norm)
         {
-            int setupIdx = norm.IndexOf("настрой", StringComparison.Ordinal);
-            if (setupIdx < 0)
-            {
-                setupIdx = norm.IndexOf("configure", StringComparison.Ordinal);
-            }
-            if (setupIdx < 0)
+            if (string.IsNullOrEmpty(norm))
             {
                 return false;
             }
 
-            int andIdx = norm.IndexOf(" и ", setupIdx, StringComparison.Ordinal);
-            if (andIdx < 0)
+            if (ContainsAnyWordBounded(norm, StrongSequenceMarkers))
             {
-                andIdx = norm.IndexOf(" and ", setupIdx, StringComparison.Ordinal);
-            }
-            if (andIdx < 0)
-            {
-                return false;
+                return true;
             }
 
-            string tail = norm.Substring(andIdx + 3).Trim();
-            return tail.Length >= 3 && (StartsWithActionClause(tail) || CountDistinctActionVerbs(tail) >= 1);
+            if (ContainsAnyWordBounded(norm, SequenceLeadMarkers)
+                && ContainsAnyWordBounded(norm, WeakSequenceTailMarkers))
+            {
+                return true;
+            }
+
+            return false;
         }
 
-        private static bool HasInternalSentencePunctuation(string text)
+        private static string ExtractNonConditionalMainText(string trimmed)
         {
-            for (int i = 0; i < text.Length - 2; i++)
+            if (string.IsNullOrWhiteSpace(trimmed))
             {
-                char c = text[i];
-                if ((c == '.' || c == '!' || c == '?') && char.IsWhiteSpace(text[i + 1]))
+                return string.Empty;
+            }
+
+            string normalizedNewlines = CollapseWhitespacePreserveNewlines(trimmed);
+            string[] sentences = SafeRegexSplit(SentenceSplitRegex, normalizedNewlines);
+            var kept = new List<string>(sentences.Length);
+
+            for (int i = 0; i < sentences.Length; i++)
+            {
+                string sentence = (sentences[i] ?? string.Empty).Trim();
+                if (sentence.Length == 0)
                 {
-                    // Avoid treating abbreviations / decimal numbers like "1.5 " or "a.b" as multi-sentence
-                    if (c == '.' && i > 0 && char.IsDigit(text[i - 1]))
+                    continue;
+                }
+
+                string normSentence = NormalizeForMatch(sentence);
+                if (StartsWithConditionalStarter(normSentence))
+                {
+                    continue;
+                }
+
+                string mainPart = sentence;
+                if (MayContainConditionalCue(normSentence))
+                {
+                    Match condMatch = SafeRegexMatch(MidSentenceConditionalRegex, sentence);
+                    if (condMatch != null && condMatch.Success && condMatch.Index > 0)
                     {
-                        continue;
+                        string condTail = sentence.Substring(condMatch.Index + condMatch.Length).Trim();
+                        if (condTail.Length >= 6)
+                        {
+                            mainPart = sentence.Substring(0, condMatch.Index).Trim();
+                        }
                     }
-                    int nextPos = i + 1;
-                    while (nextPos < text.Length && char.IsWhiteSpace(text[nextPos]))
+                }
+
+                if (mainPart.Length == 0)
+                {
+                    continue;
+                }
+
+                if (IsNarrativeOrContextPreambleClause(mainPart))
+                {
+                    continue;
+                }
+
+                kept.Add(mainPart);
+            }
+
+            return kept.Count > 0 ? string.Join(". ", kept.ToArray()) : string.Empty;
+        }
+
+        private static string StripLeadingSpokenFillers(string flat, bool includeDictationFillers)
+        {
+            if (string.IsNullOrEmpty(flat))
+            {
+                return string.Empty;
+            }
+
+            string cur = flat.Trim();
+            for (int guard = 0; guard < 5; guard++)
+            {
+                bool matched = false;
+                for (int i = 0; i < SpokenLeadingFillers.Length; i++)
+                {
+                    string filler = SpokenLeadingFillers[i];
+                    if (StartsWithWordBounded(cur, filler))
                     {
-                        nextPos++;
+                        cur = cur.Substring(filler.Length).TrimStart();
+                        matched = true;
+                        break;
                     }
-                    if (nextPos < text.Length && char.IsLetter(text[nextPos]))
+                }
+                if (!matched && includeDictationFillers)
+                {
+                    string[] extra = new string[] { "еще", "также", "обязательно", "просто", "тут", "там", "сюда", "туда" };
+                    for (int i = 0; i < extra.Length; i++)
+                    {
+                        if (StartsWithWordBounded(cur, extra[i]))
+                        {
+                            cur = cur.Substring(extra[i].Length).TrimStart();
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (!matched || cur.Length == 0)
+                {
+                    break;
+                }
+            }
+
+            return cur;
+        }
+
+        private static string StripPoliteFillersInside(string flat)
+        {
+            if (string.IsNullOrEmpty(flat))
+            {
+                return string.Empty;
+            }
+
+            string[] tokens = flat.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            var sb = new StringBuilder(flat.Length);
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                string t = tokens[i];
+                if (t == "пожалуйста" || t == "плиз" || t == "please")
+                {
+                    continue;
+                }
+                if (sb.Length > 0)
+                {
+                    sb.Append(' ');
+                }
+                sb.Append(t);
+            }
+            return sb.ToString();
+        }
+
+        private static bool StartsWithWordBounded(string text, string prefix)
+        {
+            if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(prefix) || text.Length < prefix.Length)
+            {
+                return false;
+            }
+            if (!text.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            if (text.Length == prefix.Length)
+            {
+                return true;
+            }
+            return !IsWordChar(text[prefix.Length]);
+        }
+
+        private static int IndexOfWordBounded(string text, string phrase)
+        {
+            if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(phrase))
+            {
+                return -1;
+            }
+
+            int start = 0;
+            while (start <= text.Length - phrase.Length)
+            {
+                int idx = text.IndexOf(phrase, start, StringComparison.Ordinal);
+                if (idx < 0)
+                {
+                    return -1;
+                }
+
+                bool leftOk = (idx == 0) || !IsWordChar(text[idx - 1]);
+                int endIdx = idx + phrase.Length;
+                bool rightOk = (endIdx >= text.Length) || !IsWordChar(text[endIdx]);
+                if (leftOk && rightOk)
+                {
+                    return idx;
+                }
+
+                start = idx + 1;
+            }
+
+            return -1;
+        }
+
+        private static bool IsUserQuestionOrComplaint(string rawTrimmed, string norm, string mainNorm)
+        {
+            string flat = FlattenPunctuationToSpaces(norm);
+            string stripped = StripLeadingSpokenFillers(flat, false);
+            if (stripped.Length == 0)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < QuestionOrComplaintStarters.Length; i++)
+            {
+                string starter = QuestionOrComplaintStarters[i];
+                if (starter.EndsWith(" ", StringComparison.Ordinal))
+                {
+                    if (stripped.StartsWith(starter, StringComparison.Ordinal))
                     {
                         return true;
                     }
                 }
+                else if (StartsWithWordBounded(stripped, starter))
+                {
+                    return true;
+                }
             }
+
+            if (rawTrimmed.EndsWith("?", StringComparison.Ordinal))
+            {
+                bool isPoliteRequest = false;
+                for (int i = 0; i < PoliteRequestStarters.Length; i++)
+                {
+                    if (StartsWithWordBounded(stripped, PoliteRequestStarters[i]))
+                    {
+                        isPoliteRequest = true;
+                        break;
+                    }
+                }
+
+                if (!isPoliteRequest && !HasExplicitSequenceWorkflow(mainNorm))
+                {
+                    return true;
+                }
+            }
+
             return false;
+        }
+
+        private static bool IsSingleChatDictationCommand(string mainText, string mainNorm)
+        {
+            if (string.IsNullOrEmpty(mainNorm))
+            {
+                return false;
+            }
+
+            string mainFlat = StripPoliteFillersInside(FlattenPunctuationToSpaces(mainNorm));
+            string stripped = StripLeadingSpokenFillers(mainFlat, true);
+            if (stripped.Length == 0)
+            {
+                return false;
+            }
+
+            // 1. Direct prompt / chat dictation opener at the start of the command
+            for (int i = 0; i < DirectChatDictationOpeners.Length; i++)
+            {
+                if (StartsWithWordBounded(stripped, DirectChatDictationOpeners[i]))
+                {
+                    return true;
+                }
+            }
+
+            // 2. Mid-sentence chat/prompt dictation after a single-app focus/open prefix
+            int earliestCueIdx = -1;
+            string matchedCue = null;
+            for (int i = 0; i < MidSentenceChatDictationCues.Length; i++)
+            {
+                string cue = MidSentenceChatDictationCues[i];
+                int idx = IndexOfWordBounded(mainFlat, cue);
+                if (idx >= 0 && (earliestCueIdx < 0 || idx < earliestCueIdx))
+                {
+                    earliestCueIdx = idx;
+                    matchedCue = cue;
+                }
+            }
+
+            if (earliestCueIdx < 0 || matchedCue == null)
+            {
+                return false;
+            }
+
+            string prefix = mainFlat.Substring(0, earliestCueIdx).Trim();
+            int prefixTargets = CountDistinctWorkflowTargets(prefix);
+            bool prefixIsMultiWorkflow = prefixTargets >= 2;
+            if (!prefixIsMultiWorkflow && HasExplicitSequenceWorkflow(prefix))
+            {
+                List<string> prefHints;
+                List<MissionSubgoal> prefSubgoals = DecomposeDeterministic(prefix, out prefHints);
+                if (prefSubgoals.Count >= 2)
+                {
+                    prefixIsMultiWorkflow = true;
+                }
+            }
+
+            if (prefixIsMultiWorkflow)
+            {
+                return false;
+            }
+
+            // Prompt-editing / dictation cues ("в промпте", "допиши к этому промпту", "диктую") with single-app prefix
+            for (int i = 0; i < PromptBodyEditCues.Length; i++)
+            {
+                if (string.Equals(matchedCue, PromptBodyEditCues[i], StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            string tailFlat = mainFlat.Substring(earliestCueIdx + matchedCue.Length).Trim();
+            bool hasContentIntroducer = ContainsAnyWordBounded(tailFlat, DictatedContentIntroducers);
+            if (!hasContentIntroducer && !string.IsNullOrEmpty(mainText))
+            {
+                int normCuePos = mainNorm.IndexOf(matchedCue, StringComparison.Ordinal);
+                if (normCuePos >= 0)
+                {
+                    int colonIdx = mainNorm.IndexOf(':', normCuePos + matchedCue.Length);
+                    if (colonIdx >= 0 && colonIdx - (normCuePos + matchedCue.Length) <= 48)
+                    {
+                        hasContentIntroducer = true;
+                    }
+                }
+            }
+
+            if (hasContentIntroducer)
+            {
+                return true;
+            }
+
+            // Without a post-send sequential stage (e.g. "... потом дождись ответа и вставь в Telegram")
+            // or a second target app/domain, a chat/prompt dictation cue operates inside a single chat.
+            if (!HasExplicitSequenceWorkflow(tailFlat) || CountDistinctWorkflowTargets(mainNorm) <= 1)
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static string BuildSubgoalsNormalizedText(List<MissionSubgoal> subgoals)
+        {
+            if (subgoals == null || subgoals.Count == 0)
+            {
+                return string.Empty;
+            }
+
+            var sb = new StringBuilder(256);
+            for (int i = 0; i < subgoals.Count; i++)
+            {
+                MissionSubgoal sub = subgoals[i];
+                if (sub == null)
+                {
+                    continue;
+                }
+                string text = !string.IsNullOrWhiteSpace(sub.FullTitle) ? sub.FullTitle : (sub.Title ?? string.Empty);
+                if (text.Length > 0)
+                {
+                    if (sb.Length > 0) sb.Append(' ');
+                    sb.Append(text);
+                }
+                if (!string.IsNullOrWhiteSpace(sub.AppHint))
+                {
+                    if (sb.Length > 0) sb.Append(' ');
+                    sb.Append(sub.AppHint);
+                }
+            }
+
+            return NormalizeForMatch(sb.ToString());
+        }
+
+        private static int CountDistinctWorkflowTargets(string norm)
+        {
+            if (string.IsNullOrEmpty(norm))
+            {
+                return 0;
+            }
+
+            // Collapse compound browser names ("Google Chrome" / "Гугл Хром") so they count as 1 browser, not 2 apps.
+            string adjusted = norm
+                .Replace("google chrome", "chrome")
+                .Replace("гугл хром", "хром");
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < AppHintMatchers.Length; i++)
+            {
+                string label = AppHintMatchers[i].Value;
+                if (string.Equals(label, "Skydive", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                if (seen.Contains(label))
+                {
+                    continue;
+                }
+                if (adjusted.IndexOf(AppHintMatchers[i].Key, StringComparison.Ordinal) >= 0)
+                {
+                    seen.Add(label);
+                }
+            }
+
+            int browserCount = 0;
+            int webDomainCount = 0;
+            int otherDesktopCount = 0;
+            foreach (string label in seen)
+            {
+                if (BrowserAppLabels.Contains(label))
+                {
+                    browserCount++;
+                }
+                else if (WebDomainAppLabels.Contains(label))
+                {
+                    webDomainCount++;
+                }
+                else
+                {
+                    otherDesktopCount++;
+                }
+            }
+
+            // Opening a single website/domain inside a single browser is a 1-target single-app task.
+            if (otherDesktopCount == 0 && browserCount == 1 && webDomainCount == 1)
+            {
+                return 1;
+            }
+
+            return otherDesktopCount + browserCount + webDomainCount;
         }
 
         private static bool IsExplicitAuthConfirmPhrase(string text)
@@ -3207,30 +4013,6 @@ namespace DeskDiveTray
             }
 
             return string.Empty;
-        }
-
-        private static int CountDistinctAppHints(string norm)
-        {
-            if (string.IsNullOrEmpty(norm))
-            {
-                return 0;
-            }
-
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            for (int i = 0; i < AppHintMatchers.Length; i++)
-            {
-                string label = AppHintMatchers[i].Value;
-                if (seen.Contains(label))
-                {
-                    continue;
-                }
-                if (norm.IndexOf(AppHintMatchers[i].Key, StringComparison.Ordinal) >= 0)
-                {
-                    seen.Add(label);
-                }
-            }
-
-            return seen.Count;
         }
 
         private static int CountDistinctActionVerbs(string norm)
@@ -3262,11 +4044,11 @@ namespace DeskDiveTray
         {
             if (!string.IsNullOrWhiteSpace(reason))
             {
-                return ClipSingleLine(SecurityPolicy.ScrubSecretsForLog(reason.Trim()), 120);
+                return ClipSingleLine(SecurityPolicy.ScrubSecretsForLog(reason.Trim()), 400);
             }
             if (!string.IsNullOrWhiteSpace(replyText))
             {
-                return ClipSingleLine(SecurityPolicy.ScrubSecretsForLog(replyText.Trim()), 120);
+                return ClipSingleLine(SecurityPolicy.ScrubSecretsForLog(replyText.Trim()), 400);
             }
             return "Требуется подтверждение пользователя";
         }

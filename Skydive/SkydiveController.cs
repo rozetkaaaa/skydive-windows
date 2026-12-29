@@ -331,6 +331,11 @@ namespace DeskDiveTray
         private string _lastUserCommand = "";
         private readonly List<RecentDispatchedCommand> _recentDispatchedCommands = new List<RecentDispatchedCommand>(6);
 
+        // UI-thread cached rich context snapshot for unified HITL awaiting_user Amber Pause card (SOTA-01)
+        private string _lastRichTranscript = "";
+        private List<string> _lastRichStepLines = null;
+        private string _lastRichSteering = "";
+
         // Leaf lock for semantic incomplete-clause coalescing hold (NEVER acquire other locks inside _incompleteHoldLock)
         private readonly object _incompleteHoldLock = new object();
         private HeldIncompleteClause _heldIncompleteClause;
@@ -447,6 +452,7 @@ namespace DeskDiveTray
             _client.ActiveSettings = CloneSettingsSnapshot();
             _engine = new SkydiveEngine(_client);
             _engine.OnMissionProgressChanged += OnEngineMissionProgressChanged;
+            _engine.OnRichActivityChanged += OnEngineRichActivityChanged;
 
             bool hasGeminiKey = HasGeminiApiKeyAvailable();
             bool hasAnyAiBrain = HasAnyAiBrainConfigured();
@@ -464,6 +470,7 @@ namespace DeskDiveTray
 
             _liveAsr = new LiveStreamingAsr();
             _liveAsr.IsEnabled = (_settings.EnableLiveStreaming && hasGeminiKey);
+            _liveAsr.DictationPauseToleranceActive = false;
             _liveAsr.InterimTranscriptUpdated += OnLiveAsrInterimTranscript;
             _liveAsr.FinalTranscriptReady += OnLiveAsrFinalTranscript;
             _liveAsr.ServerVoiceActivityChanged += OnLiveAsrServerVadChanged;
@@ -473,6 +480,7 @@ namespace DeskDiveTray
             _recorder.FastBargeInMode = false;
             _recorder.DialogActiveMode = false;
             _recorder.StreamingAsrActive = false;
+            _recorder.DictationPauseToleranceActive = false;
             _recorder.UseSoftVadPreFilter = (_localAsr != null && _localAsr.IsVadReady);
             _recorder.SpeechStarted += OnSpeechStarted;
             _recorder.SpeechEnded += OnSpeechEnded;
@@ -489,7 +497,7 @@ namespace DeskDiveTray
 
             DesktopOps.ConfirmHighRiskAction = OnConfirmHighRiskAction;
 
-            TrayLogger.Reset("DeskDive Skydive Engine v14 (Personal KB + Hybrid Fast/Deep + Zero-Hang Codex + Speculative Live Capture)");
+            TrayLogger.Reset("DeskDive Skydive Engine v16.0.0 (Detached Process + Zero-Truncation HUD + Procedural Skills + Dictation Pause Tolerance)");
             TrayLogger.Log(string.Format(
                 "INIT HasApiKey={0} HasAnyAiBrain={1} Strategy={2} Tier={3} Model={4} Mode={5} Anchor={6} Compact={7} ExcludeCapture={8} SettingsVer={9} LocalAsr={10} EffectiveLocalAsr={11} DialogTimeoutSec={12} LiveAsr={13} Overlay={14} LiveBrainWs={15} AutoUpdate={16} SpecCap={17} Kb={18}",
                 _client.HasApiKey,
@@ -511,6 +519,7 @@ namespace DeskDiveTray
                 _settings.EnableAutoUpdateCheck,
                 _settings.EnableSpeculativeLiveCapture,
                 _settings.EnablePersonalKnowledgeBase));
+            LogStartupProcessIndependence();
 
             if (_settings.NeedsMigrationSave)
             {
@@ -554,6 +563,7 @@ namespace DeskDiveTray
             _capsule.ListeningModeSelected += OnCapsuleListeningModeSelected;
             _capsule.ResetPositionRequested += OnCapsuleResetPositionRequested;
             _capsule.OnboardingDismissed += OnCapsuleOnboardingDismissed;
+            _capsule.OnMissionDismissRequested += OnCapsuleMissionDismissRequested;
 
             _dialogWindowTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher);
             _dialogWindowTimer.Interval = TimeSpan.FromSeconds(1.0);
@@ -1431,6 +1441,7 @@ namespace DeskDiveTray
         private void OnSpeechEnded()
         {
             if (_exiting || _disposed) return;
+            ResetDictationPauseToleranceSafe();
             SyncDialogStateAndRecorderMode();
             SyncLiveStreamingRecorderFlag();
 
@@ -1479,9 +1490,30 @@ namespace DeskDiveTray
             catch { }
         }
 
+        private void ResetDictationPauseToleranceSafe()
+        {
+            try
+            {
+                if (_recorder != null)
+                {
+                    _recorder.DictationPauseToleranceActive = false;
+                }
+            }
+            catch { }
+            try
+            {
+                if (_liveAsr != null)
+                {
+                    _liveAsr.DictationPauseToleranceActive = false;
+                }
+            }
+            catch { }
+        }
+
         private void StopLiveAsrSessionSafe()
         {
             CancelHeldWavFallback("stop_live_asr");
+            ResetDictationPauseToleranceSafe();
             try
             {
                 if (_recorder != null) _recorder.StreamingAsrActive = false;
@@ -2190,6 +2222,7 @@ namespace DeskDiveTray
             string text = (partial ?? "").Trim();
             if (string.IsNullOrEmpty(text))
             {
+                ResetDictationPauseToleranceSafe();
                 SafeBeginInvoke(delegate
                 {
                     if (!_exiting && !_disposed) _capsule.SetLivePartialTranscript("");
@@ -2201,6 +2234,24 @@ namespace DeskDiveTray
             {
                 return;
             }
+
+            bool dictationPauseTol = VoicePolicy.LooksLikeDictationOrIncompleteThoughtPause(text);
+            try
+            {
+                if (_recorder != null)
+                {
+                    _recorder.DictationPauseToleranceActive = dictationPauseTol;
+                }
+            }
+            catch { }
+            try
+            {
+                if (_liveAsr != null)
+                {
+                    _liveAsr.DictationPauseToleranceActive = dictationPauseTol;
+                }
+            }
+            catch { }
 
             ulong now = NativeMethods.GetTickCount64();
             lock (_liveAsrLock)
@@ -2449,6 +2500,7 @@ namespace DeskDiveTray
             }
             try { ScreenOverlayHost.HideReadingHud(); } catch { }
             _recorder.FastBargeInMode = false;
+            ResetDictationPauseToleranceSafe();
 
             // S2-3: Skip MarkLiveControlActed while speech is still ongoing so a compound
             // "Стоп, <команда>" final arriving after the 250ms debounce is never dropped by dedup.
@@ -2472,6 +2524,7 @@ namespace DeskDiveTray
                 {
                     _activeCommandText = "";
                     _capsule.SetMissionProgress("", false);
+                    _capsule.ClearLiveActivityIfNotAwaiting(false);
                 }
                 _capsule.SetLivePartialTranscript("");
                 _capsule.SetRecognizingPulse(false);
@@ -2496,6 +2549,7 @@ namespace DeskDiveTray
             if (_exiting || _disposed || _userMuted || _micPausedForSettingsDictation) return;
 
             CancelPendingInterimStop("live_final");
+            ResetDictationPauseToleranceSafe();
             SyncLiveStreamingRecorderFlag();
             SafeBeginInvoke(delegate
             {
@@ -2584,6 +2638,7 @@ namespace DeskDiveTray
                         if (isTaskActive)
                         {
                             _capsule.SetMissionProgress("", false);
+                            _capsule.ClearLiveActivityIfNotAwaiting(false);
                         }
                         _capsule.SetRecognizingPulse(false);
                         if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
@@ -2656,6 +2711,7 @@ namespace DeskDiveTray
                         if (_exiting || _disposed) return;
                         _activeCommandText = "";
                         _capsule.SetMissionProgress("", false);
+                        _capsule.ClearLiveActivityIfNotAwaiting(false);
                         _capsule.SetLivePartialTranscript("");
                         _capsule.SetRecognizingPulse(false);
                         ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
@@ -2715,6 +2771,7 @@ namespace DeskDiveTray
                         if (_exiting || _disposed) return;
                         _activeCommandText = "";
                         _capsule.SetMissionProgress("", false);
+                        _capsule.ClearLiveActivityIfNotAwaiting(false);
                         _capsule.SetRecognizingPulse(false);
                         if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
                         {
@@ -4206,6 +4263,15 @@ namespace DeskDiveTray
             _handsFreeEnabled = continuous;
             _recorder.ContinuousMode = continuous;
             _recorder.FastBargeInMode = false;
+            _recorder.DictationPauseToleranceActive = false;
+            try
+            {
+                if (_liveAsr != null)
+                {
+                    _liveAsr.DictationPauseToleranceActive = false;
+                }
+            }
+            catch { }
             _duckingMonitor.Start();
             _duckingMonitor.SetPaused(false);
 
@@ -4527,6 +4593,7 @@ namespace DeskDiveTray
         {
             if (_exiting || _disposed) return;
 
+            ResetDictationPauseToleranceSafe();
             SyncSoftVadPreFilter();
             SyncDialogStateAndRecorderMode();
 
@@ -5304,6 +5371,7 @@ namespace DeskDiveTray
                             if (_exiting || _disposed) return;
                             _activeCommandText = "";
                             _capsule.SetMissionProgress("", false);
+                            _capsule.ClearLiveActivityIfNotAwaiting(false);
                             _capsule.SetLivePartialTranscript("");
                             _capsule.SetRecognizingPulse(false);
                             if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
@@ -5359,6 +5427,7 @@ namespace DeskDiveTray
                         if (_exiting || _disposed || myBargeGen != CurrentBargeInGen()) return;
                         _activeCommandText = "";
                         _capsule.SetMissionProgress("", false);
+                        _capsule.ClearLiveActivityIfNotAwaiting(false);
                         _capsule.SetLivePartialTranscript("");
                         _capsule.SetRecognizingPulse(false);
                         ScreenAndUia.RememberExternalForeground(GetCachedCapsuleHwnd());
@@ -5390,6 +5459,7 @@ namespace DeskDiveTray
                         if (_exiting || _disposed) return;
                         _activeCommandText = "";
                         _capsule.SetMissionProgress("", false);
+                        _capsule.ClearLiveActivityIfNotAwaiting(false);
                         _capsule.SetLivePartialTranscript("");
                         _capsule.SetRecognizingPulse(false);
                         if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
@@ -5721,6 +5791,12 @@ namespace DeskDiveTray
                     }
                 }
                 try { newCts.Dispose(); } catch { }
+                SafeBeginInvoke(delegate
+                {
+                    if (_exiting || _disposed) return;
+                    if (myGen != CurrentTaskGen() && (_isTaskExecuting || IsTaskRunning())) return;
+                    _capsule.ClearLiveActivityIfNotAwaiting(_engine != null && _engine.IsAwaitingUserCheckpoint);
+                });
             }
         }
 
@@ -5872,6 +5948,15 @@ namespace DeskDiveTray
                 try { cts.Dispose(); } catch { }
                 // Release dialog freeze cleanly (preserving remaining ms without loss) and sync recorder mode
                 SyncDialogStateAndRecorderMode();
+                if (!_exiting && !_disposed)
+                {
+                    SafeBeginInvoke(delegate
+                    {
+                        if (_exiting || _disposed) return;
+                        if (myGen != CurrentTaskGen() && (_isTaskExecuting || IsTaskRunning())) return;
+                        _capsule.ClearLiveActivityIfNotAwaiting(_engine != null && _engine.IsAwaitingUserCheckpoint);
+                    });
+                }
             }
 
             if (_exiting || _disposed || cancelled || tokenCancelledBeforeDispose || myGen != CurrentTaskGen() || myCancelGen != CurrentCancelGen()) return;
@@ -6239,6 +6324,34 @@ namespace DeskDiveTray
                         }
                     }
                 }
+                else if (isAwaitingCheckpoint)
+                {
+                    // SOTA-01: Consolidate HITL awaiting_user pause into a SINGLE focal Amber Pause Context Card
+                    // (never stack a duplicate Warning AnswerCard on top of the Amber Pause card).
+                    _capsule.HideAnswerCardSafe();
+                    string pauseTranscript = !string.IsNullOrEmpty(_lastRichTranscript)
+                        ? _lastRichTranscript
+                        : (transcript ?? "");
+                    string pauseAction = !string.IsNullOrEmpty(finalMsg)
+                        ? finalMsg
+                        : "Ожидаю подтверждение пользователя.";
+                    List<string> pauseSteps = (_lastRichStepLines != null && _lastRichStepLines.Count > 0)
+                        ? new List<string>(_lastRichStepLines)
+                        : null;
+                    string pauseSteering = _lastRichSteering ?? "";
+                    _capsule.SetRichActivityState(pauseTranscript, pauseAction, pauseSteps, true, pauseSteering);
+                    if (isCurrentGen)
+                    {
+                        if (_handsFreeEnabled && !_userMuted && _recorder.IsRecording)
+                        {
+                            UpdateUi(CapsuleState.Listening, GetListeningDetailText());
+                        }
+                        else
+                        {
+                            UpdateUi(CapsuleState.Standby, "Готов · " + _capsule.HotkeyLabel);
+                        }
+                    }
+                }
                 else
                 {
                     AnswerCardSeverity sev = isWarning ? AnswerCardSeverity.Warning : AnswerCardSeverity.Normal;
@@ -6258,6 +6371,7 @@ namespace DeskDiveTray
 
                 if (isCurrentGen)
                 {
+                    _capsule.ClearLiveActivityIfNotAwaiting(_engine != null && _engine.IsAwaitingUserCheckpoint);
                     RefreshTruthfulBrainBadgeAndFailoverOnUi(true, true);
                     ShowDeferredUpdatePillIfIdle();
                     QueuePendingAsrDispatchFromUi();
@@ -6366,6 +6480,7 @@ namespace DeskDiveTray
             }
 
             if (IsTaskRunning() || IsDialogActivityHeld()) return;
+            ResetDictationPauseToleranceSafe();
             CheckPassiveBrainBadgeChangeFromIdle();
             ShowDeferredUpdatePillIfIdle();
             SyncDialogStateAndRecorderMode();
@@ -6520,6 +6635,7 @@ namespace DeskDiveTray
             try { ScreenOverlayHost.HideReadingHud(); } catch { }
             try { _client.ResetLiveBrainSession(); } catch { }
             _recorder.FastBargeInMode = false;
+            ResetDictationPauseToleranceSafe();
             _activeCommandText = "";
             if (!_exiting && !_disposed)
             {
@@ -6528,6 +6644,7 @@ namespace DeskDiveTray
                     if (_exiting || _disposed) return;
                     _capsule.SetRecognizingPulse(false);
                     _capsule.SetLivePartialTranscript("");
+                    _capsule.ClearLiveActivityIfNotAwaiting(_engine != null && _engine.IsAwaitingUserCheckpoint);
                 });
             }
             if (showStoppedMessage && (CurrentState == CapsuleState.Working || CurrentState == CapsuleState.Retrying))
@@ -6603,6 +6720,51 @@ namespace DeskDiveTray
             catch { }
         }
 
+        private static void LogStartupProcessIndependence()
+        {
+            try
+            {
+                int pid = 0;
+                using (Process cur = Process.GetCurrentProcess())
+                {
+                    pid = cur.Id;
+                }
+
+                bool detached = false;
+                string[] cmdArgs = Environment.GetCommandLineArgs();
+                if (cmdArgs != null)
+                {
+                    for (int i = 0; i < cmdArgs.Length; i++)
+                    {
+                        if (string.Equals(cmdArgs[i], ProcessDetacher.DetachedArgFlag, StringComparison.OrdinalIgnoreCase))
+                        {
+                            detached = true;
+                            break;
+                        }
+                    }
+                }
+
+                bool inJob = ProcessDetacher.IsCurrentProcessInJobObject();
+                string ancestorChain;
+                bool underHost = ProcessDetacher.IsLaunchedUnderHostIdeOrTerminal(out ancestorChain);
+                string safeAncestor = string.IsNullOrWhiteSpace(ancestorChain)
+                    ? "none"
+                    : SecurityPolicy.ScrubSecretsForLog(ancestorChain);
+
+                TrayLogger.Log(string.Format(
+                    "STARTUP_PROCESS_INDEPENDENCE pid={0} detached={1} in_job={2} ancestor={3} host_ide={4}",
+                    pid,
+                    detached,
+                    inJob,
+                    safeAncestor,
+                    underHost));
+            }
+            catch (Exception ex)
+            {
+                TrayLogger.Log("STARTUP_PROCESS_INDEPENDENCE_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+            }
+        }
+
         private void OnEngineMissionProgressChanged(string badge, bool awaitingUser)
         {
             if (_exiting || _disposed) return;
@@ -6612,6 +6774,74 @@ namespace DeskDiveTray
                 if (_exiting || _disposed) return;
                 _capsule.SetMissionProgress(safeBadge, awaitingUser);
             });
+        }
+
+        private void OnEngineRichActivityChanged(
+            string fullUserTranscript,
+            string currentActionRu,
+            List<string> stepLines,
+            bool awaitingUser,
+            string latestSteeringText)
+        {
+            if (_exiting || _disposed) return;
+            string safeTranscript = fullUserTranscript ?? "";
+            string safeAction = currentActionRu ?? "";
+            List<string> safeSteps = (stepLines != null) ? new List<string>(stepLines) : null;
+            string safeSteering = latestSteeringText ?? "";
+            SafeBeginInvoke(delegate
+            {
+                if (_exiting || _disposed) return;
+                bool isClear = string.IsNullOrEmpty(safeTranscript) &&
+                               string.IsNullOrEmpty(safeAction) &&
+                               (safeSteps == null || safeSteps.Count == 0) &&
+                               string.IsNullOrEmpty(safeSteering);
+                if (isClear)
+                {
+                    _lastRichTranscript = "";
+                    _lastRichStepLines = null;
+                    _lastRichSteering = "";
+                }
+                else
+                {
+                    _lastRichTranscript = safeTranscript;
+                    _lastRichStepLines = (safeSteps != null && safeSteps.Count > 0) ? new List<string>(safeSteps) : null;
+                    _lastRichSteering = safeSteering;
+                }
+                _capsule.SetRichActivityState(safeTranscript, safeAction, safeSteps, awaitingUser, safeSteering);
+            });
+        }
+
+        private void OnCapsuleMissionDismissRequested()
+        {
+            if (_exiting || _disposed) return;
+            TrayLogger.Log("HUD_MISSION_DISMISS_REQUESTED");
+            try
+            {
+                if (_engine != null)
+                {
+                    _engine.ClearActiveMission();
+                }
+            }
+            catch { }
+
+            Action clearUi = delegate
+            {
+                if (_exiting || _disposed) return;
+                _lastRichTranscript = "";
+                _lastRichStepLines = null;
+                _lastRichSteering = "";
+                _capsule.SetMissionProgress("", false);
+                _capsule.ClearLiveActivityIfNotAwaiting(false);
+                _capsule.HideAnswerCardSafe();
+            };
+            if (_dispatcher != null && _dispatcher.CheckAccess())
+            {
+                clearUi();
+            }
+            else
+            {
+                SafeBeginInvoke(clearUi);
+            }
         }
 
         private void ClearActiveMissionAndHud()
@@ -6629,7 +6859,12 @@ namespace DeskDiveTray
                 SafeBeginInvoke(delegate
                 {
                     if (_exiting || _disposed) return;
+                    _lastRichTranscript = "";
+                    _lastRichStepLines = null;
+                    _lastRichSteering = "";
                     _capsule.SetMissionProgress("", false);
+                    _capsule.ClearLiveActivityIfNotAwaiting(false);
+                    _capsule.HideAnswerCardSafe();
                 });
             }
         }
@@ -6913,6 +7148,7 @@ namespace DeskDiveTray
             try { _recorder.SpeechEnded -= OnSpeechEnded; } catch { }
             try { _recorder.DialogActiveMode = false; } catch { }
             try { _recorder.StreamingAsrActive = false; } catch { }
+            try { _recorder.DictationPauseToleranceActive = false; } catch { }
             try { if (_rawPcmHooked) _recorder.RawPcmChunkCaptured -= OnRawPcmChunkCaptured; } catch { }
             try { _recorder.LevelChanged -= OnAudioLevelChanged; } catch { }
             try { _recorder.RecordingFinishedEx -= OnRecordingFinishedEx; } catch { }
@@ -6924,6 +7160,7 @@ namespace DeskDiveTray
             {
                 if (_liveAsr != null)
                 {
+                    _liveAsr.DictationPauseToleranceActive = false;
                     _liveAsr.InterimTranscriptUpdated -= OnLiveAsrInterimTranscript;
                     _liveAsr.FinalTranscriptReady -= OnLiveAsrFinalTranscript;
                     _liveAsr.ServerVoiceActivityChanged -= OnLiveAsrServerVadChanged;
@@ -6945,6 +7182,7 @@ namespace DeskDiveTray
             try { _capsule.ListeningModeSelected -= OnCapsuleListeningModeSelected; } catch { }
             try { _capsule.ResetPositionRequested -= OnCapsuleResetPositionRequested; } catch { }
             try { _capsule.OnboardingDismissed -= OnCapsuleOnboardingDismissed; } catch { }
+            try { _capsule.OnMissionDismissRequested -= OnCapsuleMissionDismissRequested; } catch { }
 
             try
             {
@@ -7027,6 +7265,7 @@ namespace DeskDiveTray
 
             try { _updateCts.Dispose(); } catch { }
             try { _engine.OnMissionProgressChanged -= OnEngineMissionProgressChanged; } catch { }
+            try { _engine.OnRichActivityChanged -= OnEngineRichActivityChanged; } catch { }
             try { _engine.AttachLocalAsrSidecar(null); } catch { }
             lock (_localAsrSwapLock)
             {

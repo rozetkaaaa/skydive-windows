@@ -4,6 +4,7 @@ using System.IO;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace DeskDiveTray
@@ -58,7 +59,20 @@ namespace DeskDiveTray
 
         public static void Reset(string header)
         {
-            string scrubbedHeader = SecurityPolicy.ScrubSecretsForLog(string.IsNullOrEmpty(header) ? "Skydive" : header);
+            string rawHeader = string.IsNullOrEmpty(header) ? "Skydive" : header;
+            string scrubbedHeader;
+            try
+            {
+                scrubbedHeader = SecurityPolicy.ScrubSecretsForLog(rawHeader);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                scrubbedHeader = BuildRegexTimeoutFallback(rawHeader);
+            }
+            catch
+            {
+                scrubbedHeader = "Skydive";
+            }
             if (string.IsNullOrWhiteSpace(scrubbedHeader))
             {
                 scrubbedHeader = "Skydive";
@@ -110,7 +124,19 @@ namespace DeskDiveTray
 
         public static void Log(string msg)
         {
-            string safeMsg = SecurityPolicy.ScrubSecretsForLog(msg ?? string.Empty);
+            string safeMsg;
+            try
+            {
+                safeMsg = SecurityPolicy.ScrubSecretsForLog(msg ?? string.Empty);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                safeMsg = BuildRegexTimeoutFallback(msg);
+            }
+            catch
+            {
+                safeMsg = "[redacted_timeout]";
+            }
             string line = "[" + DateTime.Now.ToString("HH:mm:ss.fff") + "] " + safeMsg + Environment.NewLine;
             byte[] bytes = Utf8NoBom.GetBytes(line);
 
@@ -167,6 +193,71 @@ namespace DeskDiveTray
                     }
                 }
             }
+        }
+
+        private static string BuildRegexTimeoutFallback(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return string.Empty;
+            if (ContainsSensitiveHintForFallback(raw))
+            {
+                return "[redacted_timeout]";
+            }
+
+            const int maxPassthroughChars = 160;
+            int limit = raw.Length > maxPassthroughChars ? maxPassthroughChars : raw.Length;
+            var sb = new StringBuilder(limit + 24);
+            for (int i = 0; i < limit; i++)
+            {
+                char c = raw[i];
+                if (c == '\r' || c == '\n' || c == '\u0085' || c == '\u2028' || c == '\u2029' || (c < 0x20 && c != '\t'))
+                {
+                    if (sb.Length > 0 && sb[sb.Length - 1] != ' ')
+                    {
+                        sb.Append(' ');
+                    }
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            if (raw.Length > maxPassthroughChars)
+            {
+                sb.Append("...[truncated_timeout]");
+            }
+            return sb.ToString();
+        }
+
+        private static bool ContainsSensitiveHintForFallback(string raw)
+        {
+            return raw.IndexOf("AIza", StringComparison.Ordinal) >= 0 ||
+                   raw.IndexOf("AQ.", StringComparison.Ordinal) >= 0 ||
+                   raw.IndexOf("sk-", StringComparison.Ordinal) >= 0 ||
+                   raw.IndexOf("ghp_", StringComparison.Ordinal) >= 0 ||
+                   raw.IndexOf("gho_", StringComparison.Ordinal) >= 0 ||
+                   raw.IndexOf("ghu_", StringComparison.Ordinal) >= 0 ||
+                   raw.IndexOf("ghs_", StringComparison.Ordinal) >= 0 ||
+                   raw.IndexOf("ghr_", StringComparison.Ordinal) >= 0 ||
+                   raw.IndexOf("github_pat_", StringComparison.Ordinal) >= 0 ||
+                   raw.IndexOf("AKIA", StringComparison.Ordinal) >= 0 ||
+                   raw.IndexOf("bearer", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("xox", StringComparison.Ordinal) >= 0 ||
+                   raw.IndexOf("eyJ", StringComparison.Ordinal) >= 0 ||
+                   raw.IndexOf("key", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("secret", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("token", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("pass", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("парол", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("код", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("смс", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("sms", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("2fa", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("2фа", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("otp", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("пин", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("pin", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("auth=", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   raw.IndexOf("sig=", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private static string ResolveDefaultLogDir()

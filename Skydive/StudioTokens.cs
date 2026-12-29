@@ -53,6 +53,24 @@ namespace DeskDiveTray
         public static readonly System.Windows.Media.Color ScrollThumbBg = ColorFromHex(0x5C, 0xFF, 0xFF, 0xFF);
         public static readonly System.Windows.Media.Color ScrollThumbHover = ColorFromHex(0x85, 0xFF, 0xFF, 0xFF);
 
+        // Studio Forge v16 Zero-Truncation Context & Activity Card + Transcript tokens (WCAG 2.2 AAA >= 7:1)
+        public static readonly System.Windows.Media.Color ContextCardBg = ColorFromHex(0xFA, 0x17, 0x1B, 0x23);
+        public static readonly System.Windows.Media.Color ContextCardSectionBg = ColorFromHex(0xFF, 0x1F, 0x24, 0x2E);
+        public static readonly System.Windows.Media.Color ContextCardSectionBorder = ColorFromHex(0x30, 0xFF, 0xFF, 0xFF);
+        public static readonly System.Windows.Media.Color ContextAwaitBg = ColorFromHex(0xFA, 0x26, 0x1E, 0x13);
+        public static readonly System.Windows.Media.Color ContextAwaitBorder = ColorFromHex(0x88, 0xFD, 0xC1, 0x5C);
+        public static readonly System.Windows.Media.Color ContextAwaitSectionBg = ColorFromHex(0xFF, 0x31, 0x26, 0x17);
+        public static readonly System.Windows.Media.Color ContextStepDoneInk = ColorFromHex(0xFF, 0x6E, 0xE7, 0xB7);
+        public static readonly System.Windows.Media.Color ContextStepActiveInk = ColorFromHex(0xFF, 0xF5, 0xF7, 0xFA);
+        public static readonly System.Windows.Media.Color ContextStepPendingInk = ColorFromHex(0xFF, 0xB6, 0xBE, 0xCC);
+        public static readonly System.Windows.Media.Color TranscriptSurfaceBg = ColorFromHex(0xFF, 0x1E, 0x23, 0x2D);
+        public static readonly System.Windows.Media.Color TranscriptSurfaceBorder = ColorFromHex(0x2E, 0xFF, 0xFF, 0xFF);
+        public static readonly System.Windows.Media.Color TranscriptInk = ColorFromHex(0xFF, 0xDC, 0xE1, 0xEA);
+        public static readonly System.Windows.Media.Color SteeringCardBg = ColorFromHex(0xFF, 0x14, 0x28, 0x23);
+        public static readonly System.Windows.Media.Color SteeringCardBorder = ColorFromHex(0x70, 0x45, 0xE3, 0xC3);
+        public static readonly System.Windows.Media.Color DismissBtnHoverBg = ColorFromHex(0xFF, 0x3A, 0x22, 0x26);
+        public static readonly System.Windows.Media.Color DismissBtnHoverBorder = ColorFromHex(0x80, 0xFF, 0x98, 0x95);
+
         public static readonly System.Windows.Media.Color InkPrimary = ColorFromHex(0xFF, 0xED, 0xEE, 0xF1);
         public static readonly System.Windows.Media.Color InkSecondary = ColorFromHex(0xFF, 0xC4, 0xC8, 0xD0);
         public static readonly System.Windows.Media.Color InkMuted = ColorFromHex(0xFF, 0xB2, 0xB8, 0xC4);
