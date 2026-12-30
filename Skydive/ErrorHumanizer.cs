@@ -40,17 +40,33 @@ namespace DeskDiveTray
             {
                 if (action.Length > 0 && label.Length > 0)
                 {
-                    return "Не получилось " + action + " окно «" + label + "». Скорее всего, оно свернуто в трей или ждёт ответа.";
+                    return "Не получилось " + action + " окно «" + label + "». Скорее всего, оно свёрнуто в трей или ждёт ответа.";
                 }
                 if (label.Length > 0)
                 {
-                    return "Не получилось управлять окном «" + label + "». Скорее всего, оно свернуто в трей или ждёт ответа.";
+                    return "Не получилось управлять окном «" + label + "». Скорее всего, оно свёрнуто в трей или ждёт ответа.";
                 }
                 if (action.Length > 0)
                 {
-                    return "Не получилось " + action + " окно. Скорее всего, оно свернуто в трей или ждёт ответа.";
+                    return "Не получилось " + action + " окно. Скорее всего, оно свёрнуто в трей или ждёт ответа.";
                 }
-                return "Не получилось управлять окном. Скорее всего, оно свернуто в трей или ждёт ответа.";
+                return "Не получилось управлять окном. Скорее всего, оно свёрнуто в трей или ждёт ответа.";
+            }
+
+            if (low.IndexOf("backup_account_excluded", StringComparison.Ordinal) >= 0)
+            {
+                return "Резервный аккаунт защищён от случайного входа. Назовите его явно, если нужно войти именно в него.";
+            }
+
+            if (low.IndexOf("fill_vault_credential_blocked", StringComparison.Ordinal) >= 0)
+            {
+                return "Подстановка пароля остановлена правилами безопасности. Проверьте окно входа и повторите команду.";
+            }
+
+            if (low.IndexOf("account_not_found", StringComparison.Ordinal) >= 0 ||
+                low.IndexOf("vault_not_found", StringComparison.Ordinal) >= 0)
+            {
+                return "Нужный аккаунт не найден в сейфе. Добавьте его в «Настройках Skydive» в разделе «Мой ПК и аккаунты».";
             }
 
             if (low.IndexOf("open_app_blocked", StringComparison.Ordinal) >= 0 ||
@@ -98,7 +114,7 @@ namespace DeskDiveTray
                 low.IndexOf("overlay_failed", StringComparison.Ordinal) >= 0 ||
                 low.IndexOf("annotate_screen", StringComparison.Ordinal) >= 0)
             {
-                return "Экранные подсказки сейчас выключены. Нажмите правой кнопкой по панели и включите пункт «Экранные подсказки (оверлей)» в разделе «Расположение и вид»\u00A0— после этого появятся рамки и облачка.";
+                return "Экранные подсказки сейчас выключены. Нажмите правой кнопкой по панели и включите пункт «Экранные подсказки» в разделе «Расположение и вид»\u00A0— после этого появятся рамки и облачка.";
             }
 
             if (low.IndexOf("scroll_no_move", StringComparison.Ordinal) >= 0 ||
@@ -106,7 +122,7 @@ namespace DeskDiveTray
                 low.IndexOf("reading_scroll_failed", StringComparison.Ordinal) >= 0 ||
                 low.IndexOf("scroll_blocked", StringComparison.Ordinal) >= 0)
             {
-                return "Эту область сейчас не прокрутить. Нажмите 1 раз внутри нужного чата или документа, чтобы передать ему фокус, и повторите команду.";
+                return "Эту область сейчас не прокрутить. Нажмите один раз внутри нужного чата или документа и повторите команду.";
             }
 
             if (low.IndexOf("read_screen_empty", StringComparison.Ordinal) >= 0 ||
@@ -125,7 +141,7 @@ namespace DeskDiveTray
 
             if (code.IndexOf("missing_api_key", StringComparison.Ordinal) >= 0)
             {
-                return "Ключ доступа к ИИ ещё не добавлен. Откройте «Настройки AI и ключи» (значок шестерёнки на панели), чтобы указать ключ или включить локальную подписку.";
+                return "Ключ доступа к ИИ ещё не добавлен. Откройте «Настройки Skydive» (значок шестерёнки на панели), чтобы добавить ключ или подключить подписку.";
             }
 
             if (code.IndexOf("401", StringComparison.Ordinal) >= 0 ||
@@ -133,7 +149,7 @@ namespace DeskDiveTray
                 code.IndexOf("unauthorized", StringComparison.Ordinal) >= 0 ||
                 code.IndexOf("forbidden", StringComparison.Ordinal) >= 0)
             {
-                return "Сервис отклонил ключ доступа к ИИ. Проверьте ключ или добавьте запасной в разделе «Настройки AI и ключи».";
+                return "Сервис отклонил ключ доступа к ИИ. Проверьте ключ или добавьте запасной в «Настройках Skydive».";
             }
 
             if (code.IndexOf("rpd_exhausted", StringComparison.Ordinal) >= 0 ||
@@ -142,7 +158,7 @@ namespace DeskDiveTray
                 code.IndexOf("quota_exhausted", StringComparison.Ordinal) >= 0 ||
                 code.IndexOf("all_providers_exhausted", StringComparison.Ordinal) >= 0)
             {
-                return "Дневной лимит на 24\u00A0часа закончился. Откройте «Настройки AI и ключи», чтобы добавить 2-й ключ, другого провайдера или локальную подписку.";
+                return "Дневной лимит на 24\u00A0часа закончился. Откройте «Настройки Skydive», чтобы добавить второй ключ, другой сервис или подписку.";
             }
 
             if (code.IndexOf("provider_rotated", StringComparison.Ordinal) >= 0 ||
@@ -152,11 +168,16 @@ namespace DeskDiveTray
                 return "Основной канал сейчас занят, поэтому «Скайдайв» за 1\u00A0секунду переключился на запасной. Задача продолжается без паузы.";
             }
 
+            if (code.IndexOf("circuit", StringComparison.Ordinal) >= 0)
+            {
+                return "Этот сервис временно на паузе после серии ошибок. «Скайдайв» автоматически использует запасной канал.";
+            }
+
             if (code.IndexOf("cli_not_installed", StringComparison.Ordinal) >= 0 ||
                 code.IndexOf("cli_not_logged_in", StringComparison.Ordinal) >= 0 ||
                 code.IndexOf("cli_bridge", StringComparison.Ordinal) >= 0)
             {
-                return "Локальная подписка пока не готова к работе. Откройте «Настройки AI и ключи» и проверьте вход на вкладке подписок.";
+                return "Подписка пока не готова к работе. Откройте «Настройки Skydive» и проверьте вход на вкладке подписок.";
             }
 
             if (code.IndexOf("429", StringComparison.Ordinal) >= 0 ||
@@ -177,7 +198,7 @@ namespace DeskDiveTray
                 code.IndexOf("live_ws_reconnect", StringComparison.Ordinal) >= 0)
             {
                 return isAsr
-                    ? "Живой поток голоса обновляется\u00A0— связь вернётся через 2–3\u00A0секунды. Можно говорить дальше, фраза не пропадёт."
+                    ? "Голосовая связь обновляется\u00A0— она вернётся через 2–3\u00A0секунды. Можно говорить дальше, фраза не пропадёт."
                     : "Быстрая связь обновляется, поэтому «Скайдайв» уже перешёл на запасной канал. Задача идёт дальше без паузы.";
             }
 
@@ -196,8 +217,8 @@ namespace DeskDiveTray
                 code.IndexOf("bidi", StringComparison.Ordinal) >= 0)
             {
                 return isAsr
-                    ? "Живой поток голоса оборвался, поэтому я уже переподключаюсь. Подождите 2–3\u00A0секунды и повторите фразу."
-                    : "Живое соединение оборвалось, поэтому я перешёл на обычный режим работы. Продолжаю текущую задачу с того же шага.";
+                    ? "Голосовая связь прервалась, уже переподключаюсь. Подождите 2–3\u00A0секунды и повторите фразу."
+                    : "Быстрая связь прервалась, поэтому я перешёл на обычный режим. Продолжаю задачу с того же шага.";
             }
 
             if (code.IndexOf("timeout", StringComparison.Ordinal) >= 0 ||
@@ -214,7 +235,7 @@ namespace DeskDiveTray
                 code.IndexOf("unreachable", StringComparison.Ordinal) >= 0 ||
                 code.IndexOf("nameresolution", StringComparison.Ordinal) >= 0)
             {
-                return "Нет связи с сервером. Проверьте интернет и параметры прокси.";
+                return "Нет связи с сервером. Проверьте интернет и настройки сети.";
             }
 
             if (code.IndexOf("connection_reset", StringComparison.Ordinal) >= 0 ||
@@ -325,7 +346,7 @@ namespace DeskDiveTray
             }
             if (k == "closed")
             {
-                return "Голосовой поток временно закрыт, но он сам откроется при следующей вашей фразе.";
+                return "Голосовая связь временно на паузе и сама включится при следующей вашей фразе.";
             }
             if (k == "offline")
             {
@@ -355,7 +376,7 @@ namespace DeskDiveTray
             if (k == "highlighted") return "Подсветил нужную область на экране на 5\u00A0секунд.";
             if (k == "callout_shown") return "Показал облачко с пояснением рядом с элементом.";
             if (k == "cleared") return "Убрал все отметки с экрана.";
-            if (k == "disabled") return "Пункт «Экранные подсказки (оверлей)» выключен в разделе «Расположение и вид».";
+            if (k == "disabled") return "Пункт «Экранные подсказки» выключен в разделе «Расположение и вид».";
             return "Обновил отметки на экране.";
         }
 
@@ -381,7 +402,7 @@ namespace DeskDiveTray
                 lowReason.IndexOf("daily", StringComparison.Ordinal) >= 0 ||
                 lowReason.IndexOf("exhausted", StringComparison.Ordinal) >= 0)
             {
-                return "Все активные ключи упёрлись в дневной лимит. Откройте «Настройки AI и ключи», чтобы добавить запасной ключ или выбрать другого провайдера.";
+                return "Все активные ключи достигли дневного лимита. Откройте «Настройки Skydive», чтобы добавить запасной ключ или выбрать другой сервис.";
             }
 
             return "Переключаюсь на запасной канал связи, чтобы продолжить задачу без остановки.";
@@ -411,7 +432,7 @@ namespace DeskDiveTray
             }
             if (k == "verifying")
             {
-                return "Проверяю контрольную сумму и целостность файлов обновления…";
+                return "Проверяю подлинность и целостность файлов обновления…";
             }
             if (k == "deferred_busy")
             {
@@ -431,13 +452,13 @@ namespace DeskDiveTray
             }
             if (k == "download_failed")
             {
-                return "Не вышло загрузить обновление. Проверьте интернет и попробуйте позже в разделе «Настройки AI и ключи».";
+                return "Не вышло загрузить обновление. Проверьте интернет и попробуйте позже в «Настройках Skydive».";
             }
             if (k == "swap_failed")
             {
                 return "Не вышло заменить файлы программы. Закройте лишние копии «Скайдайв» и попробуйте ещё раз.";
             }
-            return "Сейчас не вышло проверить обновления. Попробуйте позже в разделе «Настройки AI и ключи».";
+            return "Сейчас не вышло проверить обновления. Попробуйте позже в «Настройках Skydive».";
         }
 
         private static string MapFriendlyProviderName(string rawProvider)
@@ -450,7 +471,7 @@ namespace DeskDiveTray
             if (low.IndexOf("openrouter", StringComparison.Ordinal) >= 0) return "запасной канал OpenRouter";
             if (low.IndexOf("claude_cli", StringComparison.Ordinal) >= 0 || low.IndexOf("claude", StringComparison.Ordinal) >= 0) return "локальную подписку Claude";
             if (low.IndexOf("codex_cli", StringComparison.Ordinal) >= 0 || low.IndexOf("codex", StringComparison.Ordinal) >= 0) return "локальную подписку Codex";
-            if (low.IndexOf("custom", StringComparison.Ordinal) >= 0 || low.IndexOf("ollama", StringComparison.Ordinal) >= 0) return "локальный сервер ИИ";
+            if (low.IndexOf("custom", StringComparison.Ordinal) >= 0 || low.IndexOf("ollama", StringComparison.Ordinal) >= 0) return "локальную модель ИИ";
             return string.Empty;
         }
 
@@ -547,6 +568,18 @@ namespace DeskDiveTray
             if (low == "read_screen_text")
             {
                 return "прочитать";
+            }
+            if (low == "fill_vault_credential")
+            {
+                return "подставить данные";
+            }
+            if (low == "type_text")
+            {
+                return "ввести текст";
+            }
+            if (low == "click")
+            {
+                return "нажать";
             }
 
             // Reject any unmapped ASCII/snake_case technical identifier so it never leaks into Russian UI

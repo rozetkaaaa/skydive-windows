@@ -72,6 +72,7 @@ namespace DeskDiveTray
 
         private const string UserTextPlaceholder = "<user_text>";
         private const string KeyboardTypePlaceholder = "keyboard(type:<user_text>)";
+        private const string RedactedTimeoutPlaceholder = "[redacted_timeout]";
 
         private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
         private static readonly object StoreLock = new object();
@@ -164,7 +165,7 @@ namespace DeskDiveTray
                 "and", "or", "but", "is", "are", "be", "this", "that", "it", "my", "your", "me",
                 "please", "pls", "now", "then", "just", "ok", "okay",
                 "user_text", "redacted", "redacted_secret", "redacted_api_key", "redacted_token",
-                "redacted_otp", "redacted_jwt", "redacted_aws_key"
+                "redacted_otp", "redacted_jwt", "redacted_aws_key", "redacted_timeout"
             },
             StringComparer.Ordinal);
 
@@ -1443,7 +1444,7 @@ namespace DeskDiveTray
                 {
                     return "browser(search:" + UserTextPlaceholder + ")";
                 }
-                s = SafeRegexReplace(UrlQueryStripRegex, s, "$1");
+                s = SafeRegexReplace(UrlQueryStripRegex, s, "$1", RedactedTimeoutPlaceholder);
             }
 
             // 3. Strip volatile screenshot mark IDs & coordinates when stable target text exists
@@ -1461,7 +1462,7 @@ namespace DeskDiveTray
 
             // 5. Collapse any quoted private payload inside tool args (e.g. shell/custom tools)
             s = CollapseQuotedSpans(s, 14, false);
-            s = SafeRegexReplace(SensitiveInlineWordRegex, s, "$1[REDACTED_SECRET]");
+            s = SafeRegexReplace(SensitiveInlineWordRegex, s, "$1[REDACTED_SECRET]", RedactedTimeoutPlaceholder);
             s = SecurityPolicy.ScrubSecretsForLog(s).Trim();
 
             return TruncateClean(s, MaxStepSummaryChars);
@@ -1519,7 +1520,7 @@ namespace DeskDiveTray
             if (s.Length == 0) return string.Empty;
 
             // Step 2: Defense-in-depth scrub for inline password/token/secret/key/pin words (with or without space before : = -)
-            s = SafeRegexReplace(SensitiveInlineWordRegex, s, "$1[REDACTED_SECRET]");
+            s = SafeRegexReplace(SensitiveInlineWordRegex, s, "$1[REDACTED_SECRET]", RedactedTimeoutPlaceholder);
 
             // Step 3: Collapse quoted text bodies (always after dictation cues; anywhere if >= 18 chars)
             bool hasDictationCue = ContainsAnyPhraseLower(s, DictationDelimiterCues);
@@ -1538,7 +1539,7 @@ namespace DeskDiveTray
             s = CollapseDictationAfterDelimiter(s);
 
             // Step 7: Re-scrub & tidy repeated placeholders
-            s = SafeRegexReplace(SensitiveInlineWordRegex, s, "$1[REDACTED_SECRET]");
+            s = SafeRegexReplace(SensitiveInlineWordRegex, s, "$1[REDACTED_SECRET]", RedactedTimeoutPlaceholder);
             s = SecurityPolicy.ScrubSecretsForLog(s).Trim();
             s = CollapseSpaces(s);
             while (s.IndexOf(UserTextPlaceholder + " " + UserTextPlaceholder, StringComparison.Ordinal) >= 0)
@@ -2113,7 +2114,7 @@ namespace DeskDiveTray
                     var scrubbedKw = new List<string>(cleanKw.Count);
                     for (int k = 0; k < cleanKw.Count; k++)
                     {
-                        string preScrub = SafeRegexReplace(SensitiveInlineWordRegex, cleanKw[k], "$1[REDACTED_SECRET]");
+                        string preScrub = SafeRegexReplace(SensitiveInlineWordRegex, cleanKw[k], "$1[REDACTED_SECRET]", RedactedTimeoutPlaceholder);
                         string kw = NormalizeLookupKey(SecurityPolicy.ScrubSecretsForLog(preScrub));
                         if (kw.Length >= 2 && !StopWords.Contains(kw) && !IsRedactedToken(kw))
                         {
@@ -3110,16 +3111,28 @@ namespace DeskDiveTray
             return -1;
         }
 
-        private static string SafeRegexReplace(Regex regex, string input, string replacement)
+        internal static string SafeRegexReplace(Regex regex, string input, string replacement)
+        {
+            return SafeRegexReplace(regex, input, replacement, null);
+        }
+
+        // SEC-R2-MIN-02: Fail-closed overload for secret-scrubbing calls (returns timeoutReplacement,
+        // e.g. "[redacted_timeout]", on RegexMatchTimeoutException), while preserving safe fallback
+        // to input for non-secret normalization when timeoutReplacement is null.
+        internal static string SafeRegexReplace(Regex regex, string input, string replacement, string timeoutReplacement)
         {
             if (string.IsNullOrEmpty(input)) return string.Empty;
+            if (regex == null)
+            {
+                return timeoutReplacement != null ? timeoutReplacement : input;
+            }
             try
             {
-                return regex.Replace(input, replacement);
+                return regex.Replace(input, replacement ?? string.Empty);
             }
             catch (RegexMatchTimeoutException)
             {
-                return input;
+                return timeoutReplacement != null ? timeoutReplacement : input;
             }
         }
 

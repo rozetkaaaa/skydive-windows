@@ -68,8 +68,8 @@ namespace DeskDiveTray
             ScrubRegexTimeout);
 
         private static readonly Regex KeyHeaderOrEnvRegex = new Regex(
-            @"(?i)(?<![\p{L}\p{N}_])((?:x-goog-api-key|gemini_api_key|api[_-]?key|api[_-]?secret|client[_-]?secret|secret[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|password|passcode|парол[ьяею]|токен(?:[ауе]|ом)?|секрет(?:[ауе]|ом)?|(?<![a-z_])(?:token|secret))\s*[:=]\s*)(?!(?:true|false|null)(?=$|[\s,;""'\)\]}]))[^\s,;""']+",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            @"(?i)(?<![\p{L}\p{N}_])((?:x-goog-api-key|gemini_api_key|api[_-]?key|api[_-]?secret|client[_-]?secret|secret[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|password|passcode|парол[ьяеюи]\w*|токен(?:[ауе]|ом)?|секрет(?:[ауе]|ом)?|(?<![a-z_])(?:token|secret))\s*(?::(?!//|[\\/])|=)\s*)(?!(?:true|false|null|none|empty|enabled|disabled|ok|fail|error|\[REDACTED[A-Z0-9_]*\]|\[VAULT_SECRET_REF_\d+\])(?=$|[\s,;.:""'\)\]}?!]))[^\s,;""']+",
+            RegexOptions.CultureInvariant,
             ScrubRegexTimeout);
 
         private static readonly Regex QuerySecretParamRegex = new Regex(
@@ -111,14 +111,34 @@ namespace DeskDiveTray
             RegexOptions.CultureInvariant | RegexOptions.Compiled,
             ScrubRegexTimeout);
 
+        private static readonly Regex LeadingPasswordExplicitDelimRegex = new Regex(
+            @"(?i)(?<![\p{L}\p{N}_])((?:парол[ьяеюи]\w*|пин[\s\-]?код|pin[\s\-]?code|password|passcode)(?:\s+(?:от|для|к|ко|на|у|for|of|to|on|in|at)\s+(?:[^\s,:;]|:(?://|[\\/])){1,64}(?:\s+(?:[^\s,:;]|:(?://|[\\/])){1,64})?|\s*\([^\r\n()]{1,128}\))?(?:\s+(?:это|is))?(?:\s*(?::(?!//|[\\/])|=)\s*|\s+[\-\u2013\u2014]\s+|\s*[\u2013\u2014]\s*)(?:(?:это|is)\s+)?)(?!(?:true|false|null|none|не|not|нет|пуст\w*|ист[её]к\w*|неверн\w*|ошибк\w*|expired|invalid|missing|empty|required|reset|changed|\[REDACTED[A-Z0-9_]*\]|\[VAULT_SECRET_REF_\d+\])(?=$|[\s,;.:""'\)\]}?!]))[^\s,;""']+",
+            RegexOptions.CultureInvariant,
+            ScrubRegexTimeout);
+
         private static readonly Regex LeadingPasswordOrPinRegex = new Regex(
-            @"(?i)(?<![\p{L}\p{N}_])((?:парол[ьяею]|пин[\s\-]?код|pin[\s\-]?code|password|passcode)(?:\s+(?:это|is))?\s*[:=\-\u2013\u2014]\s*(?:(?:это|is)\s+)?|(?:парол[ьяею]|пин[\s\-]?код|pin[\s\-]?code|password|passcode)\s+(?:(?:это|is)\s+)?(?=[A-Za-z0-9_\-!@#$%^&*]*\d))(?!(?:true|false|null)(?=$|[\s,;""'\)\]}]))[^\s,;""']+",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            @"(?i)(?<![\p{L}\p{N}_])((?:парол[ьяеюи]\w*|пин[\s\-]?код|pin[\s\-]?code|password|passcode)(?:\s+(?:от|для|к|ко|на|у|for|of|to|on|in|at)\s+(?:[^\s,:;]|:(?://|[\\/])){1,64}(?:\s+(?:[^\s,:;]|:(?://|[\\/])){1,64})?)?\s+(?:(?:это|is)\s+)?(?=[A-Za-z0-9_\-!@#$%^&*]*\d))(?!(?:true|false|null|\[REDACTED[A-Z0-9_]*\]|\[VAULT_SECRET_REF_\d+\])(?=$|[\s,;.:""'\)\]}?!]))[^\s,;""']+",
+            RegexOptions.CultureInvariant,
+            ScrubRegexTimeout);
+
+        private static readonly Regex LeadingTokenOrSecretExplicitDelimRegex = new Regex(
+            @"(?i)(?<![\p{L}\p{N}_])((?:токен(?:[ауе]|ом)?|секрет(?:[ауе]|ом)?|api[_-]?key|api[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|(?<![a-z_])(?:token|secret))(?:\s+(?:от|для|к|ко|на|у|for|of|to|on|in|at)\s+(?:[^\s,:;]|:(?://|[\\/])){1,64}(?:\s+(?:[^\s,:;]|:(?://|[\\/])){1,64})?|\s*\([^\r\n()]{1,128}\))?(?:\s+(?:это|is))?(?:\s*(?::(?!//|[\\/])|=)\s*|\s+[\-\u2013\u2014]\s+)(?:(?:это|is)\s+)?)(?!(?:true|false|null|none|empty|enabled|disabled|ok|fail|error|не|нет|без|not|no|пуст\w*|ист[её]к\w*|неверн\w*|ошибк\w*|expired|invalid|missing|required|reset|changed|\[REDACTED[A-Z0-9_]*\]|\[VAULT_SECRET_REF_\d+\])(?=$|[\s,;.:""'\)\]}?!]))[^\s,;""']+",
+            RegexOptions.CultureInvariant,
+            ScrubRegexTimeout);
+
+        private static readonly Regex SpaceDelimitedTokenOrSecretRegex = new Regex(
+            @"(?<![\p{L}\p{N}_])((?i:токен(?:[ауе]|ом)?|секрет(?:[ауе]|ом)?|api[_-]?key|api[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|(?<![a-z_])(?:token|secret))\s+(?:(?i:от|для|к|ко|на|у|for|of|to|on|in|at)\s+(?:[^\s,:;]|:(?://|[\\/])){1,64}(?:\s+(?:[^\s,:;]|:(?://|[\\/])){1,64})?\s+)?(?:(?i:это|is)\s+)?)(?!(?i:true|false|null|http|https|\[REDACTED[A-Z0-9_]*\]|\[VAULT_SECRET_REF_\d+\])(?=$|[\s,.:;""'\)\]/?!]))(?=(?:[A-Za-z0-9_\-!@#$%^&*+=/~.]{3,}\d|\d+[A-Za-z_\-!@#$%^&*+=/~.]|[A-Za-z0-9_\-]{3,}[!@#$%^&*+=]|[A-Za-z]*[a-z][A-Za-z]*[A-Z][A-Za-z]{2,}|[A-Z][a-z]+[A-Z][A-Za-z0-9_\-]{2,}))[A-Za-z0-9_\-!@#$%^&*+=/~.]{4,}",
+            RegexOptions.CultureInvariant,
             ScrubRegexTimeout);
 
         private static readonly Regex TrailingPasswordOrPinRegex = new Regex(
-            @"(?i)(?<![\p{L}\p{N}_])(?:[0-9]{3,16}|[A-Za-z_\-!@#$%^&*]+[0-9][A-Za-z0-9_\-!@#$%^&*]{0,63}|[0-9]+[A-Za-z_\-!@#$%^&*][A-Za-z0-9_\-!@#$%^&*]{1,63})(\s*[,:\-\u2013\u2014]?\s+(?:это\s+)?(?:(?:мой|мои|наш|новый|старый|текущий|my|the)\s+)?(?:парол[ьяею]|password|passcode|пин[\s\-]?код|pin[\s\-]?code))(?![\p{L}\p{N}_])",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            @"(?i)(?<![\p{L}\p{N}_+\-@])(?<!\+\d{1,3}[\s\-]?\(?\d{2,4}\)?[\s\-]+(?:\d{2,3}[\s\-]+)?)(?<!(?<![\p{L}\p{N}_])[78][\s\-]?\(?\d{3}\)?[\s\-]+(?:\d{2,3}[\s\-]+)?)(?!\d{3}-\d{2}-\d{2}(?![A-Za-z0-9_]))(?!@[A-Za-z][A-Za-z0-9_]{2,31}(?![A-Za-z0-9_]))(?:[0-9]{3,16}|[A-Za-z_\-!@#$%^&*]+[0-9][A-Za-z0-9_\-!@#$%^&*]{0,63}|[0-9]+[A-Za-z_\-!@#$%^&*][A-Za-z0-9_\-!@#$%^&*]{1,63})(\s*[,:\-\u2013\u2014]?\s+(?:это\s+)?(?:(?:мой|мои|наш|новый|старый|текущий|my|the)\s+)?(?:парол[ьяеюи]\w*|password|passcode|пин[\s\-]?код|pin[\s\-]?code))(?![\p{L}\p{N}_])",
+            RegexOptions.CultureInvariant,
+            ScrubRegexTimeout);
+
+        private static readonly Regex GluedSpoofedVaultRefRegex = new Regex(
+            @"(?i)(?:[^\s,;.:=""'\(\[{\]]+\[VAULT_SECRET_REF_\d+\][^\s,;""'\)\]}]*|\[VAULT_SECRET_REF_\d+\](?=[^\s,;.:""'\)\]}?!])[^\s,;""'\)\]}]+)",
+            RegexOptions.CultureInvariant,
             ScrubRegexTimeout);
 
         // Prompt injection marker scrubbing
@@ -404,7 +424,7 @@ namespace DeskDiveTray
 
         private static readonly Regex DangerousBrowserFlagRegex = new Regex(
             @"(?i)(?:^|[\s""'=;,])(?:--|-|/)(?:remote-debugging-port|remote-debugging-pipe|remote-allow-origins|load-extension|disable-extensions-except|disable-web-security|user-data-dir|proxy-server|proxy-pac-url|gpu-launcher|utility-cmd-prefix|renderer-cmd-prefix|browser-subprocess-path|allow-file-access-from-files|disable-gpu-sandbox|no-sandbox|js-flags|host-resolver-rules|app)(?:$|=|\s|:|[""';,])",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            RegexOptions.CultureInvariant,
             ScrubRegexTimeout);
 
         private static readonly Regex HwndTokenRegex = new Regex(
@@ -437,58 +457,58 @@ namespace DeskDiveTray
             "search-ms:"
         };
 
-        // Shell hard-block patterns (secret exfiltration)
+        // Shell hard-block patterns (secret exfiltration; non-Compiled to avoid >500ms cold-JIT timeout under CPU throttling)
         private static readonly Regex ShellSecretHardBlockRegex = new Regex(
             @"(?i)(deskdive[\\/]+env\b|\.config[\\/]+deskdive|\.gemini[\\/]+config(?:[\\/]|$|\b)|\bauth\.toml\b|\bconfig\.json\b|(?:^|[\\/\s""'])\.env(?:\.[a-z0-9_\-]+)?\b|\bcredentials\.(?:json|toml)\b|\.(?:pem|key|pfx|p12|kdbx|ppk|jks|dpapi)\b|\.(?:git-credentials|netrc|npmrc|pypirc)\b|gemini_api_key|api_key\.dpapi|\baccount_credentials|\bprovider_vault|\bpersonal_kb|(?:appdata[\\/]+roaming|\$\{?env:appdata\}?|%appdata%)[\\/]+deskdive\b|\bcrypt32(?:\.dll)?\b|\bwin32crypt\b|agent-desktop-apps\.json|\.ssh[\\/]+id_|[\\/]\.ssh(?:[\\/]|$)|\blogin\s+data\b|\bweb\s+data(?:-journal)?\b|\bsecure\s+preferences\b|\blocal\s+state\b|\bcookies(?:-journal)?\b|\btdata\b|microsoft[\\/]+protect|[\\/]+protect\b|cryptunprotectdata|protecteddata|key4\.db|logins\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.gnupg[\\/]|(?:get-childitem|gci|get-item|gi|dir|ls|get-content|gc|cat|type|set-location|sl|cd|chdir|push-location|pushd)\b[^\r\n|;]*?\benv\s*:|(?:^|[\s""'=:;(\[,|{])env\s*:|\benvironment\s*::|\bgetenvironmentvariables?\b|\bcmd(?:\.exe)?\b[^\r\n]*?[-/][ckr](?:\s*[""'(]*\s*|(?:\s|[""'(])[^\r\n]*?[&|(\s""'])set\b)",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            RegexOptions.CultureInvariant,
             ScrubRegexTimeout);
 
         // Non-env subset of ShellSecretHardBlockRegex (defense-in-depth inside IsSafeClipboardImageCheckShell)
         private static readonly Regex ShellSecretHardBlockNonEnvRegex = new Regex(
             @"(?i)(deskdive[\\/]+env\b|\.config[\\/]+deskdive|\.gemini[\\/]+config(?:[\\/]|$|\b)|\bauth\.toml\b|\bconfig\.json\b|(?:^|[\\/\s""'])\.env(?:\.[a-z0-9_\-]+)?\b|\bcredentials\.(?:json|toml)\b|\.(?:pem|key|pfx|p12|kdbx|ppk|jks|dpapi)\b|\.(?:git-credentials|netrc|npmrc|pypirc)\b|gemini_api_key|api_key\.dpapi|\baccount_credentials|\bprovider_vault|\bpersonal_kb|(?:appdata[\\/]+roaming|\$\{?env:appdata\}?|%appdata%)[\\/]+deskdive\b|\bcrypt32(?:\.dll)?\b|\bwin32crypt\b|agent-desktop-apps\.json|\.ssh[\\/]+id_|[\\/]\.ssh(?:[\\/]|$)|\blogin\s+data\b|\bweb\s+data(?:-journal)?\b|\bsecure\s+preferences\b|\blocal\s+state\b|\bcookies(?:-journal)?\b|\btdata\b|microsoft[\\/]+protect|[\\/]+protect\b|cryptunprotectdata|protecteddata|key4\.db|logins\.json|\.aws[\\/]+credentials|\.kube[\\/]+config|\.gnupg[\\/]|(?:^|[\s""'=:;(\[,|{])env\s*:|\benvironment\s*::|\bgetenvironmentvariables?\b|\bcmd(?:\.exe)?\b[^\r\n]*?[-/][ckr](?:\s*[""'(]*\s*|(?:\s|[""'(])[^\r\n]*?[&|(\s""'])set\b)",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            RegexOptions.CultureInvariant,
             ScrubRegexTimeout);
 
         // Shell hard-block patterns for clipboard text/data/image exfiltration
         // (strictly NO Get-Clipboard/gcb/GetClipboardData/OpenClipboard/GetText/GetData/GetDataObject/GetFileDropList/GetContent/GetImage in ANY order or alias)
         private static readonly Regex ShellClipboardExfilHardBlockRegex = new Regex(
             @"(?i)(?:\bget-clipboard\b|\bgcb\b|\bgetclipboarddata\b|\bopenclipboard\b|\bgetdataobject\s*\(|\bgetfiledroplist\s*\(|::\s*(?:gettext|getdata|getdataobject|getfiledroplist|getcontent|getimage|getaudiostream)\b|\bclipboard\b.*?\b(?:gettext|getdata|getdataobject|getfiledroplist|getcontent|getimage|getaudiostream)\b|\b(?:gettext|getdata|getdataobject|getfiledroplist|getcontent|getimage|getaudiostream)\b.*?\bclipboard\b)",
-            RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled,
+            RegexOptions.CultureInvariant | RegexOptions.Singleline,
             ScrubRegexTimeout);
 
         // Colon-less local CDP port 9222 detector in shell commands (e.g. -Port 9222, TcpClient('127.0.0.1', 9222), localhost 9222)
         private static readonly Regex StandalonePort9222Regex = new Regex(
             @"(?<![0-9])9222(?![0-9])",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            RegexOptions.CultureInvariant,
             ScrubRegexTimeout);
 
         private static readonly Regex ColonlessCdpContextRegex = new Regex(
             @"(?i)(?:[-/](?:local|remote)?port\b|\bport\s*[:=]\s*9222(?![0-9])|\b(?:127(?:\.\d{1,3}){3}|localhost|ip6-localhost|ip6-loopback|0\.0\.0\.0)\b|(?:^|[\s""'(\[,=])::1(?=$|[\s""')\],;/])|\b(?:tcpclient|udpclient|socket|sockets|connect|create_connection|test-netconnection|tnc|nc|ncat|netcat|telnet|socat|http|https|ws|wss|websocket|wscat|curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod|webclient|httpclient|chrome|chromium|msedge|edge|opera|brave|vivaldi|electron|antigravity|cdp|devtools|debugger|remote-debugging)\b)",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            RegexOptions.CultureInvariant,
             ScrubRegexTimeout);
 
         // Safe read-only Add-Type for WinForms/WPF Clipboard assembly ONLY (no -TypeDefinition / -Path / C# compile)
         private static readonly Regex SafeClipboardAddTypeStmtRegex = new Regex(
             @"^(?i)Add-Type\s+-(?:AssemblyName|Assembly)\s+(?:System\.Windows\.Forms|PresentationCore|System\.Drawing|'(?:System\.Windows\.Forms|PresentationCore|System\.Drawing)'|""(?:System\.Windows\.Forms|PresentationCore|System\.Drawing)"")(?:\s*,\s*(?:System\.Windows\.Forms|PresentationCore|System\.Drawing|'(?:System\.Windows\.Forms|PresentationCore|System\.Drawing)'|""(?:System\.Windows\.Forms|PresentationCore|System\.Drawing)""))*$",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            RegexOptions.CultureInvariant,
             ScrubRegexTimeout);
 
         // Safe read-only Clipboard::ContainsImage() existence probe (strictly NO GetText/GetData/GetImage/Get-Clipboard)
         private static readonly Regex SafeClipboardContainsImageStmtRegex = new Regex(
             @"^(?i)(?:(?:Write-Output|Write-Host|echo)\s+)?(?:\(\s*)?(?:(?:'[A-Za-z0-9_=\-:\s]{0,40}'|""[A-Za-z0-9_=\-:\s]{0,40}"")\s*\+\s*)?\[(?:System\.)?Windows(?:\.Forms)?\.Clipboard\]\s*::\s*ContainsImage\s*\(\s*\)(?:\s*\))?(?:\s*\|\s*Out-String)?$",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            RegexOptions.CultureInvariant,
             ScrubRegexTimeout);
 
         // Safe read-only interpolated string containing ONLY $([...Clipboard]::ContainsImage())
         private static readonly Regex SafeClipboardContainsImageInterpStmtRegex = new Regex(
             @"^(?i)(?:(?:Write-Output|Write-Host|echo)\s+)?""[A-Za-z0-9_=\-:\s]{0,40}\$\(\s*\[(?:System\.)?Windows(?:\.Forms)?\.Clipboard\]\s*::\s*ContainsImage\s*\(\s*\)\s*\)[A-Za-z0-9_=\-:\s]{0,20}""(?:\s*\|\s*Out-String)?$",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            RegexOptions.CultureInvariant,
             ScrubRegexTimeout);
 
         // Safe screenshots directory patterns (strictly Pictures\Screenshots, Рисунки\Screenshots, or OneDrive variants; NO traversal/secrets)
         private static readonly Regex SafeScreenshotsDirPathRegex = new Regex(
             @"^(?i)(?:\$env:USERPROFILE\\(?:OneDrive(?: - [A-Za-z0-9_\u0400-\u04FF ]{1,32})?\\)?|\$env:OneDrive\\|%USERPROFILE%\\(?:OneDrive(?: - [A-Za-z0-9_\u0400-\u04FF ]{1,32})?\\)?|~\\(?:OneDrive(?: - [A-Za-z0-9_\u0400-\u04FF ]{1,32})?\\)?|\$HOME\\(?:OneDrive(?: - [A-Za-z0-9_\u0400-\u04FF ]{1,32})?\\)?|[A-Za-z]:\\Users\\[^\\/:*?""<>|\s][^\\/:*?""<>|]{0,80}\\(?:OneDrive(?: - [A-Za-z0-9_\u0400-\u04FF ]{1,32})?\\)?|(?:OneDrive\\)?)(?:Pictures|Рисунки)\\(?:Screenshots|Снимки экрана)(?:\\(?:\*|\*\.(?:png|jpg|jpeg|bmp|webp|gif)))?$",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            RegexOptions.CultureInvariant,
             ScrubRegexTimeout);
 
         private static readonly Regex SafeScreenshotsFilterPatternRegex = new Regex(
@@ -531,25 +551,25 @@ namespace DeskDiveTray
             },
             StringComparer.OrdinalIgnoreCase);
 
-        // Shell high-risk patterns requiring 1-click inline confirmation
+        // Shell high-risk patterns requiring 1-click inline confirmation (non-Compiled to avoid cold-JIT timeout cliff)
         private static readonly Regex ShellDownloadExecRegex = new Regex(
             @"(?i)(?:\b(?:iex|invoke-expression)\b.*?\b(?:iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|downloadfile|webclient|curl|wget)\b|\b(?:iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|downloadfile|webclient|curl|wget)\b.*?(?:\||;|\r|\n).*?\b(?:iex|invoke-expression)\b)",
-            RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled,
+            RegexOptions.CultureInvariant | RegexOptions.Singleline,
             ScrubRegexTimeout);
 
         private static readonly Regex ShellEncodedCommandRegex = new Regex(
             @"(?i)(?:^|\s)[-/\u2013\u2014\u2015](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?:\s|:|$)",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            RegexOptions.CultureInvariant,
             ScrubRegexTimeout);
 
         private static readonly Regex ShellDestructiveOrPersistenceRegex = new Regex(
             @"(?i)(?:\bvssadmin\b.*?\b(?:delete|resize)\b|\bwbadmin\b.*?\bdelete\b|\b(?:format-volume|clear-disk|initialize-disk|diskpart)\b|\bbcdedit\b|\bwevtutil\b\s+cl\b|\bclear-eventlog\b|\b(?:set|add|remove)-mppreference\b|\bdisablerealtimemonitoring\b|\bschtasks(?:\.exe)?\b.*?/create\b|\bregister-scheduledtask\b|currentversion[\\/]+run(?:once)?\b|start\s+menu[\\/]+programs[\\/]+startup\b|[\\/]+startup(?:\b|[\\/])|\bnew-service\b|\bsc(?:\.exe)?\s+create\b|\bcipher\s+/w\b|\b(?:stop-computer|restart-computer)\b|\bshutdown(?:\.exe)?\b\s+[-/][sr]\b)",
-            RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled,
+            RegexOptions.CultureInvariant | RegexOptions.Singleline,
             ScrubRegexTimeout);
 
         private static readonly Regex ShellRecursiveForceDeleteRegex = new Regex(
             @"(?i)\b(?:remove-item|rm|ri|del|erase|rd|rmdir)\b(?:(?=.*?(?:\s-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?\b|(?:\s|(?<=rd|rmdir|del|erase)|/[a-z])/s(?=$|[\s/""'])))(?=.*?(?:\s-fo(?:r(?:c(?:e)?)?)?\b|(?:\s|(?<=rd|rmdir|del|erase)|/[a-z])/q(?=$|[\s/""'])))|(?=.*?(?:\s-rf\b|\s-fr\b)))",
-            RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled,
+            RegexOptions.CultureInvariant | RegexOptions.Singleline,
             ScrubRegexTimeout);
 
         static SecurityPolicy()
@@ -699,6 +719,25 @@ namespace DeskDiveTray
             {
                 if (!TryScrubRegex(QuerySecretParamRegex, ref s, "$1[REDACTED]")) return "[redacted_timeout]";
             }
+            if (s.IndexOf("[VAULT_SECRET_REF_", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                if (!TryScrubRegex(GluedSpoofedVaultRefRegex, ref s, "[REDACTED_SECRET]")) return "[redacted_timeout]";
+            }
+
+            bool hasPasswordCue =
+                s.IndexOf("парол", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("password", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("passcode", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("пин", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("pin", StringComparison.OrdinalIgnoreCase) >= 0;
+
+            if (hasPasswordCue &&
+                (s.IndexOf(':') >= 0 || s.IndexOf('=') >= 0 || s.IndexOf('-') >= 0 ||
+                 s.IndexOf('\u2013') >= 0 || s.IndexOf('\u2014') >= 0))
+            {
+                if (!TryScrubRegex(LeadingPasswordExplicitDelimRegex, ref s, "$1[REDACTED_SECRET]")) return "[redacted_timeout]";
+            }
+
             if (HasAnyAsciiDigit(s))
             {
                 if (s.IndexOf("код", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -714,15 +753,31 @@ namespace DeskDiveTray
                     if (!TryScrubRegex(OtpSplitLabelRegex, ref s, "$1[REDACTED_OTP]$2")) return "[redacted_timeout]";
                     if (!TryScrubRegex(OtpBeforeLabelRegex, ref s, "[REDACTED_OTP]$1")) return "[redacted_timeout]";
                 }
-                if (s.IndexOf("парол", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    s.IndexOf("password", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    s.IndexOf("passcode", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    s.IndexOf("пин", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    s.IndexOf("pin", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (hasPasswordCue)
                 {
                     if (!TryScrubRegex(LeadingPasswordOrPinRegex, ref s, "$1[REDACTED_SECRET]")) return "[redacted_timeout]";
                     if (!TryScrubRegex(TrailingPasswordOrPinRegex, ref s, "[REDACTED_SECRET]$1")) return "[redacted_timeout]";
                 }
+            }
+            bool hasTokenOrSecretCue =
+                s.IndexOf("токен", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("token", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("секрет", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("secret", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("api_key", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("api-key", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("apikey", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("private_key", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                s.IndexOf("private-key", StringComparison.OrdinalIgnoreCase) >= 0;
+
+            if (hasTokenOrSecretCue)
+            {
+                if (s.IndexOf(':') >= 0 || s.IndexOf('=') >= 0 || s.IndexOf('-') >= 0 ||
+                    s.IndexOf('\u2013') >= 0 || s.IndexOf('\u2014') >= 0)
+                {
+                    if (!TryScrubRegex(LeadingTokenOrSecretExplicitDelimRegex, ref s, "$1[REDACTED_SECRET]")) return "[redacted_timeout]";
+                }
+                if (!TryScrubRegex(SpaceDelimitedTokenOrSecretRegex, ref s, "$1[REDACTED_SECRET]")) return "[redacted_timeout]";
             }
 
             if (stripNewlines)
@@ -929,6 +984,19 @@ namespace DeskDiveTray
                     if (!changed)
                     {
                         break;
+                    }
+                }
+
+                // SEC-V17-R1-04: Bounded fixed-point neutralization of forged/nested [VAULT_SECRET_REF_*] tokens
+                if (s.IndexOf("[VAULT_SECRET_REF_", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    for (int pass = 0; pass < 6; pass++)
+                    {
+                        if (s.IndexOf("[VAULT_SECRET_REF_", StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            break;
+                        }
+                        s = ReplaceOrdinalIgnoreCase(s, "[VAULT_SECRET_REF_", "(vault_ref_blocked_");
                     }
                 }
             }
@@ -3305,29 +3373,36 @@ namespace DeskDiveTray
             string deobf = NormalizeShellCommandDeobf(command);
             string unquotedDeobf = StripQuotesForFlagScan(deobf);
 
-            // Defense-in-depth: NEVER allow any secret, clipboard text/data/image exfil, CDP, browser flag, or high-risk pattern
-            if (ShellSecretHardBlockNonEnvRegex.IsMatch(command) ||
-                ShellSecretHardBlockNonEnvRegex.IsMatch(deobf) ||
-                ShellClipboardExfilHardBlockRegex.IsMatch(command) ||
-                ShellClipboardExfilHardBlockRegex.IsMatch(deobf) ||
-                IsBlockedCdpNavigationInput(command) ||
-                IsBlockedCdpNavigationInput(deobf) ||
-                IsBlockedColonlessCdpShell(command) ||
-                IsBlockedColonlessCdpShell(deobf) ||
-                IsBlockedColonlessCdpShell(unquotedDeobf) ||
-                ContainsDangerousBrowserFlag(command) ||
-                ContainsDangerousBrowserFlag(deobf) ||
-                ShellDownloadExecRegex.IsMatch(command) ||
-                ShellDownloadExecRegex.IsMatch(deobf) ||
-                ShellEncodedCommandRegex.IsMatch(command) ||
-                ShellEncodedCommandRegex.IsMatch(deobf) ||
-                ShellEncodedCommandRegex.IsMatch(unquotedDeobf) ||
-                ShellDestructiveOrPersistenceRegex.IsMatch(command) ||
-                ShellDestructiveOrPersistenceRegex.IsMatch(deobf) ||
-                ShellDestructiveOrPersistenceRegex.IsMatch(unquotedDeobf) ||
-                ShellRecursiveForceDeleteRegex.IsMatch(command) ||
-                ShellRecursiveForceDeleteRegex.IsMatch(deobf) ||
-                ShellRecursiveForceDeleteRegex.IsMatch(unquotedDeobf))
+            // Defense-in-depth: NEVER allow any secret, clipboard text/data/image exfil, CDP, browser flag, or high-risk pattern (fail-closed on timeout)
+            try
+            {
+                if (ShellSecretHardBlockNonEnvRegex.IsMatch(command) ||
+                    ShellSecretHardBlockNonEnvRegex.IsMatch(deobf) ||
+                    ShellClipboardExfilHardBlockRegex.IsMatch(command) ||
+                    ShellClipboardExfilHardBlockRegex.IsMatch(deobf) ||
+                    IsBlockedCdpNavigationInput(command) ||
+                    IsBlockedCdpNavigationInput(deobf) ||
+                    IsBlockedColonlessCdpShell(command) ||
+                    IsBlockedColonlessCdpShell(deobf) ||
+                    IsBlockedColonlessCdpShell(unquotedDeobf) ||
+                    ContainsDangerousBrowserFlag(command) ||
+                    ContainsDangerousBrowserFlag(deobf) ||
+                    ShellDownloadExecRegex.IsMatch(command) ||
+                    ShellDownloadExecRegex.IsMatch(deobf) ||
+                    ShellEncodedCommandRegex.IsMatch(command) ||
+                    ShellEncodedCommandRegex.IsMatch(deobf) ||
+                    ShellEncodedCommandRegex.IsMatch(unquotedDeobf) ||
+                    ShellDestructiveOrPersistenceRegex.IsMatch(command) ||
+                    ShellDestructiveOrPersistenceRegex.IsMatch(deobf) ||
+                    ShellDestructiveOrPersistenceRegex.IsMatch(unquotedDeobf) ||
+                    ShellRecursiveForceDeleteRegex.IsMatch(command) ||
+                    ShellRecursiveForceDeleteRegex.IsMatch(deobf) ||
+                    ShellRecursiveForceDeleteRegex.IsMatch(unquotedDeobf))
+                {
+                    return false;
+                }
+            }
+            catch (RegexMatchTimeoutException)
             {
                 return false;
             }
@@ -4270,87 +4345,96 @@ namespace DeskDiveTray
                 return false;
             }
 
-            // Create de-obfuscated view (strip PowerShell backtick escapes & invisible format chars; normalize Unicode dashes, smart quotes, & fullwidth slash)
-            string deobf = NormalizeShellCommandDeobf(command);
-            string unquotedDeobf = StripQuotesForFlagScan(deobf);
-
-            // 0. Explicitly allow strictly validated read-only clipboard image existence probe & Pictures\Screenshots (or Рисунки\Screenshots) listing
-            //    (keeps 100% of existing secret/env:/Get-Clipboard/auth.toml/CDP/:9222/high-risk blocks intact)
-            if (IsSafeClipboardImageCheckShell(command))
+            try
             {
+                // Create de-obfuscated view (strip PowerShell backtick escapes & invisible format chars; normalize Unicode dashes, smart quotes, & fullwidth slash)
+                string deobf = NormalizeShellCommandDeobf(command);
+                string unquotedDeobf = StripQuotesForFlagScan(deobf);
+
+                // 0. Explicitly allow strictly validated read-only clipboard image existence probe & Pictures\Screenshots (or Рисунки\Screenshots) listing
+                //    (keeps 100% of existing secret/env:/Get-Clipboard/auth.toml/CDP/:9222/high-risk blocks intact)
+                if (IsSafeClipboardImageCheckShell(command))
+                {
+                    return true;
+                }
+
+                // 1. Hard block: secret file / credential / API key / clipboard exfiltration (NEVER allowed, no confirm)
+                if (ShellSecretHardBlockRegex.IsMatch(command) ||
+                    ShellSecretHardBlockRegex.IsMatch(deobf) ||
+                    ShellClipboardExfilHardBlockRegex.IsMatch(command) ||
+                    ShellClipboardExfilHardBlockRegex.IsMatch(deobf))
+                {
+                    requiresConfirmation = false;
+                    denyReason = "blocked_secret_access_in_shell";
+                    return false;
+                }
+
+                // 1b. Hard block: local CDP :9222 (colon or colon-less) access or dangerous browser/Electron debug flags in shell commands
+                if (IsBlockedCdpNavigationInput(command) ||
+                    IsBlockedCdpNavigationInput(deobf) ||
+                    IsBlockedColonlessCdpShell(command) ||
+                    IsBlockedColonlessCdpShell(deobf) ||
+                    IsBlockedColonlessCdpShell(unquotedDeobf) ||
+                    ContainsDangerousBrowserFlag(command) ||
+                    ContainsDangerousBrowserFlag(deobf))
+                {
+                    requiresConfirmation = false;
+                    denyReason = "blocked_cdp_or_browser_flag_in_shell";
+                    return false;
+                }
+
+                // 2. High-risk destructive / persistence / download-exec / encoded commands -> require 1-click confirm
+                if (ShellDownloadExecRegex.IsMatch(command) ||
+                    ShellDownloadExecRegex.IsMatch(deobf))
+                {
+                    requiresConfirmation = true;
+                    denyReason = "confirm_required_download_exec";
+                    return false;
+                }
+
+                if (ShellEncodedCommandRegex.IsMatch(command) ||
+                    ShellEncodedCommandRegex.IsMatch(deobf) ||
+                    ShellEncodedCommandRegex.IsMatch(unquotedDeobf))
+                {
+                    requiresConfirmation = true;
+                    denyReason = "confirm_required_encoded_command";
+                    return false;
+                }
+
+                if (ShellDestructiveOrPersistenceRegex.IsMatch(command) ||
+                    ShellDestructiveOrPersistenceRegex.IsMatch(deobf) ||
+                    ShellDestructiveOrPersistenceRegex.IsMatch(unquotedDeobf))
+                {
+                    requiresConfirmation = true;
+                    denyReason = "confirm_required_destructive_or_persistence";
+                    return false;
+                }
+
+                if (ShellRecursiveForceDeleteRegex.IsMatch(command) ||
+                    ShellRecursiveForceDeleteRegex.IsMatch(deobf) ||
+                    ShellRecursiveForceDeleteRegex.IsMatch(unquotedDeobf))
+                {
+                    requiresConfirmation = true;
+                    denyReason = "confirm_required_recursive_force_delete";
+                    return false;
+                }
+
+                // 3. Hard block Unicode smart-quote smuggling (PowerShell lexer treats \u2018..\u201F / \uFF02 / \uFF07 as string delimiters)
+                if (ContainsUnicodeSmartQuote(command))
+                {
+                    requiresConfirmation = false;
+                    denyReason = "blocked_unicode_smart_quote_in_shell";
+                    return false;
+                }
+
                 return true;
             }
-
-            // 1. Hard block: secret file / credential / API key / clipboard exfiltration (NEVER allowed, no confirm)
-            if (ShellSecretHardBlockRegex.IsMatch(command) ||
-                ShellSecretHardBlockRegex.IsMatch(deobf) ||
-                ShellClipboardExfilHardBlockRegex.IsMatch(command) ||
-                ShellClipboardExfilHardBlockRegex.IsMatch(deobf))
+            catch (RegexMatchTimeoutException)
             {
                 requiresConfirmation = false;
-                denyReason = "blocked_secret_access_in_shell";
+                denyReason = "blocked_policy_regex_timeout";
                 return false;
             }
-
-            // 1b. Hard block: local CDP :9222 (colon or colon-less) access or dangerous browser/Electron debug flags in shell commands
-            if (IsBlockedCdpNavigationInput(command) ||
-                IsBlockedCdpNavigationInput(deobf) ||
-                IsBlockedColonlessCdpShell(command) ||
-                IsBlockedColonlessCdpShell(deobf) ||
-                IsBlockedColonlessCdpShell(unquotedDeobf) ||
-                ContainsDangerousBrowserFlag(command) ||
-                ContainsDangerousBrowserFlag(deobf))
-            {
-                requiresConfirmation = false;
-                denyReason = "blocked_cdp_or_browser_flag_in_shell";
-                return false;
-            }
-
-            // 2. High-risk destructive / persistence / download-exec / encoded commands -> require 1-click confirm
-            if (ShellDownloadExecRegex.IsMatch(command) ||
-                ShellDownloadExecRegex.IsMatch(deobf))
-            {
-                requiresConfirmation = true;
-                denyReason = "confirm_required_download_exec";
-                return false;
-            }
-
-            if (ShellEncodedCommandRegex.IsMatch(command) ||
-                ShellEncodedCommandRegex.IsMatch(deobf) ||
-                ShellEncodedCommandRegex.IsMatch(unquotedDeobf))
-            {
-                requiresConfirmation = true;
-                denyReason = "confirm_required_encoded_command";
-                return false;
-            }
-
-            if (ShellDestructiveOrPersistenceRegex.IsMatch(command) ||
-                ShellDestructiveOrPersistenceRegex.IsMatch(deobf) ||
-                ShellDestructiveOrPersistenceRegex.IsMatch(unquotedDeobf))
-            {
-                requiresConfirmation = true;
-                denyReason = "confirm_required_destructive_or_persistence";
-                return false;
-            }
-
-            if (ShellRecursiveForceDeleteRegex.IsMatch(command) ||
-                ShellRecursiveForceDeleteRegex.IsMatch(deobf) ||
-                ShellRecursiveForceDeleteRegex.IsMatch(unquotedDeobf))
-            {
-                requiresConfirmation = true;
-                denyReason = "confirm_required_recursive_force_delete";
-                return false;
-            }
-
-            // 3. Hard block Unicode smart-quote smuggling (PowerShell lexer treats \u2018..\u201F / \uFF02 / \uFF07 as string delimiters)
-            if (ContainsUnicodeSmartQuote(command))
-            {
-                requiresConfirmation = false;
-                denyReason = "blocked_unicode_smart_quote_in_shell";
-                return false;
-            }
-
-            return true;
         }
 
         private static bool IsUnicodeSmartQuote(char c)
@@ -4371,8 +4455,15 @@ namespace DeskDiveTray
         private static bool IsBlockedColonlessCdpShell(string raw)
         {
             if (string.IsNullOrWhiteSpace(raw)) return false;
-            if (!StandalonePort9222Regex.IsMatch(raw)) return false;
-            return ColonlessCdpContextRegex.IsMatch(raw);
+            try
+            {
+                if (!StandalonePort9222Regex.IsMatch(raw)) return false;
+                return ColonlessCdpContextRegex.IsMatch(raw);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return true;
+            }
         }
 
         private static string StripQuotesForFlagScan(string text)

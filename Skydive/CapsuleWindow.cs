@@ -767,8 +767,8 @@ namespace DeskDiveTray
                 MinWidth = 220,
                 MaxWidth = 360,
                 CornerRadius = new CornerRadius(19),
-                Background = StudioTokens.Brush(StudioTokens.ObsidianBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BorderSpecularInner),
+                Background = StudioTokens.Brush(StudioTokens.AppCanvasBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderControl),
                 BorderThickness = new Thickness(1),
                 SnapsToDevicePixels = true,
                 UseLayoutRounding = true
@@ -806,7 +806,7 @@ namespace DeskDiveTray
                 Height = 36,
                 Cursor = Cursors.SizeAll,
                 Background = System.Windows.Media.Brushes.Transparent,
-                ToolTip = "Перетащить панель (ПКМ\u00A0— меню)"
+                ToolTip = "Перетащить панель (правая кнопка\u00A0— меню)"
             };
             compactStatusDrag.MouseLeftButtonDown += OnDragHandleMouseLeftButtonDown;
 
@@ -824,7 +824,7 @@ namespace DeskDiveTray
             {
                 Width = 7,
                 Height = 7,
-                Fill = StudioTokens.Brush(StudioTokens.InkMuted),
+                Fill = StudioTokens.Brush(StudioTokens.AppInkMuted),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 IsHitTestVisible = false
@@ -847,9 +847,9 @@ namespace DeskDiveTray
             _compactModeBtn.SetAccessibleName("Режим голоса");
             _compactModeBtn.SetPalette(
                 System.Windows.Media.Brushes.Transparent,
-                StudioTokens.Brush(StudioTokens.ElevatedBg),
+                StudioTokens.Brush(StudioTokens.AppSurfaceHover),
                 System.Windows.Media.Brushes.Transparent,
-                StudioTokens.Brush(StudioTokens.DividerHairline));
+                StudioTokens.Brush(StudioTokens.AppBorderHairline));
 
             var modeChipContent = new StackPanel
             {
@@ -862,7 +862,7 @@ namespace DeskDiveTray
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 12.5,
                 FontWeight = FontWeights.Medium,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 TextWrapping = TextWrapping.NoWrap,
@@ -871,7 +871,7 @@ namespace DeskDiveTray
             _compactModeChevron = CreateVectorIcon(
                 StudioTokens.ChevronDownSmallGeometry,
                 10, 10,
-                StudioTokens.Brush(StudioTokens.InkMuted),
+                StudioTokens.Brush(StudioTokens.AppInkMuted),
                 1.4);
             _compactModeChevron.Margin = new Thickness(4, 1, 0, 0);
             modeChipContent.Children.Add(_compactStatusText);
@@ -921,7 +921,7 @@ namespace DeskDiveTray
                 Width = 1,
                 Height = 14,
                 Margin = new Thickness(0, 0, 5, 0),
-                Background = StudioTokens.Brush(StudioTokens.DividerHairline),
+                Background = StudioTokens.Brush(StudioTokens.AppBorderHairline),
                 VerticalAlignment = VerticalAlignment.Center,
                 IsHitTestVisible = false
             };
@@ -936,13 +936,13 @@ namespace DeskDiveTray
             _compactTypeBtn.SetAccessibleName("Ввести команду текстом");
             _compactTypeBtn.SetPalette(
                 System.Windows.Media.Brushes.Transparent,
-                StudioTokens.Brush(StudioTokens.ElevatedBg),
+                StudioTokens.Brush(StudioTokens.AppSurfaceHover),
                 System.Windows.Media.Brushes.Transparent,
-                StudioTokens.Brush(StudioTokens.DividerHairline));
+                StudioTokens.Brush(StudioTokens.AppBorderHairline));
             _compactTypeBtn.Child = CreateVectorIcon(
                 StudioTokens.KeyboardIconGeometry,
                 16, 16,
-                StudioTokens.Brush(StudioTokens.InkSecondary),
+                StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 1.35);
             _compactTypeBtn.Clicked += delegate
             {
@@ -969,7 +969,7 @@ namespace DeskDiveTray
             _compactMicGlyphPath = CreateVectorIcon(
                 StudioTokens.CompactMicIconGeometry,
                 14, 14,
-                StudioTokens.Brush(StudioTokens.InkPrimary),
+                StudioTokens.Brush(StudioTokens.AppInkPrimary),
                 1.45);
             _compactStopGlyphRect = new System.Windows.Shapes.Rectangle
             {
@@ -992,18 +992,18 @@ namespace DeskDiveTray
             _compactHelpBtn = new MinimalButton(26, 26, 13)
             {
                 Margin = new Thickness(0, 0, 2, 0),
-                ToolTip = "Как пользоваться (шпаргалка)"
+                ToolTip = "Как пользоваться"
             };
             _compactHelpBtn.SetAccessibleName("Как пользоваться");
             _compactHelpBtn.SetPalette(
                 System.Windows.Media.Brushes.Transparent,
-                StudioTokens.Brush(StudioTokens.ElevatedBg),
+                StudioTokens.Brush(StudioTokens.AppSurfaceHover),
                 System.Windows.Media.Brushes.Transparent,
-                StudioTokens.Brush(StudioTokens.DividerHairline));
+                StudioTokens.Brush(StudioTokens.AppBorderHairline));
             _compactHelpBtn.Child = CreateVectorIcon(
                 StudioTokens.HelpIconGeometry,
                 14, 14,
-                StudioTokens.Brush(StudioTokens.InkSecondary),
+                StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 1.5);
             _compactHelpBtn.Clicked += delegate
             {
@@ -1015,18 +1015,18 @@ namespace DeskDiveTray
 
             _compactSettingsBtn = new MinimalButton(26, 26, 13)
             {
-                ToolTip = "Настройки AI, ключи и обновления (ПКМ\u00A0— меню)"
+                ToolTip = "Настройки и аккаунты (правая кнопка\u00A0— меню)"
             };
             _compactSettingsBtn.SetAccessibleName("Настройки");
             _compactSettingsBtn.SetPalette(
                 System.Windows.Media.Brushes.Transparent,
-                StudioTokens.Brush(StudioTokens.ElevatedBg),
+                StudioTokens.Brush(StudioTokens.AppSurfaceHover),
                 System.Windows.Media.Brushes.Transparent,
-                StudioTokens.Brush(StudioTokens.DividerHairline));
+                StudioTokens.Brush(StudioTokens.AppBorderHairline));
             _compactSettingsBtn.Child = CreateVectorIcon(
                 StudioTokens.SettingsIconGeometry,
                 14, 14,
-                StudioTokens.Brush(StudioTokens.InkSecondary),
+                StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 1.35);
             _compactSettingsBtn.Clicked += OnSettingsButtonClicked;
             Grid.SetColumn(_compactSettingsBtn, 7);
@@ -1163,8 +1163,8 @@ namespace DeskDiveTray
                 Width = 560.0,
                 MaxWidth = 600.0,
                 CornerRadius = new CornerRadius(26),
-                Background = StudioTokens.Brush(StudioTokens.ObsidianBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BorderSpecularInner),
+                Background = StudioTokens.Brush(StudioTokens.AppCanvasBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderControl),
                 BorderThickness = new Thickness(1),
                 SnapsToDevicePixels = true,
                 UseLayoutRounding = true
@@ -1203,7 +1203,7 @@ namespace DeskDiveTray
                 Height = 38,
                 Cursor = Cursors.SizeAll,
                 Background = System.Windows.Media.Brushes.Transparent,
-                ToolTip = "Перетащить панель (ПКМ\u00A0— меню)"
+                ToolTip = "Перетащить панель (правая кнопка\u00A0— меню)"
             };
             statusHost.MouseLeftButtonDown += OnDragHandleMouseLeftButtonDown;
             statusHost.MouseRightButtonUp += OnSurfaceRightClickSettings;
@@ -1229,7 +1229,7 @@ namespace DeskDiveTray
             {
                 Width = 8,
                 Height = 8,
-                Fill = StudioTokens.Brush(StudioTokens.InkMuted),
+                Fill = StudioTokens.Brush(StudioTokens.AppInkMuted),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -1245,7 +1245,7 @@ namespace DeskDiveTray
             {
                 Width = 1,
                 Height = 16,
-                Background = StudioTokens.Brush(StudioTokens.DividerHairline),
+                Background = StudioTokens.Brush(StudioTokens.AppBorderHairline),
                 HorizontalAlignment = HorizontalAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -1264,7 +1264,7 @@ namespace DeskDiveTray
                 Text = "Введите команду или нажмите микрофон…",
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 14.0,
-                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted),
                 VerticalAlignment = VerticalAlignment.Center,
                 IsHitTestVisible = false,
                 TextTrimming = TextTrimming.CharacterEllipsis
@@ -1274,7 +1274,7 @@ namespace DeskDiveTray
             {
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 14.0,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
                 CaretBrush = StudioTokens.Brush(StudioTokens.EmeraldBright),
                 SelectionBrush = StudioTokens.Brush(StudioTokens.SelectionEmerald),
                 SelectionOpacity = 0.6,
@@ -1316,7 +1316,7 @@ namespace DeskDiveTray
             _sendIcon = CreateVectorIcon(
                 StudioTokens.SendIconGeometry,
                 16, 16,
-                StudioTokens.Brush(StudioTokens.InkPrimary),
+                StudioTokens.Brush(StudioTokens.AppInkPrimary),
                 1.7);
             _sendBtn.Child = _sendIcon;
             _sendBtn.Clicked += delegate { SubmitText(); };
@@ -1357,7 +1357,7 @@ namespace DeskDiveTray
             _micGlyphPath = CreateVectorIcon(
                 StudioTokens.MicIconGeometry,
                 18, 18,
-                StudioTokens.Brush(StudioTokens.InkPrimary),
+                StudioTokens.Brush(StudioTokens.AppInkPrimary),
                 1.65);
             _stopGlyphRect = new System.Windows.Shapes.Rectangle
             {
@@ -1382,18 +1382,18 @@ namespace DeskDiveTray
             _helpBtn = new MinimalButton(28, 28, 14)
             {
                 Margin = new Thickness(1, 0, 2, 0),
-                ToolTip = "Как пользоваться (шпаргалка)"
+                ToolTip = "Как пользоваться"
             };
             _helpBtn.SetAccessibleName("Как пользоваться");
             _helpBtn.SetPalette(
                 System.Windows.Media.Brushes.Transparent,
-                StudioTokens.Brush(StudioTokens.ElevatedBg),
+                StudioTokens.Brush(StudioTokens.AppSurfaceHover),
                 System.Windows.Media.Brushes.Transparent,
-                StudioTokens.Brush(StudioTokens.DividerHairline));
+                StudioTokens.Brush(StudioTokens.AppBorderHairline));
             _helpBtn.Child = CreateVectorIcon(
                 StudioTokens.HelpIconGeometry,
                 14, 14,
-                StudioTokens.Brush(StudioTokens.InkSecondary),
+                StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 1.5);
             _helpBtn.Clicked += delegate
             {
@@ -1406,18 +1406,18 @@ namespace DeskDiveTray
             _settingsBtn = new MinimalButton(28, 28, 14)
             {
                 Margin = new Thickness(1, 0, 2, 0),
-                ToolTip = "Настройки AI, ключи и обновления (ПКМ\u00A0— меню)"
+                ToolTip = "Настройки и аккаунты (правая кнопка\u00A0— меню)"
             };
             _settingsBtn.SetAccessibleName("Настройки");
             _settingsBtn.SetPalette(
                 System.Windows.Media.Brushes.Transparent,
-                StudioTokens.Brush(StudioTokens.ElevatedBg),
+                StudioTokens.Brush(StudioTokens.AppSurfaceHover),
                 System.Windows.Media.Brushes.Transparent,
-                StudioTokens.Brush(StudioTokens.DividerHairline));
+                StudioTokens.Brush(StudioTokens.AppBorderHairline));
             _settingsBtn.Child = CreateVectorIcon(
                 StudioTokens.SettingsIconGeometry,
                 14, 14,
-                StudioTokens.Brush(StudioTokens.InkSecondary),
+                StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 1.35);
             _settingsBtn.Clicked += OnSettingsButtonClicked;
             Grid.SetColumn(_settingsBtn, 5);
@@ -1431,13 +1431,13 @@ namespace DeskDiveTray
             _hideBtn.SetAccessibleName("Свернуть панель");
             _hideBtn.SetPalette(
                 System.Windows.Media.Brushes.Transparent,
-                StudioTokens.Brush(StudioTokens.ElevatedBg),
+                StudioTokens.Brush(StudioTokens.AppSurfaceHover),
                 System.Windows.Media.Brushes.Transparent,
-                StudioTokens.Brush(StudioTokens.DividerHairline));
+                StudioTokens.Brush(StudioTokens.AppBorderHairline));
             _hideBtn.Child = CreateVectorIcon(
                 StudioTokens.HideIconGeometry,
                 14, 14,
-                StudioTokens.Brush(StudioTokens.InkSecondary),
+                StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 1.7);
             _hideBtn.Clicked += delegate
             {
@@ -1460,12 +1460,12 @@ namespace DeskDiveTray
             {
                 Height = 1,
                 Margin = new Thickness(18, 0, 18, 0),
-                Background = StudioTokens.Brush(StudioTokens.DividerHairline)
+                Background = StudioTokens.Brush(StudioTokens.AppBorderHairline)
             };
 
             var footerRow = new Grid
             {
-                Height = 34,
+                Height = 36,
                 Margin = new Thickness(18, 0, 18, 3),
                 Background = System.Windows.Media.Brushes.Transparent,
                 Cursor = Cursors.SizeAll
@@ -1490,7 +1490,7 @@ namespace DeskDiveTray
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 12.5,
                 FontWeight = FontWeights.Medium,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 TextWrapping = TextWrapping.NoWrap
@@ -1539,8 +1539,8 @@ namespace DeskDiveTray
             var voiceBadgeBorder = new Border
             {
                 CornerRadius = new CornerRadius(9),
-                Background = StudioTokens.Brush(StudioTokens.BadgeBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BadgeBorder),
+                Background = StudioTokens.Brush(StudioTokens.AppSurfaceSubtle),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderHairline),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(7, 2, 7, 2),
                 VerticalAlignment = VerticalAlignment.Center,
@@ -1554,16 +1554,16 @@ namespace DeskDiveTray
             var voiceBadgeIcon = CreateScaledVectorIcon(
                 StudioTokens.CompactMicIconGeometry,
                 10, 10,
-                StudioTokens.Brush(StudioTokens.InkSecondary),
+                StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 1.4);
             voiceBadgeIcon.Margin = new Thickness(0, 0, 4, 0);
             _hotkeyBadge = new TextBlock
             {
                 Text = ShortHotkey(_hotkeyLabel),
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
+                FontSize = 12.0,
                 FontWeight = FontWeights.Medium,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 VerticalAlignment = VerticalAlignment.Center
             };
             voiceBadgeRow.Children.Add(voiceBadgeIcon);
@@ -1573,8 +1573,8 @@ namespace DeskDiveTray
             var typeBadgeBorder = new Border
             {
                 CornerRadius = new CornerRadius(9),
-                Background = StudioTokens.Brush(StudioTokens.BadgeBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BadgeBorder),
+                Background = StudioTokens.Brush(StudioTokens.AppSurfaceSubtle),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderHairline),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(7, 2, 7, 2),
                 Margin = new Thickness(5, 0, 0, 0),
@@ -1589,16 +1589,16 @@ namespace DeskDiveTray
             var typeBadgeIcon = CreateScaledVectorIcon(
                 StudioTokens.KeyboardIconGeometry,
                 12, 10,
-                StudioTokens.Brush(StudioTokens.InkSecondary),
+                StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 1.35);
             typeBadgeIcon.Margin = new Thickness(0, 0, 4, 0);
             _typeHotkeyBadge = new TextBlock
             {
                 Text = ShortHotkey(_typeHotkeyLabel),
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
+                FontSize = 12.0,
                 FontWeight = FontWeights.Medium,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 VerticalAlignment = VerticalAlignment.Center
             };
             typeBadgeRow.Children.Add(typeBadgeIcon);
@@ -2215,12 +2215,12 @@ namespace DeskDiveTray
 
             _modePopoverCard = new Border
             {
-                MinWidth = 356.0,
-                Width = 376.0,
-                MaxWidth = 388.0,
+                MinWidth = 372.0,
+                Width = 400.0,
+                MaxWidth = 420.0,
                 CornerRadius = new CornerRadius(20),
-                Background = StudioTokens.Brush(StudioTokens.AnswerCardBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BorderSpecularInner),
+                Background = StudioTokens.Brush(StudioTokens.AppSurfaceBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderControl),
                 BorderThickness = new Thickness(1),
                 SnapsToDevicePixels = true,
                 UseLayoutRounding = true
@@ -2254,16 +2254,16 @@ namespace DeskDiveTray
             {
                 Text = "Режим голоса",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 13.0,
+                FontSize = 14.0,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary)
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary)
             };
             _modePopoverMicText = new TextBlock
             {
                 Text = FormatActiveMicSubtitle(),
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 12.0,
-                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted),
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 Margin = new Thickness(0, 2, 8, 0)
             };
@@ -2279,14 +2279,14 @@ namespace DeskDiveTray
             };
             closeBtn.SetAccessibleName("Закрыть выбор режима");
             closeBtn.SetPalette(
-                StudioTokens.Brush(StudioTokens.AnswerActionBg),
-                StudioTokens.Brush(StudioTokens.ElevatedHover),
-                StudioTokens.Brush(StudioTokens.AnswerActionBorder),
-                StudioTokens.Brush(StudioTokens.BorderTranslucentHover));
+                StudioTokens.Brush(StudioTokens.AppSurfaceSubtle),
+                StudioTokens.Brush(StudioTokens.AppSurfaceHover),
+                StudioTokens.Brush(StudioTokens.AppBorderHairline),
+                StudioTokens.Brush(StudioTokens.AppBorderControlHover));
             closeBtn.Child = CreateVectorIcon(
                 StudioTokens.CloseIconGeometry,
                 12, 12,
-                StudioTokens.Brush(StudioTokens.InkSecondary),
+                StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 1.5);
             closeBtn.Clicked += delegate { HideModePopover(); };
             Grid.SetColumn(closeBtn, 1);
@@ -2337,7 +2337,7 @@ namespace DeskDiveTray
             {
                 Height = 1,
                 Margin = new Thickness(0, 0, 0, 8),
-                Background = StudioTokens.Brush(StudioTokens.DividerHairline)
+                Background = StudioTokens.Brush(StudioTokens.AppBorderHairline)
             };
             body.Children.Add(footerSep);
 
@@ -2347,7 +2347,7 @@ namespace DeskDiveTray
                 HorizontalAlignment = HorizontalAlignment.Right
             };
 
-            _modePopoverResetPosBtn = new MinimalButton(28, 14, new Thickness(10, 0, 10, 0))
+            _modePopoverResetPosBtn = new MinimalButton(30, 15, new Thickness(11, 0, 11, 0))
             {
                 Margin = new Thickness(0, 0, 6, 0),
                 ToolTip = "Вернуть панель вниз по центру экрана",
@@ -2355,17 +2355,17 @@ namespace DeskDiveTray
             };
             _modePopoverResetPosBtn.SetAccessibleName("Сбросить позицию");
             _modePopoverResetPosBtn.SetPalette(
-                StudioTokens.Brush(StudioTokens.AnswerActionBg),
-                StudioTokens.Brush(StudioTokens.ElevatedHover),
-                StudioTokens.Brush(StudioTokens.AnswerActionBorder),
-                StudioTokens.Brush(StudioTokens.BorderTranslucentHover));
+                StudioTokens.Brush(StudioTokens.AppSurfaceSubtle),
+                StudioTokens.Brush(StudioTokens.AppSurfaceHover),
+                StudioTokens.Brush(StudioTokens.AppBorderControl),
+                StudioTokens.Brush(StudioTokens.AppBorderControlHover));
             _modePopoverResetPosBtn.Child = new TextBlock
             {
                 Text = "Сбросить позицию",
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 12.0,
                 FontWeight = FontWeights.Medium,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 VerticalAlignment = VerticalAlignment.Center
             };
             _modePopoverResetPosBtn.Clicked += delegate
@@ -2376,17 +2376,17 @@ namespace DeskDiveTray
             };
             footerRow.Children.Add(_modePopoverResetPosBtn);
 
-            var guideBtn = new MinimalButton(28, 14, new Thickness(10, 0, 10, 0))
+            var guideBtn = new MinimalButton(30, 15, new Thickness(11, 0, 11, 0))
             {
                 Margin = new Thickness(0, 0, 6, 0),
-                ToolTip = "Открыть краткую шпаргалку"
+                ToolTip = "Открыть подсказки"
             };
             guideBtn.SetAccessibleName("Шпаргалка");
             guideBtn.SetPalette(
-                StudioTokens.Brush(StudioTokens.AnswerActionBg),
-                StudioTokens.Brush(StudioTokens.ElevatedHover),
-                StudioTokens.Brush(StudioTokens.AnswerActionBorder),
-                StudioTokens.Brush(StudioTokens.BorderTranslucentHover));
+                StudioTokens.Brush(StudioTokens.AppSurfaceSubtle),
+                StudioTokens.Brush(StudioTokens.AppSurfaceHover),
+                StudioTokens.Brush(StudioTokens.AppBorderControl),
+                StudioTokens.Brush(StudioTokens.AppBorderControlHover));
             var guideBtnRow = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -2395,7 +2395,7 @@ namespace DeskDiveTray
             var guideIcon = CreateScaledVectorIcon(
                 StudioTokens.HelpIconGeometry,
                 12, 12,
-                StudioTokens.Brush(StudioTokens.InkSecondary),
+                StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 1.5);
             guideIcon.Margin = new Thickness(0, 0, 5, 0);
             guideBtnRow.Children.Add(guideIcon);
@@ -2405,7 +2405,7 @@ namespace DeskDiveTray
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 12.0,
                 FontWeight = FontWeights.Medium,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
                 VerticalAlignment = VerticalAlignment.Center
             });
             guideBtn.Child = guideBtnRow;
@@ -2417,16 +2417,16 @@ namespace DeskDiveTray
             };
             footerRow.Children.Add(guideBtn);
 
-            var allSettingsBtn = new MinimalButton(28, 14, new Thickness(10, 0, 10, 0))
+            var allSettingsBtn = new MinimalButton(30, 15, new Thickness(11, 0, 11, 0))
             {
-                ToolTip = "Открыть все настройки Skydive"
+                ToolTip = "Открыть настройки Skydive"
             };
             allSettingsBtn.SetAccessibleName("Все настройки");
             allSettingsBtn.SetPalette(
-                StudioTokens.Brush(StudioTokens.AnswerActionBg),
-                StudioTokens.Brush(StudioTokens.ElevatedHover),
-                StudioTokens.Brush(StudioTokens.AnswerActionBorder),
-                StudioTokens.Brush(StudioTokens.BorderTranslucentHover));
+                StudioTokens.Brush(StudioTokens.AppSurfaceSubtle),
+                StudioTokens.Brush(StudioTokens.AppSurfaceHover),
+                StudioTokens.Brush(StudioTokens.AppBorderControl),
+                StudioTokens.Brush(StudioTokens.AppBorderControlHover));
             var allSettingsRow = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -2435,7 +2435,7 @@ namespace DeskDiveTray
             var settingsIcon = CreateScaledVectorIcon(
                 StudioTokens.SettingsIconGeometry,
                 12, 12,
-                StudioTokens.Brush(StudioTokens.InkSecondary),
+                StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 1.35);
             settingsIcon.Margin = new Thickness(0, 0, 5, 0);
             allSettingsRow.Children.Add(settingsIcon);
@@ -2445,7 +2445,7 @@ namespace DeskDiveTray
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 12.0,
                 FontWeight = FontWeights.Medium,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
                 VerticalAlignment = VerticalAlignment.Center
             });
             allSettingsBtn.Child = allSettingsRow;
@@ -2517,7 +2517,7 @@ namespace DeskDiveTray
                 Height = 16,
                 CornerRadius = new CornerRadius(8),
                 BorderThickness = new Thickness(1.5),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucentHover),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderControl),
                 Background = System.Windows.Media.Brushes.Transparent,
                 VerticalAlignment = VerticalAlignment.Top,
                 Margin = new Thickness(0, 2, 10, 0),
@@ -2547,9 +2547,9 @@ namespace DeskDiveTray
             {
                 Text = title,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 12.2,
+                FontSize = 13.0,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 6, 0)
             };
@@ -2559,16 +2559,16 @@ namespace DeskDiveTray
             {
                 var pill = new Border
                 {
-                    CornerRadius = new CornerRadius(6),
+                    CornerRadius = new CornerRadius(7),
                     Background = StudioTokens.Brush(badgeBg),
-                    Padding = new Thickness(6, 1, 6, 1),
+                    Padding = new Thickness(7, 2, 7, 2),
                     VerticalAlignment = VerticalAlignment.Center
                 };
                 pill.Child = new TextBlock
                 {
                     Text = badgeText,
                     FontFamily = StudioTokens.UiFont,
-                    FontSize = 10.0,
+                    FontSize = 12.0,
                     FontWeight = FontWeights.SemiBold,
                     Foreground = StudioTokens.Brush(badgeFg)
                 };
@@ -2580,7 +2580,7 @@ namespace DeskDiveTray
                 Text = description,
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 12.0,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 3, 0, 0)
             };
@@ -2621,7 +2621,7 @@ namespace DeskDiveTray
         {
             if (string.IsNullOrEmpty(_activeMicDeviceName))
             {
-                return "Микрофон: системный по умолчанию";
+                return "Микрофон: по умолчанию";
             }
             return "Микрофон: " + _activeMicDeviceName;
         }
@@ -2658,7 +2658,7 @@ namespace DeskDiveTray
             ApplyModeRadioVisual(
                 _modeRowHandsFree, _modeRadioRingHandsFree, _modeRadioDotHandsFree,
                 !IsWakeWordMode() && !IsPushToTalkMode(),
-                StudioTokens.EmeraldSurface, StudioTokens.ElevatedHover,
+                StudioTokens.EmeraldSurface, StudioTokens.AppSurfaceHover,
                 StudioTokens.EmeraldBorder, StudioTokens.EmeraldBright);
 
             UpdateResetPositionButtonsVisibility();
@@ -2689,11 +2689,11 @@ namespace DeskDiveTray
             else
             {
                 row.SetPalette(
-                    StudioTokens.Brush(StudioTokens.AnswerActionBg),
-                    StudioTokens.Brush(StudioTokens.ElevatedHover),
-                    StudioTokens.Brush(StudioTokens.DividerHairline),
-                    StudioTokens.Brush(StudioTokens.BorderTranslucentHover));
-                ring.BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucentHover);
+                    StudioTokens.Brush(StudioTokens.AppSurfaceSubtle),
+                    StudioTokens.Brush(StudioTokens.AppSurfaceHover),
+                    StudioTokens.Brush(StudioTokens.AppBorderHairline),
+                    StudioTokens.Brush(StudioTokens.AppBorderControlHover));
+                ring.BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderControl);
                 dot.Visibility = Visibility.Collapsed;
             }
         }
@@ -2710,7 +2710,7 @@ namespace DeskDiveTray
             }
         }
 
-        private void ShowModePopover()
+        internal void ShowModePopover()
         {
             if (_isClosed) return;
             EnsureModePopoverBuilt();
@@ -2847,12 +2847,12 @@ namespace DeskDiveTray
 
             _quickGuideCard = new Border
             {
-                MinWidth = 360.0,
-                Width = 432.0,
-                MaxWidth = 440.0,
+                MinWidth = 380.0,
+                Width = 448.0,
+                MaxWidth = 460.0,
                 CornerRadius = new CornerRadius(20),
-                Background = StudioTokens.Brush(StudioTokens.AnswerCardBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BorderSpecularInner),
+                Background = StudioTokens.Brush(StudioTokens.AppSurfaceBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderControl),
                 BorderThickness = new Thickness(1),
                 SnapsToDevicePixels = true,
                 UseLayoutRounding = true
@@ -2898,9 +2898,9 @@ namespace DeskDiveTray
             {
                 Text = "Как пользоваться Skydive",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 13.5,
+                FontSize = 14.0,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
                 VerticalAlignment = VerticalAlignment.Center
             });
             Grid.SetColumn(titleRow, 0);
@@ -2912,14 +2912,14 @@ namespace DeskDiveTray
             };
             closeBtn.SetAccessibleName("Закрыть шпаргалку");
             closeBtn.SetPalette(
-                StudioTokens.Brush(StudioTokens.AnswerActionBg),
-                StudioTokens.Brush(StudioTokens.ElevatedHover),
-                StudioTokens.Brush(StudioTokens.AnswerActionBorder),
-                StudioTokens.Brush(StudioTokens.BorderTranslucentHover));
+                StudioTokens.Brush(StudioTokens.AppSurfaceSubtle),
+                StudioTokens.Brush(StudioTokens.AppSurfaceHover),
+                StudioTokens.Brush(StudioTokens.AppBorderHairline),
+                StudioTokens.Brush(StudioTokens.AppBorderControlHover));
             closeBtn.Child = CreateVectorIcon(
                 StudioTokens.CloseIconGeometry,
                 12, 12,
-                StudioTokens.Brush(StudioTokens.InkSecondary),
+                StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 1.5);
             closeBtn.Clicked += delegate
             {
@@ -2940,9 +2940,9 @@ namespace DeskDiveTray
             {
                 Text = "Примеры команд:",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.0,
+                FontSize = 12.0,
                 FontWeight = FontWeights.Medium,
-                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted),
                 Margin = new Thickness(0, 8, 0, 6)
             });
 
@@ -2968,7 +2968,7 @@ namespace DeskDiveTray
             {
                 Height = 1,
                 Margin = new Thickness(0, 4, 0, 9),
-                Background = StudioTokens.Brush(StudioTokens.DividerHairline)
+                Background = StudioTokens.Brush(StudioTokens.AppBorderHairline)
             };
             body.Children.Add(footerSep);
 
@@ -2982,24 +2982,24 @@ namespace DeskDiveTray
                 VerticalAlignment = VerticalAlignment.Center
             };
 
-            var switchModeBtn = new MinimalButton(28, 14, new Thickness(10, 0, 10, 0))
+            var switchModeBtn = new MinimalButton(30, 15, new Thickness(11, 0, 11, 0))
             {
                 Margin = new Thickness(0, 0, 6, 0),
                 ToolTip = "Выбрать режим голоса"
             };
             switchModeBtn.SetAccessibleName("Сменить режим");
             switchModeBtn.SetPalette(
-                StudioTokens.Brush(StudioTokens.AnswerActionBg),
-                StudioTokens.Brush(StudioTokens.ElevatedHover),
-                StudioTokens.Brush(StudioTokens.AnswerActionBorder),
-                StudioTokens.Brush(StudioTokens.BorderTranslucentHover));
+                StudioTokens.Brush(StudioTokens.AppSurfaceSubtle),
+                StudioTokens.Brush(StudioTokens.AppSurfaceHover),
+                StudioTokens.Brush(StudioTokens.AppBorderControl),
+                StudioTokens.Brush(StudioTokens.AppBorderControlHover));
             switchModeBtn.Child = new TextBlock
             {
                 Text = "Сменить режим",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
+                FontSize = 12.0,
                 FontWeight = FontWeights.Medium,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 VerticalAlignment = VerticalAlignment.Center
             };
             switchModeBtn.Clicked += delegate
@@ -3010,24 +3010,24 @@ namespace DeskDiveTray
             };
             leftActions.Children.Add(switchModeBtn);
 
-            _quickGuideResetPosBtn = new MinimalButton(28, 14, new Thickness(10, 0, 10, 0))
+            _quickGuideResetPosBtn = new MinimalButton(30, 15, new Thickness(11, 0, 11, 0))
             {
                 ToolTip = "Вернуть панель вниз по центру экрана",
                 Visibility = Visibility.Collapsed
             };
             _quickGuideResetPosBtn.SetAccessibleName("Сбросить позицию");
             _quickGuideResetPosBtn.SetPalette(
-                StudioTokens.Brush(StudioTokens.AnswerActionBg),
-                StudioTokens.Brush(StudioTokens.ElevatedHover),
-                StudioTokens.Brush(StudioTokens.AnswerActionBorder),
-                StudioTokens.Brush(StudioTokens.BorderTranslucentHover));
+                StudioTokens.Brush(StudioTokens.AppSurfaceSubtle),
+                StudioTokens.Brush(StudioTokens.AppSurfaceHover),
+                StudioTokens.Brush(StudioTokens.AppBorderControl),
+                StudioTokens.Brush(StudioTokens.AppBorderControlHover));
             _quickGuideResetPosBtn.Child = new TextBlock
             {
                 Text = "Сбросить позицию",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
+                FontSize = 12.0,
                 FontWeight = FontWeights.Medium,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 VerticalAlignment = VerticalAlignment.Center
             };
             _quickGuideResetPosBtn.Clicked += delegate
@@ -3054,7 +3054,7 @@ namespace DeskDiveTray
             {
                 Text = "Понятно",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 12.0,
+                FontSize = 12.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = StudioTokens.Brush(StudioTokens.EmeraldInkDark),
                 VerticalAlignment = VerticalAlignment.Center
@@ -3082,16 +3082,16 @@ namespace DeskDiveTray
         {
             var row = new Grid
             {
-                Margin = new Thickness(0, 0, 0, 7)
+                Margin = new Thickness(0, 0, 0, 8)
             };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             var badge = new Border
             {
-                Width = 20,
-                Height = 20,
-                CornerRadius = new CornerRadius(10),
+                Width = 22,
+                Height = 22,
+                CornerRadius = new CornerRadius(11),
                 Background = StudioTokens.Brush(StudioTokens.WakeTealSurface),
                 BorderBrush = StudioTokens.Brush(StudioTokens.WakeTealBorder),
                 BorderThickness = new Thickness(1),
@@ -3102,7 +3102,7 @@ namespace DeskDiveTray
             {
                 Text = num,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 10.5,
+                FontSize = 12.0,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = StudioTokens.Brush(StudioTokens.WakeTealBright),
                 HorizontalAlignment = HorizontalAlignment.Center,
@@ -3116,18 +3116,18 @@ namespace DeskDiveTray
             {
                 Text = heading,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 12.0,
+                FontSize = 13.0,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary)
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary)
             });
 
             bodyBlock = new TextBlock
             {
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                FontSize = 12.0,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 1, 0, 0)
+                Margin = new Thickness(0, 2, 0, 0)
             };
             textStack.Children.Add(bodyBlock);
             Grid.SetColumn(textStack, 1);
@@ -3138,24 +3138,24 @@ namespace DeskDiveTray
 
         private MinimalButton BuildQuickGuideChip(string exampleCommand)
         {
-            var chip = new MinimalButton(28, 14, new Thickness(11, 0, 11, 0))
+            var chip = new MinimalButton(30, 15, new Thickness(12, 0, 12, 0))
             {
                 Margin = new Thickness(0, 0, 6, 6),
                 ToolTip = "Выполнить: «" + exampleCommand + "»"
             };
             chip.SetAccessibleName(exampleCommand);
             chip.SetPalette(
-                StudioTokens.Brush(StudioTokens.AnswerActionBg),
-                StudioTokens.Brush(StudioTokens.ElevatedHover),
-                StudioTokens.Brush(StudioTokens.AnswerActionBorder),
+                StudioTokens.Brush(StudioTokens.AppSurfaceSubtle),
+                StudioTokens.Brush(StudioTokens.AppSurfaceHover),
+                StudioTokens.Brush(StudioTokens.AppBorderControl),
                 StudioTokens.Brush(StudioTokens.EmeraldBorder));
             chip.Child = new TextBlock
             {
                 Text = exampleCommand,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
+                FontSize = 12.0,
                 FontWeight = FontWeights.Medium,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
                 VerticalAlignment = VerticalAlignment.Center
             };
             string cmd = exampleCommand;
@@ -3188,7 +3188,7 @@ namespace DeskDiveTray
                 else
                 {
                     _quickGuideVoiceText.Text =
-                        "Говорите команду сразу вслух. При желании переключите режим на «Скайдайв» одним кликом.";
+                        "Говорите команду сразу вслух. Переключиться на слово «Скайдайв» можно одним нажатием.";
                 }
             }
 
@@ -3756,11 +3756,11 @@ namespace DeskDiveTray
             if (_modePopoverVisible)
             {
                 _compactModeBtn.SetPalette(
-                    StudioTokens.Brush(StudioTokens.ElevatedBg),
-                    StudioTokens.Brush(StudioTokens.ElevatedHover),
-                    StudioTokens.Brush(StudioTokens.BorderTranslucent),
-                    StudioTokens.Brush(StudioTokens.BorderTranslucentHover));
-                _compactModeChevron.Stroke = StudioTokens.Brush(StudioTokens.InkPrimary);
+                    StudioTokens.Brush(StudioTokens.AppSurfaceBg),
+                    StudioTokens.Brush(StudioTokens.AppSurfaceHover),
+                    StudioTokens.Brush(StudioTokens.AppBorderControl),
+                    StudioTokens.Brush(StudioTokens.AppBorderControlHover));
+                _compactModeChevron.Stroke = StudioTokens.Brush(StudioTokens.AppInkPrimary);
             }
             else if (_currentState == CapsuleState.Listening && IsWakeWordMode() && _wakeDialogOpen)
             {
@@ -3775,10 +3775,10 @@ namespace DeskDiveTray
             {
                 _compactModeBtn.SetPalette(
                     System.Windows.Media.Brushes.Transparent,
-                    StudioTokens.Brush(StudioTokens.ElevatedBg),
+                    StudioTokens.Brush(StudioTokens.AppSurfaceHover),
                     System.Windows.Media.Brushes.Transparent,
-                    StudioTokens.Brush(StudioTokens.DividerHairline));
-                _compactModeChevron.Stroke = StudioTokens.Brush(StudioTokens.InkMuted);
+                    StudioTokens.Brush(StudioTokens.AppBorderHairline));
+                _compactModeChevron.Stroke = StudioTokens.Brush(StudioTokens.AppInkMuted);
             }
         }
 
@@ -4205,7 +4205,7 @@ namespace DeskDiveTray
             _confirmVisible = true;
 
             _confirmTitleText.Text = string.IsNullOrEmpty(title)
-                ? "Подтвердить потенциально опасную команду"
+                ? "Подтвердите важное действие"
                 : title.Trim();
 
             string preview = (detail ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Trim();
@@ -5218,7 +5218,7 @@ namespace DeskDiveTray
                 UseLayoutRounding = true
             };
             _missionProgressBadge.MouseWheel += OnContextCardBubbledMouseWheel;
-            AutomationProperties.SetName(_missionProgressBadge, "Контекст и статус задачи");
+            AutomationProperties.SetName(_missionProgressBadge, "Ход выполнения задачи");
 
             var shellStack = new Grid();
             var topSpec = new Border
@@ -5297,9 +5297,9 @@ namespace DeskDiveTray
             _dismissMissionBtn = new MinimalButton(28, 28, 14)
             {
                 VerticalAlignment = VerticalAlignment.Top,
-                ToolTip = "Скрыть и сбросить контекст задачи"
+                ToolTip = "Скрыть карточку задачи"
             };
-            _dismissMissionBtn.SetAccessibleName("Закрыть контекст задачи");
+            _dismissMissionBtn.SetAccessibleName("Закрыть карточку задачи");
             _dismissMissionBtn.SetPalette(
                 StudioTokens.Brush(StudioTokens.AnswerActionBg),
                 StudioTokens.Brush(StudioTokens.DismissBtnHoverBg),
@@ -5510,7 +5510,7 @@ namespace DeskDiveTray
                 return;
             }
 
-            string glyph = awaitingUser ? "\u23F8" : "\u25C6";
+            string glyph = awaitingUser ? "||" : "\u25C6";
             _missionBadgeActive = true;
             _missionBadgeAwaitingUser = awaitingUser;
             _missionBadgeFullText = cleanFull;
@@ -5611,7 +5611,7 @@ namespace DeskDiveTray
 
             if (!_missionBadgeActive || string.IsNullOrEmpty(_missionProgressDisplayText))
             {
-                string glyph = awaitingUser ? "\u23F8" : "\u25C6";
+                string glyph = awaitingUser ? "||" : "\u25C6";
                 string legacyBase = cleanAct.Length > 0 ? cleanAct : (cleanTr.Length > 0 ? cleanTr : "Выполняю задачу");
                 _missionProgressDisplayText = glyph + " " + TruncateCompactLabel(legacyBase, 46);
             }
@@ -5753,7 +5753,7 @@ namespace DeskDiveTray
                 headerFull = awaiting ? "Ожидаю вашего действия" : "Выполняю задачу";
             }
 
-            string glyph = awaiting ? "\u23F8" : "\u25C6";
+            string glyph = awaiting ? "||" : "\u25C6";
             _missionProgressAwaitingUser = awaiting;
             _missionProgressVisible = true;
             if (string.IsNullOrEmpty(_missionProgressDisplayText))
@@ -5765,7 +5765,7 @@ namespace DeskDiveTray
             _missionProgressText.Text = headerFull;
             _missionProgressBadge.ToolTip = awaiting
                 ? ("Ожидает вашего действия: " + headerFull)
-                : ("Контекст задачи: " + headerFull);
+                : ("Задача: " + headerFull);
 
             if (awaiting)
             {
@@ -5807,11 +5807,11 @@ namespace DeskDiveTray
                     string line = _richStepLines[i];
                     System.Windows.Media.Color stepColor = StudioTokens.ContextStepPendingInk;
                     FontWeight stepWeight = FontWeights.Normal;
-                    if (line.StartsWith("\u2713", StringComparison.Ordinal) || line.StartsWith("\u2714", StringComparison.Ordinal))
+                    if (line.Length > 0 && (line[0] == (char)0x2713 || line[0] == (char)0x2714))
                     {
                         stepColor = StudioTokens.ContextStepDoneInk;
                     }
-                    else if (line.StartsWith("\u23F8", StringComparison.Ordinal))
+                    else if (line.Length > 0 && (line[0] == (char)0x23F8 || line.StartsWith("||", StringComparison.Ordinal)))
                     {
                         stepColor = StudioTokens.AmberBright;
                         stepWeight = FontWeights.SemiBold;
@@ -5927,7 +5927,7 @@ namespace DeskDiveTray
             while (i < text.Length)
             {
                 char c = text[i];
-                if (c == '\u25C6' || c == '\u23F8' || c == '\uFE0E' || c == '\uFE0F' || char.IsWhiteSpace(c))
+                if (c == '\u25C6' || c == '|' || c == (char)0x23F8 || c == (char)0xFE0E || c == (char)0xFE0F || char.IsWhiteSpace(c))
                 {
                     i++;
                     continue;
@@ -6059,7 +6059,7 @@ namespace DeskDiveTray
             {
                 Margin = new Thickness(0, 0, 3, 0),
                 VerticalAlignment = VerticalAlignment.Center,
-                ToolTip = "Скрыть плашку обновления"
+                ToolTip = "Скрыть уведомление об обновлении"
             };
             dismissBtn.SetAccessibleName("Скрыть обновление");
             dismissBtn.SetPalette(
@@ -6542,16 +6542,16 @@ namespace DeskDiveTray
             }
             else
             {
-                var muted = StudioTokens.Brush(StudioTokens.InkMuted);
-                var elevBg = StudioTokens.Brush(StudioTokens.ElevatedBg);
-                var elevHover = StudioTokens.Brush(StudioTokens.ElevatedHover);
-                var border = StudioTokens.Brush(StudioTokens.BorderTranslucent);
+                var muted = StudioTokens.Brush(StudioTokens.AppInkMuted);
+                var elevBg = StudioTokens.Brush(StudioTokens.AppSurfaceBg);
+                var elevHover = StudioTokens.Brush(StudioTokens.AppSurfaceHover);
+                var border = StudioTokens.Brush(StudioTokens.AppBorderControl);
                 bool ptt = IsPushToTalkMode();
                 var accentHover = ptt
                     ? StudioTokens.Brush(StudioTokens.PttActiveBright)
                     : (IsWakeWordMode() ? StudioTokens.Brush(StudioTokens.WakeTealBright) : StudioTokens.Brush(StudioTokens.EmeraldBright));
-                var inkPrim = StudioTokens.Brush(StudioTokens.InkPrimary);
-                var inkSec = StudioTokens.Brush(StudioTokens.InkSecondary);
+                var inkPrim = StudioTokens.Brush(StudioTokens.AppInkPrimary);
+                var inkSec = StudioTokens.Brush(StudioTokens.AppInkSecondary);
 
                 var skyHalo = StudioTokens.Brush(StudioTokens.SkyHalo);
                 _compactStatusDot.Fill = muted;
@@ -6574,7 +6574,7 @@ namespace DeskDiveTray
 
             if (_livePartialActive && (state == CapsuleState.Listening || state == CapsuleState.Standby))
             {
-                var inkLive = StudioTokens.Brush(StudioTokens.InkPrimary);
+                var inkLive = StudioTokens.Brush(StudioTokens.AppInkPrimary);
                 _compactStatusText.Foreground = inkLive;
                 _compactStatusText.FontWeight = FontWeights.Medium;
                 if (_expandedBuilt && _footerStatus != null)
@@ -6625,7 +6625,7 @@ namespace DeskDiveTray
                 var bright = StudioTokens.Brush(StudioTokens.WakeTealBright);
                 var fill = StudioTokens.Brush(StudioTokens.WakeTealFill);
                 var halo = StudioTokens.Brush(StudioTokens.WakeTealHalo);
-                var inkSec = StudioTokens.Brush(StudioTokens.InkSecondary);
+                var inkSec = StudioTokens.Brush(StudioTokens.AppInkSecondary);
 
                 _compactStatusDot.Fill = slateDot;
                 _compactStatusHalo.Fill = halo;
@@ -8219,12 +8219,12 @@ namespace DeskDiveTray
             if (hasText)
             {
                 _sendBtn.Visibility = Visibility.Visible;
-                _sendIcon.Stroke = StudioTokens.Brush(StudioTokens.InkPrimary);
+                _sendIcon.Stroke = StudioTokens.Brush(StudioTokens.AppInkPrimary);
                 _sendBtn.SetPalette(
-                    StudioTokens.Brush(StudioTokens.ElevatedBg),
-                    StudioTokens.Brush(StudioTokens.ElevatedHover),
-                    StudioTokens.Brush(StudioTokens.BorderTranslucent),
-                    StudioTokens.Brush(StudioTokens.InkMuted));
+                    StudioTokens.Brush(StudioTokens.AppSurfaceBg),
+                    StudioTokens.Brush(StudioTokens.AppSurfaceHover),
+                    StudioTokens.Brush(StudioTokens.AppBorderControl),
+                    StudioTokens.Brush(StudioTokens.AppBorderControlHover));
             }
             else
             {
@@ -8442,8 +8442,8 @@ namespace DeskDiveTray
 
             var gestureText = new FrameworkElementFactory(typeof(TextBlock), "GestureHost");
             gestureText.SetValue(TextBlock.TextProperty, new TemplateBindingExtension(MenuItem.InputGestureTextProperty));
-            gestureText.SetValue(TextBlock.ForegroundProperty, StudioTokens.Brush(StudioTokens.InkMuted));
-            gestureText.SetValue(TextBlock.FontSizeProperty, 11.0);
+            gestureText.SetValue(TextBlock.ForegroundProperty, StudioTokens.Brush(StudioTokens.AppInkMuted));
+            gestureText.SetValue(TextBlock.FontSizeProperty, 12.0);
             gestureText.SetValue(Grid.ColumnProperty, 1);
             gestureText.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
 

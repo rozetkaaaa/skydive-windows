@@ -150,12 +150,22 @@ namespace DeskDiveTray
 
     public sealed class KbAccountEntry
     {
+        public const string RolePrimary = "primary";
+        public const string RoleWork = "work";
+        public const string RoleTelegram = "telegram";
+        public const string RoleSecondary = "secondary";
+        public const string RoleBackupDoNotUse = "backup_do_not_use";
+
         public string Id;
         public string Alias;
         public List<string> Services;
         public string Login;
         public string Notes;
         public bool HasPassword;
+        public string AccountRole;
+        public int Priority;
+        public bool DoNotUseByDefault;
+        public string PhoneNumber;
 
         public KbAccountEntry()
         {
@@ -165,6 +175,10 @@ namespace DeskDiveTray
             Login = string.Empty;
             Notes = string.Empty;
             HasPassword = false;
+            AccountRole = RoleSecondary;
+            Priority = 0;
+            DoNotUseByDefault = false;
+            PhoneNumber = string.Empty;
         }
 
         internal KbAccountEntry Clone()
@@ -176,6 +190,10 @@ namespace DeskDiveTray
             copy.Login = Login ?? string.Empty;
             copy.Notes = Notes ?? string.Empty;
             copy.HasPassword = HasPassword;
+            copy.AccountRole = string.IsNullOrWhiteSpace(AccountRole) ? RoleSecondary : AccountRole;
+            copy.Priority = Priority;
+            copy.DoNotUseByDefault = DoNotUseByDefault;
+            copy.PhoneNumber = PhoneNumber ?? string.Empty;
             return copy;
         }
     }
@@ -222,7 +240,7 @@ namespace DeskDiveTray
 
         public PersonalKbDocument()
         {
-            SchemaVersion = 1;
+            SchemaVersion = 2;
             UpdatedUtc = string.Empty;
             Profile = new KbProfileSummary();
             Apps = new List<KbAppEntry>();
@@ -235,7 +253,7 @@ namespace DeskDiveTray
         internal PersonalKbDocument Clone()
         {
             var copy = new PersonalKbDocument();
-            copy.SchemaVersion = SchemaVersion > 0 ? SchemaVersion : 1;
+            copy.SchemaVersion = SchemaVersion > 0 ? SchemaVersion : 2;
             copy.UpdatedUtc = UpdatedUtc ?? string.Empty;
             copy.Profile = Profile != null ? Profile.Clone() : new KbProfileSummary();
 
@@ -341,7 +359,7 @@ namespace DeskDiveTray
 
     internal static class PersonalKnowledgeBase
     {
-        private const int CurrentSchemaVersion = 1;
+        private const int CurrentSchemaVersion = 2;
         private const long MaxKbFileBytes = 512L * 1024L;
         private const long MaxCredVaultBytes = 256L * 1024L;
         private const int MaxJsonLength = 1024 * 1024;
@@ -363,6 +381,7 @@ namespace DeskDiveTray
         private static readonly object VaultLock = new object();
 
         private static int _saveSeq;
+        private static volatile bool _accountMatchJitWarmed;
         private static string _testKbPathOverride;
         private static string _testCredVaultPathOverride;
 
@@ -393,6 +412,10 @@ namespace DeskDiveTray
         private const string PasswordKeywordCore =
             @"(?:парол[ьяеюи]\w*|пасс(?:ворд\w*)?|пвд|pass(?:word|code|phrase)?|pwd|секретн\w*\s+(?:код\w*(?:\s+доступа)?|слов\w*|парол\w*)|код\s+доступа)";
 
+        // SEC-V17-R1-01: Dedicated token/secret/API-key keyword core for explicit-delimiter & strong-token interception
+        private const string TokenSecretKeywordCore =
+            @"(?:(?:api|access|refresh|auth|bot|client|private|secret)[_\-\s]?(?:key|token|secret)|токен(?:[ауе]|ом)?|секрет(?:[ауе]|ом)?|token|secret)";
+
         private const string PasswordFillerOpt =
             @"(?:\s+(?:такой(?:-то)?|следующ(?:ий|ее)|в\s+формате|в\s+скобках|в\s+кавычках|это|будет|там|равен|стоит|is|equals|in\s+brackets|is\s+set\s+to)){0,2}";
 
@@ -402,22 +425,32 @@ namespace DeskDiveTray
             @"(?!(?:и|а|но|или|and|but|or|парол[ьяеюи]\w*|пасс(?:ворд\w*)?|пвд|pass(?:word|code|phrase)?|pwd|пин(?:[\s\-]?код\w*)?|pin(?:[\s\-]?code)?)(?=$|[\s.,!?;:\-\u2013\u2014=""'«»()\[\]]))[^\s.,!?;:\-\u2013\u2014=""'«»()\[\]]{1,20}(?:-[^\s.,!?;:\-\u2013\u2014=""'«»()\[\]]{1,20}){0,2}";
 
         private const string PasswordPrepPhraseOpt =
-            @"(?:\s+(?:от|для|к|ко|на|в|во|по|for|of|to|on|in|at)\s+(?:" + PrepTargetWord + @"\s+){0,3}" + PrepTargetWord + @")?";
+            @"(?:\s+(?:от|для|к|ко|на|в|во|по|у|for|of|to|on|in|at)\s+(?:" + PrepTargetWord + @"\s+){0,3}" + PrepTargetWord + @")?";
 
-        // SEC-R3-01 / SEC-R5-01: Drop RegexOptions.Compiled on pre-interception patterns so cold .NET 4.8 IL emission
-        // never burns >200ms of timeout budget under CPU load; require whitespace around dash delimiters so intra-word
-        // hyphens (пин-код, вай-фая, онлайн-банка, e-mail) are never misparsed as key-value separators.
-        // Pattern 1: Quoted password after RU/EN keyword + optional prep target (1..4 words) + optional filler
+        // SEC-R4-01: O(N) non-backtracking rich descriptor allowing URLs (https://api.example.com), Windows/UNC paths (C:\app\cfg),
+        // and emails/parenthesized emails ((user@example.com)) before explicit ': <secret>' delimiters.
+        private const string PrepRichDescriptorToken =
+            @"(?:https?://[^\s,;""'«»:]{3,80}|(?:[a-z]:[\\/]|\\\\)[^\s,;""'«»:]{1,80}|\(?[a-z0-9._%+\-]{1,40}@[a-z0-9.\-]{1,60}\.[a-z]{2,8}\)?|" + PrepTargetWord + @")";
+
+        // SEC-R4-01 / SEC-R6-01: O(N) non-backtracking prepositional OR direct parenthesized descriptor
+        // allowing "пароль (user@example.com): ...", "password (admin@corp.org): ...",
+        // "пароль (https://portal.example.com/auth): ...", and "пароль (D:\Work\Tool.exe): ..."
+        private const string ExplicitDelimPrepPhraseOpt =
+            @"(?:\s+(?:от|для|к|ко|на|в|во|по|у|for|of|to|on|in|at)\s+(?:" + PrepRichDescriptorToken + @"\s+){0,3}" + PrepRichDescriptorToken + @"|\s*\([^\r\n()]{1,128}\))?";
+
+        // SEC-R3-01 / SEC-R5-01 / SEC-R4-01: Drop RegexOptions.Compiled on pre-interception patterns so cold .NET 4.8 IL emission
+        // never burns >200ms of timeout budget under CPU load; guard ':' against URL schemes (://) and Windows drive paths (:\).
+        // Pattern 1: Quoted password after RU/EN keyword + optional prep target (1..4 descriptors) + optional filler
         private static readonly Regex QuotedPasswordRegex = new Regex(
-            @"(?i)(?<![а-яёa-z0-9_])(" + PasswordKeywordCore + PasswordPrepPhraseOpt + PasswordFillerOpt +
-            @"(?:\s*[:=]\s*|\s+[\-\u2013\u2014]\s+|\s+))(?:""([^""\r\n]{2,128})""|'([^'\r\n]{2,128})'|«([^»\r\n]{2,128})»)",
+            @"(?i)(?<![а-яёa-z0-9_])(" + PasswordKeywordCore + ExplicitDelimPrepPhraseOpt + PasswordFillerOpt +
+            @"(?:\s*(?::(?!//|[\\/])|=)\s*|\s+[\-\u2013\u2014]\s+|\s+))(?:""([^""\r\n]{2,128})""|'([^'\r\n]{2,128})'|«([^»\r\n]{2,128})»)",
             RegexOptions.CultureInvariant,
             RegexTimeout);
 
         // Pattern 2a: Unquoted password after keyword + optional prep target + optional filler + explicit separator (: = or spaced - – —)
         private static readonly Regex UnquotedPasswordExplicitDelimRegex = new Regex(
-            @"(?i)(?<![а-яёa-z0-9_])(" + PasswordKeywordCore + PasswordPrepPhraseOpt + PasswordFillerOpt +
-            @"(?:\s*[:=]\s*|\s+[\-\u2013\u2014]\s+))([^\s""'«»]{3,128})",
+            @"(?i)(?<![а-яёa-z0-9_])(" + PasswordKeywordCore + ExplicitDelimPrepPhraseOpt + PasswordFillerOpt +
+            @"(?:\s*(?::(?!//|[\\/])|=)\s*|\s+[\-\u2013\u2014]\s+))([^\s""'«»]{3,128})",
             RegexOptions.CultureInvariant,
             RegexTimeout);
 
@@ -429,7 +462,7 @@ namespace DeskDiveTray
 
         // Pattern 2c (SEC-R4-01): Prefix-only match for O(N) bounded local clause scanning (never greedily swallows subsequent same-line password clauses)
         private static readonly Regex UnquotedPasswordPrepPrefixRegex = new Regex(
-            @"(?i)(?<![а-яёa-z0-9_])" + PasswordKeywordCore + @"\s+(?:от|для|к|ко|на|в|во|по|for|of|to|on|in|at)\s+",
+            @"(?i)(?<![а-яёa-z0-9_])" + PasswordKeywordCore + @"\s+(?:от|для|к|ко|на|в|во|по|у|for|of|to|on|in|at)\s+",
             RegexOptions.CultureInvariant,
             RegexTimeout);
 
@@ -437,6 +470,59 @@ namespace DeskDiveTray
             @"(?i)(?<![а-яёa-z0-9_])(?:" + PasswordKeywordCore + @"|пин(?:[\s\-]?код\w*)?|pin(?:[\s\-]?code)?)(?![а-яёa-z0-9_])",
             RegexOptions.CultureInvariant,
             RegexTimeout);
+
+        // Pattern 2d/2e (SEC-V17-R1-01 / SEC-R4-01): Quoted, explicit-delimiter, and strong whitespace token/secret/API-key interception
+        private static readonly Regex QuotedTokenSecretRegex = new Regex(
+            @"(?i)(?<![а-яёa-z0-9_])(" + TokenSecretKeywordCore + ExplicitDelimPrepPhraseOpt + PasswordFillerOpt +
+            @"(?:\s*(?::(?!//|[\\/])|=)\s*|\s+[\-\u2013\u2014]\s+|\s+))(?:""([^""\r\n]{2,128})""|'([^'\r\n]{2,128})'|«([^»\r\n]{2,128})»)",
+            RegexOptions.CultureInvariant,
+            RegexTimeout);
+
+        private static readonly Regex TokenSecretExplicitDelimRegex = new Regex(
+            @"(?i)(?<![а-яёa-z0-9_])(" + TokenSecretKeywordCore + ExplicitDelimPrepPhraseOpt + PasswordFillerOpt +
+            @"(?:\s*(?::(?!//|[\\/])|=)\s*|\s+[\-\u2013\u2014]\s+|-(?=[A-Za-z0-9_\-!@#$%^&*]*\d)))([^\s""'«»]{3,128})",
+            RegexOptions.CultureInvariant,
+            RegexTimeout);
+
+        private static readonly Regex TokenSecretWhitespaceRegex = new Regex(
+            @"(?i)(?<![а-яёa-z0-9_])((" + TokenSecretKeywordCore + @")" + ExplicitDelimPrepPhraseOpt + PasswordFillerOpt + @"\s+)([^\s""'«»]{3,128})",
+            RegexOptions.CultureInvariant,
+            RegexTimeout);
+
+        // COMBAT-R1-01 / COMBAT-R1-02 / COMBAT-R4-02: Comma-delimited run-on clause starters & coordinated email list guard
+        private static readonly Regex EmailListCoordinatorRegex = new Regex(
+            @"^\s*(?:,|и|или|and|or|плюс|\+|&|,\s*(?:и|или|and|or|плюс))\s*$",
+            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase,
+            RegexTimeout);
+
+        private static readonly Regex RunOnCommaStarterRegex = new Regex(
+            @"(?i),\s*(?=(?:на\s+номере|по\s+номеру|мой\s+(?:номер|телефон)|всего\s+у\s+меня|у\s+меня\s+(?:всего|ещ[её]|есть|\d{1,2}\b|один\b|одна\b|два\b|две\b|три\b|четыре\b|пять\b|шесть\b|семь\b|восемь\b|девять\b|десять\b|телеграм|телег|telegram|тг\b)|(?:\d{1,2}|один|одна|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:телеграм|телег|telegram|тг\b|аккаунт\w*\s+(?:в\s+)?(?:телеграм|телег|telegram|тг\b))|а\s+(?!не\b)|в\s+телеграм\w*\b|in\s+telegram\b|on\s+(?:number|phone)\b|i\s+have\s+(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+telegram\b))",
+            RegexOptions.CultureInvariant,
+            RegexTimeout);
+
+        // COMBAT-R4-02: Comma-delimited ordinal/role enumeration starters when a clause lists 2+ distinct @handles/phones
+        private static readonly Regex RunOnCommaEnumStarterRegex = new Regex(
+            @"(?i),\s*(?:и\s+)?(?=(?:основн\w*|главн\w*|перв\w*|втор\w*|трет[ьяьи]\w*|четв[её]рт\w*|пят\w*|шест\w*|рабоч\w*|корпоратив\w*|резервн\w*|запасн\w*|бэкап\w*|бекап\w*|дополнительн\w*|second\b|third\b|fourth\b|fifth\b|work\b|backup\b|reserve\b|spare\b))",
+            RegexOptions.CultureInvariant,
+            RegexTimeout);
+
+        private static readonly HashSet<string> BackupNegationMarkers = new HashSet<string>(
+            new string[]
+            {
+                "не", "без", "кроме", "нельзя", "избегай", "избегать", "исключая", "вместо", "ни",
+                "not", "no", "without", "except", "never", "dont", "don't", "avoid", "skip", "exclude", "excluding", "instead"
+            },
+            StringComparer.Ordinal);
+
+        private static readonly HashSet<string> PasswordOnlyContinuationWords = new HashSet<string>(
+            new string[]
+            {
+                "пароль", "пароли", "пароля", "паролем", "пасс", "пассворд", "пвд", "password", "pass", "pwd",
+                "от", "для", "к", "ко", "на", "у", "него", "нее", "нему", "них", "ней", "там", "тоже", "тут", "здесь",
+                "такой", "такая", "такое", "тот", "та", "то", "же", "это", "будет", "стоит", "остается", "совпадает",
+                "и", "а", "same", "the", "is", "for", "of", "to", "it", "them"
+            },
+            StringComparer.Ordinal);
 
         // Pattern 3: Email followed by delimiter (/ | :) and password token
         private static readonly Regex EmailDelimPasswordRegex = new Regex(
@@ -454,6 +540,44 @@ namespace DeskDiveTray
         private static readonly Regex VaultRefTokenRegex = new Regex(
             @"\[?VAULT_SECRET_REF_\d+\]?",
             RegexOptions.CultureInvariant | RegexOptions.IgnoreCase,
+            RegexTimeout);
+
+        // Pattern 4.5 (v17): Back-reference spoken password phrases ("пароль такой же", "тот же пароль", "пароль как у основного", "same password")
+        private static readonly Regex SamePasswordBackRefRegex = new Regex(
+            @"(?i)(?<![а-яёa-z0-9_])(?:" +
+            @"(?:с\s+)?(?:такой|такая|такое|таким|тот|та|то|тем)\s+же\s+" + PasswordKeywordCore +
+            @"|" + PasswordKeywordCore +
+                @"(?:\s+(?:от|для|к|ко|на|у)\s+[^\s.,!?;:\-\u2013\u2014=""'«»()\[\]]{1,24}(?:\s+[^\s.,!?;:\-\u2013\u2014=""'«»()\[\]]{1,24})?)?" +
+                @"(?:\s+(?:там|тоже|тут|здесь|будет|стоит|это|остается|остаётся))*" +
+                @"(?:\s*[:=\-\u2013\u2014]\s*|\s+)" +
+                @"(?:(?:такой|такая|такое|тот|та|то)\s+же(?:\s+как(?:\s+(?:у|в|на|от)\s+(?:основн\w*|главн\w*|перв\w*|предыдущ\w*|него|неё|нее|того|\S+)|\s+там|\s+раньше|\s+выше))?" +
+                @"|как\s+(?:у\s+(?:основн\w*|главн\w*|перв\w*|предыдущ\w*|него|неё|нее|того)|в\s+(?:основн\w*|гугл\w*|джимейл\w*|яндекс\w*|почт\w*)|там|раньше|выше)" +
+                @"|(?:аналогичн\w*|одинаков\w*|совпадает))" +
+            @"|(?:the\s+)?same\s+pass(?:word|phrase)?(?:\s+as\s+(?:primary|main|first|above|before|previous))?" +
+            @"|pass(?:word|phrase)?\s+(?:is\s+)?(?:the\s+)?same(?:\s+as\s+(?:primary|main|first|above|before|previous))?" +
+            @")",
+            RegexOptions.CultureInvariant,
+            RegexTimeout);
+
+        // v17 Phone extraction & Telegram account count patterns
+        private static readonly Regex PhoneExtractRegex = new Regex(
+            @"(?<![A-Za-z0-9_])(?:\+7|(?<!\d)8)[\s\-()]*\d{3}[\s\-()]*\d{3}[\s\-()]*\d{2}[\s\-()]*\d{2}(?!\d)|(?<![A-Za-z0-9_])\+[1-9]\d{0,2}[\s\-()]*(?:\d[\s\-()]*){7,12}\d(?!\d)",
+            RegexOptions.CultureInvariant,
+            RegexTimeout);
+
+        private static readonly Regex SpokenPlusSevenRegex = new Regex(
+            @"(?i)(?<![а-яёa-z0-9_])(?:плюс|plus)\s*(?:семь|7)(?=\s*[\d(])",
+            RegexOptions.CultureInvariant,
+            RegexTimeout);
+
+        private static readonly Regex SpokenEightPhoneRegex = new Regex(
+            @"(?i)(?<![а-яёa-z0-9_])восемь(?=\s*9\d{2}[\s\-()]*\d{3})",
+            RegexOptions.CultureInvariant,
+            RegexTimeout);
+
+        private static readonly Regex TelegramCountRegex = new Regex(
+            @"(?i)(?:(?<![а-яёa-z0-9_])(?<cnt1>\d{1,2}|один|одна|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:аккаунт\w*|профил\w*|учетк\w*|учётк\w*|номер\w*|accounts?)\s+(?:в\s+|для\s+|в\s+моем\s+|в\s+моём\s+|in\s+|for\s+)?(?:телеграм\w*|телег\w*|telegram|тг\b)|(?<![а-яёa-z0-9_])(?<cnt2>\d{1,2}|один|одна|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:телеграм\w*|телег\w*|telegram(?:\s+accounts?)?|тг\s+аккаунт\w*)|(?:в\s+)?(?:телеграм\w*|телег\w*|telegram|тг)\s+(?:у\s+меня\s+|есть\s+|имеется\s+)?(?<cnt3>\d{1,2}|один|одна|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:аккаунт\w*|профил\w*|учетк\w*|учётк\w*|accounts?))",
+            RegexOptions.CultureInvariant,
             RegexTimeout);
 
         // Visible window summary parser matching ScreenAndUia.ListVisibleWindowsSummary()
@@ -493,13 +617,14 @@ namespace DeskDiveTray
                 "не", "нет", "без", "нужен", "нужно", "нужна", "нужны", "от", "для", "на", "из", "по",
                 "к", "ко", "в", "во", "и", "а", "или", "но", "что", "как", "где", "когда", "если", "чтобы", "пока",
                 "сначала", "после", "перед", "через", "спроси", "уточни", "попроси", "скажи",
-                "это", "такой", "такой-то",
+                "это", "такой", "такой-то", "такая", "такое", "таким", "такие", "тот", "та", "то", "те", "того",
+                "же", "тоже", "аналогичный", "одинаковый", "предыдущий", "совпадает",
                 "там", "мой", "моя", "мое", "моё", "моей", "моего", "наш", "наша", "нашей", "новый", "старый",
                 "текущий", "скрыт", "пустой", "пуст", "сохранен", "сохранён", "будет", "равен", "стоит",
                 "хранится", "вводится", "локально", "автоматически", "зашифрован", "шифруется",
                 "отдельно", "укажу", "позже", "потом", "сам", "сама", "формате", "скобках", "кавычках", "доступа",
                 "is", "are", "not", "no", "none", "for", "of", "to", "from", "and", "or", "the", "in", "on", "at",
-                "when", "if", "while", "before", "after", "ask",
+                "when", "if", "while", "before", "after", "ask", "same", "identical", "previous", "above",
                 "my", "our", "new", "old", "hidden", "redacted", "saved", "stored", "empty", "null",
                 "true", "false", "local", "dpapi", "vault", "encrypted", "unknown", "optional", "brackets"
             },
@@ -524,7 +649,9 @@ namespace DeskDiveTray
                 "сайт", "сайте", "сайта", "сайту", "почта", "почты", "почте", "почту", "аккаунт", "аккаунта",
                 "аккаунте", "аккаунту", "учетка", "учетки", "учетке", "профиль", "профиля", "профиле",
                 "рабочий", "рабочего", "рабочей", "рабочем", "личный", "личного", "личной", "личном",
-                "основной", "основного", "основной", "запасной", "запасного", "второй", "второго", "первый",
+                "основной", "основного", "основная", "запасной", "запасного", "запасная", "резервный", "резервная",
+                "резервного", "резервной", "бэкап", "бекап", "backup", "reserve", "spare",
+                "нему", "него", "неё", "нее", "ней", "второй", "второго", "первый",
                 "первого", "главный", "главного", "корпоративный", "корпоративного", "домашний", "домашнего",
                 "гитхаб", "гитхаба", "гитхабе", "гитлаб", "гитлаба", "гугл", "гугла", "гугле",
                 "яндекс", "яндекса", "яндексе", "телеграм", "телеграма", "телеграме", "телеги", "телеге",
@@ -1015,11 +1142,24 @@ namespace DeskDiveTray
                     if (matchIdx >= 0)
                     {
                         KbAccountEntry existing = doc.Accounts[matchIdx];
+                        bool explicitById = !string.IsNullOrWhiteSpace(meta.Id) &&
+                            string.Equals(existing.Id, meta.Id.Trim(), StringComparison.OrdinalIgnoreCase);
                         incoming.Id = existing.Id;
                         if (string.IsNullOrWhiteSpace(incoming.Alias)) incoming.Alias = existing.Alias;
                         if (string.IsNullOrWhiteSpace(incoming.Login)) incoming.Login = existing.Login;
                         incoming.Services = UnionStrings(existing.Services, incoming.Services, 16);
                         if (string.IsNullOrWhiteSpace(incoming.Notes)) incoming.Notes = existing.Notes;
+                        if (string.IsNullOrWhiteSpace(incoming.PhoneNumber)) incoming.PhoneNumber = existing.PhoneNumber;
+                        if (!explicitById &&
+                            incoming.AccountRole == KbAccountEntry.RoleSecondary &&
+                            !incoming.DoNotUseByDefault &&
+                            meta.Priority <= 0 &&
+                            (existing.AccountRole != KbAccountEntry.RoleSecondary || existing.DoNotUseByDefault))
+                        {
+                            incoming.AccountRole = existing.AccountRole;
+                            incoming.Priority = existing.Priority > 0 ? existing.Priority : DefaultPriorityForRole(existing.AccountRole);
+                            incoming.DoNotUseByDefault = existing.DoNotUseByDefault;
+                        }
                     }
                     else
                     {
@@ -1101,9 +1241,490 @@ namespace DeskDiveTray
 
                     meta.Id = incoming.Id;
                     meta.HasPassword = incoming.HasPassword;
+                    meta.AccountRole = incoming.AccountRole;
+                    meta.Priority = incoming.Priority;
+                    meta.DoNotUseByDefault = incoming.DoNotUseByDefault;
+                    meta.PhoneNumber = incoming.PhoneNumber;
                     return true;
                 }
             }
+        }
+
+        public static bool SetAccountRoleAndPriority(
+            string accountId,
+            string role,
+            bool doNotUseByDefault,
+            out string error)
+        {
+            error = string.Empty;
+            if (string.IsNullOrWhiteSpace(accountId))
+            {
+                error = "empty_account_id";
+                return false;
+            }
+
+            string targetId = accountId.Trim();
+            string normRole = NormalizeAccountRole(role);
+
+            lock (KbLock)
+            {
+                PersonalKbDocument doc = LoadDocumentInternalLocked(false).Clone();
+                KbAccountEntry target = null;
+                for (int i = 0; i < doc.Accounts.Count; i++)
+                {
+                    KbAccountEntry a = doc.Accounts[i];
+                    if (a != null && string.Equals(a.Id, targetId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        target = a;
+                        break;
+                    }
+                }
+
+                if (target == null)
+                {
+                    error = "account_not_found";
+                    return false;
+                }
+
+                if (doNotUseByDefault)
+                {
+                    target.DoNotUseByDefault = true;
+                    target.AccountRole = (normRole == KbAccountEntry.RoleSecondary)
+                        ? KbAccountEntry.RoleBackupDoNotUse
+                        : normRole;
+                    target.Priority = 10;
+                }
+                else if (normRole == KbAccountEntry.RoleBackupDoNotUse)
+                {
+                    target.AccountRole = KbAccountEntry.RoleBackupDoNotUse;
+                    target.DoNotUseByDefault = true;
+                    target.Priority = 10;
+                }
+                else
+                {
+                    if (normRole == KbAccountEntry.RolePrimary)
+                    {
+                        // Demote any previous primary account so primary intent resolution stays unambiguous
+                        for (int i = 0; i < doc.Accounts.Count; i++)
+                        {
+                            KbAccountEntry other = doc.Accounts[i];
+                            if (other != null &&
+                                !ReferenceEquals(other, target) &&
+                                string.Equals(other.AccountRole, KbAccountEntry.RolePrimary, StringComparison.OrdinalIgnoreCase))
+                            {
+                                other.AccountRole = KbAccountEntry.RoleSecondary;
+                                other.Priority = DefaultPriorityForRole(KbAccountEntry.RoleSecondary);
+                            }
+                        }
+                    }
+
+                    target.AccountRole = normRole;
+                    target.DoNotUseByDefault = false;
+                    target.Priority = DefaultPriorityForRole(normRole);
+                }
+
+                return SaveDocumentInternalLocked(doc, out error);
+            }
+        }
+
+        public static bool IsBackupExplicitlyRequested(string command, KbAccountEntry backupAccount)
+        {
+            if (string.IsNullOrWhiteSpace(command))
+            {
+                return false;
+            }
+
+            string prepared = command;
+            if (prepared.IndexOf("собак", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                prepared.IndexOf("собач", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                prepared.IndexOf("плюс", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                prepared = NormalizeSpokenDictationForKb(prepared);
+            }
+
+            string normCmd = NormalizeLookupKey(prepared);
+            if (normCmd.Length == 0)
+            {
+                return false;
+            }
+
+            // 1. Explicit backup/reserve keyword in user command (respecting clause-level negation)
+            if (ContainsBackupRequestCue(prepared))
+            {
+                return true;
+            }
+
+            if (backupAccount == null)
+            {
+                return false;
+            }
+
+            string preparedLow = prepared.ToLowerInvariant().Replace('ё', 'е');
+
+            // 2. Explicit account Id citation
+            if (!string.IsNullOrWhiteSpace(backupAccount.Id))
+            {
+                string normId = NormalizeLookupKey(backupAccount.Id);
+                if (normId.Length >= 4 && ContainsNonNegatedPhraseInCommand(preparedLow, normCmd, normId))
+                {
+                    return true;
+                }
+            }
+
+            // 3. Explicit login/email citation (full login or distinctive email local-part)
+            if (!string.IsNullOrWhiteSpace(backupAccount.Login))
+            {
+                string loginTrim = backupAccount.Login.Trim();
+                if (ContainsNonNegatedSubstring(preparedLow, loginTrim.ToLowerInvariant().Replace('ё', 'е')))
+                {
+                    return true;
+                }
+                string normLogin = NormalizeLookupKey(loginTrim);
+                if (normLogin.Length >= 4 && ContainsNonNegatedPhraseInCommand(preparedLow, normCmd, normLogin))
+                {
+                    return true;
+                }
+                int atIdx = loginTrim.IndexOf('@');
+                if (atIdx >= 4)
+                {
+                    string localPart = NormalizeLookupKey(loginTrim.Substring(0, atIdx));
+                    if (localPart.Length >= 4 &&
+                        !IsGenericAccountWord(localPart) &&
+                        ContainsNonNegatedWholeWord(preparedLow, normCmd, localPart))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            // 4. Explicit phone number citation (10+ digits match, respecting clause-level negation)
+            if (!string.IsNullOrWhiteSpace(backupAccount.PhoneNumber))
+            {
+                string accDigits = ExtractDigitsOnly(backupAccount.PhoneNumber);
+                if (accDigits.Length >= 10)
+                {
+                    string tail10 = accDigits.Substring(accDigits.Length - 10);
+                    if (ContainsNonNegatedPhoneInCommand(preparedLow, tail10))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            // 5. Explicit distinctive alias citation (excluding generic service words like "gmail"/"google"/"почта")
+            if (!string.IsNullOrWhiteSpace(backupAccount.Alias))
+            {
+                string normAlias = NormalizeLookupKey(backupAccount.Alias);
+                if (normAlias.Length >= 4 &&
+                    !IsGenericAccountWord(normAlias) &&
+                    ContainsNonNegatedPhraseInCommand(preparedLow, normCmd, normAlias))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public static KbAccountEntry ResolveAccountForIntent(
+            string command,
+            string activeWindowTitle,
+            out string resolutionReason)
+        {
+            resolutionReason = string.Empty;
+            lock (KbLock)
+            {
+                PersonalKbDocument doc = LoadDocumentInternalLocked(true);
+                KbAccountEntry found = ResolveAccountForIntentLocked(doc, command, activeWindowTitle, out resolutionReason);
+                return found != null ? found.Clone() : null;
+            }
+        }
+
+        private static KbAccountEntry ResolveAccountForIntentLocked(
+            PersonalKbDocument doc,
+            string command,
+            string activeWindowTitle,
+            out string resolutionReason)
+        {
+            resolutionReason = "no_accounts";
+            if (doc == null || doc.Accounts == null || doc.Accounts.Count == 0)
+            {
+                return null;
+            }
+
+            string rawCmd = command ?? string.Empty;
+            if (rawCmd.IndexOf("собак", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                rawCmd.IndexOf("собач", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                rawCmd.IndexOf("плюс", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                rawCmd = NormalizeSpokenDictationForKb(rawCmd);
+            }
+
+            string normCmd = NormalizeLookupKey(rawCmd);
+            string normWin = NormalizeLookupKey(activeWindowTitle ?? string.Empty);
+            List<string> cmdTokens = ExpandQueryTokensWithRuEnSynonyms(ExtractNormalizedTokens(normCmd, true));
+            List<string> winTokens = ExpandQueryTokensWithRuEnSynonyms(ExtractNormalizedTokens(normWin, true));
+            return ResolveAccountForIntentPreTokenized(doc, rawCmd, normCmd, cmdTokens, normWin, winTokens, out resolutionReason);
+        }
+
+        private static KbAccountEntry ResolveAccountForIntentPreTokenized(
+            PersonalKbDocument doc,
+            string rawCmd,
+            string normCmd,
+            List<string> cmdTokens,
+            string normWin,
+            List<string> winTokens,
+            out string resolutionReason)
+        {
+            resolutionReason = "no_accounts";
+            if (doc == null || doc.Accounts == null || doc.Accounts.Count == 0)
+            {
+                return null;
+            }
+
+            if (rawCmd == null) rawCmd = string.Empty;
+            if (normCmd == null) normCmd = string.Empty;
+            if (normWin == null) normWin = string.Empty;
+            string cmdDigits = HasAnyDigit(rawCmd) ? ExtractDigitsOnly(rawCmd) : string.Empty;
+            string trimmedRawCmd = rawCmd.Length > 0 ? rawCmd.Trim() : string.Empty;
+
+            bool wantsBackup = ContainsBackupRequestCue(rawCmd.Length > 0 ? rawCmd : normCmd);
+            bool wantsWork = ContainsWorkAccountCue(normCmd);
+            bool explicitTgCmd = ContainsTelegramAccountCue(normCmd);
+            string rawCmdLow = rawCmd.Length > 0 ? rawCmd.ToLowerInvariant().Replace('ё', 'е') : normCmd;
+            bool mentionsOtherSvcInCmd = !explicitTgCmd && ContainsNonTelegramServiceCue(rawCmdLow);
+            // COMBAT-R4-03: Treat active Telegram window as Telegram intent whenever command doesn't explicitly request another service
+            bool wantsTelegram = explicitTgCmd ||
+                                 (!mentionsOtherSvcInCmd && normWin.IndexOf("telegram", StringComparison.Ordinal) >= 0);
+            bool explicitPrimaryCue = ContainsPrimaryAccountCue(rawCmd.Length > 0 ? rawCmd : normCmd);
+            bool wantsPrimary = explicitPrimaryCue ||
+                                (!wantsWork && !wantsTelegram && !wantsBackup);
+
+            KbAccountEntry best = null;
+            double bestScore = double.MinValue;
+            string bestReason = "no_eligible_account";
+            int excludedCount = 0;
+
+            for (int i = 0; i < doc.Accounts.Count; i++)
+            {
+                KbAccountEntry acc = doc.Accounts[i];
+                if (acc == null) continue;
+
+                string role = string.IsNullOrEmpty(acc.AccountRole) ? KbAccountEntry.RoleSecondary : acc.AccountRole;
+                if (role != KbAccountEntry.RolePrimary &&
+                    role != KbAccountEntry.RoleWork &&
+                    role != KbAccountEntry.RoleTelegram &&
+                    role != KbAccountEntry.RoleSecondary &&
+                    role != KbAccountEntry.RoleBackupDoNotUse)
+                {
+                    role = NormalizeAccountRole(role);
+                }
+                bool isExcluded = acc.DoNotUseByDefault || role == KbAccountEntry.RoleBackupDoNotUse;
+                bool explicitBackup = false;
+
+                if (isExcluded)
+                {
+                    explicitBackup = IsBackupExplicitlyRequested(rawCmd, acc);
+                    if (!explicitBackup)
+                    {
+                        excludedCount++;
+                        continue;
+                    }
+                }
+
+                double score = 0.0;
+                string reason = "highest_priority";
+                bool directHit = false;
+
+                // 1. Direct identity matches
+                if (!string.IsNullOrEmpty(acc.Id) && normCmd.Length > 0 &&
+                    (string.Equals(trimmedRawCmd, acc.Id, StringComparison.OrdinalIgnoreCase) ||
+                     ContainsWholeOrPrefixPhrase(normCmd, NormalizeLookupKey(acc.Id))))
+                {
+                    score += 320.0;
+                    reason = "exact_id";
+                    directHit = true;
+                }
+
+                if (!string.IsNullOrEmpty(acc.Login) && rawCmd.Length > 0 &&
+                    rawCmd.IndexOf(acc.Login, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    score += 300.0;
+                    if (!directHit) reason = "exact_login";
+                    directHit = true;
+                }
+
+                if (!string.IsNullOrEmpty(acc.PhoneNumber) && cmdDigits.Length >= 10)
+                {
+                    string accDigits = ExtractDigitsOnly(acc.PhoneNumber);
+                    if (accDigits.Length >= 10 &&
+                        cmdDigits.IndexOf(accDigits.Substring(accDigits.Length - 10), StringComparison.Ordinal) >= 0)
+                    {
+                        score += 270.0;
+                        if (!directHit) reason = "exact_phone";
+                        directHit = true;
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(acc.Alias) && normCmd.Length >= 2)
+                {
+                    string normAlias = NormalizeLookupKey(acc.Alias);
+                    if (normAlias.Length >= 3 &&
+                        (string.Equals(normCmd, normAlias, StringComparison.Ordinal) ||
+                         ContainsWholeOrPrefixPhrase(normCmd, normAlias)))
+                    {
+                        score += 220.0;
+                        if (!directHit) reason = "exact_alias";
+                        directHit = true;
+                    }
+                }
+
+                // 2. Explicit backup boost
+                if (isExcluded && explicitBackup)
+                {
+                    score += 140.0;
+                    if (!directHit) reason = "explicit_backup";
+                }
+
+                // 3. Role intent alignment (COMBAT-R4-01: prefer RoleTelegram / main-tagged Telegram over RoleWork when wantsTelegram && !wantsWork)
+                int effPrioForRole = acc.Priority > 0 ? acc.Priority : DefaultPriorityForRole(role);
+                if (wantsWork && role == KbAccountEntry.RoleWork)
+                {
+                    score += 130.0;
+                    if (wantsTelegram && AccountHasService(acc, "telegram"))
+                    {
+                        score += 40.0;
+                    }
+                    if (!directHit) reason = "role_work";
+                }
+                else if (wantsTelegram && (role == KbAccountEntry.RoleTelegram || AccountHasService(acc, "telegram")))
+                {
+                    score += 130.0;
+                    if (!wantsWork)
+                    {
+                        if (role == KbAccountEntry.RoleTelegram)
+                        {
+                            score += 25.0;
+                        }
+                        if (explicitPrimaryCue &&
+                            (effPrioForRole >= 75 || ContainsPrimaryAccountCue(acc.Alias)))
+                        {
+                            score += 30.0;
+                        }
+                    }
+                    if (!directHit) reason = "role_telegram";
+                }
+                else if (wantsPrimary && role == KbAccountEntry.RolePrimary)
+                {
+                    score += 125.0;
+                    if (!directHit) reason = "role_primary";
+                }
+
+                // 4. Service & email-domain match in command or active window (zero HashSet allocs)
+                bool matchedSvcCmd = false;
+                bool matchedSvcWin = false;
+                if (acc.Services != null)
+                {
+                    for (int s = 0; s < acc.Services.Count; s++)
+                    {
+                        string svcNorm = NormalizeLookupKey(acc.Services[s]);
+                        if (svcNorm.Length < 2) continue;
+                        string svcMapped = HasAnyCyrillic(svcNorm)
+                            ? ApplyRuEnAppSynonyms(NormalizeAliasWithInflections(svcNorm))
+                            : svcNorm;
+
+                        if (ListContainsOrdinal(cmdTokens, svcNorm) ||
+                            (svcMapped != svcNorm && ListContainsOrdinal(cmdTokens, svcMapped)) ||
+                            (normCmd.Length >= 2 && ContainsWholeOrPrefixPhrase(normCmd, svcNorm)))
+                        {
+                            matchedSvcCmd = true;
+                        }
+                        if (ListContainsOrdinal(winTokens, svcNorm) ||
+                            (svcMapped != svcNorm && ListContainsOrdinal(winTokens, svcMapped)) ||
+                            (normWin.Length >= 2 && normWin.IndexOf(svcNorm, StringComparison.Ordinal) >= 0))
+                        {
+                            matchedSvcWin = true;
+                        }
+                    }
+                }
+
+                if (!matchedSvcCmd && !matchedSvcWin && !string.IsNullOrEmpty(acc.Login))
+                {
+                    int atIdx = acc.Login.IndexOf('@');
+                    if (atIdx > 0 && atIdx + 2 < acc.Login.Length)
+                    {
+                        string dom = acc.Login.Substring(atIdx + 1).ToLowerInvariant();
+                        int dotIdx = dom.IndexOf('.');
+                        string domRoot = dotIdx > 1 ? dom.Substring(0, dotIdx) : dom;
+                        if (domRoot.Length >= 3)
+                        {
+                            if (ListContainsOrdinal(cmdTokens, domRoot)) matchedSvcCmd = true;
+                            if (ListContainsOrdinal(winTokens, domRoot)) matchedSvcWin = true;
+                        }
+                    }
+                }
+
+                if (matchedSvcCmd)
+                {
+                    score += 85.0;
+                    if (!directHit && reason == "highest_priority") reason = "service_match";
+                }
+                if (matchedSvcWin)
+                {
+                    score += 45.0;
+                    if (!directHit && reason == "highest_priority") reason = "window_service_match";
+                }
+
+                // 5. Priority baseline + primary preference tie-breaker + vault readiness
+                int effPrio = acc.Priority > 0 ? acc.Priority : DefaultPriorityForRole(role);
+                score += effPrio * 0.5;
+                if (role == KbAccountEntry.RolePrimary && !wantsWork && !wantsTelegram && !wantsBackup)
+                {
+                    score += 20.0;
+                    if (!directHit && reason == "highest_priority") reason = "role_primary";
+                }
+                if (acc.HasPassword)
+                {
+                    score += 4.0;
+                }
+
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    best = acc;
+                    bestReason = reason;
+                }
+            }
+
+            if (best == null)
+            {
+                resolutionReason = excludedCount > 0 ? "backup_account_excluded" : "no_eligible_account";
+                return null;
+            }
+
+            resolutionReason = bestReason;
+            return best;
+        }
+
+        private static bool ListContainsOrdinal(List<string> list, string target)
+        {
+            if (list == null || string.IsNullOrEmpty(target)) return false;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (string.Equals(list[i], target, StringComparison.Ordinal)) return true;
+            }
+            return false;
+        }
+
+        private static bool HasAnyCyrillic(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c >= '\u0400' && c <= '\u04FF') return true;
+            }
+            return false;
         }
 
         public static bool DeleteAccount(string accountId, out string error)
@@ -1208,6 +1829,11 @@ namespace DeskDiveTray
                     }
 
                     KbAccountEntry matched = ResolveAccountEntry(doc.Accounts, rawQuery, normQuery);
+                    if (matched == null && IsPrimaryOnlyQuery(normQuery))
+                    {
+                        string unusedReason;
+                        matched = ResolveAccountForIntentLocked(doc, rawQuery, string.Empty, out unusedReason);
+                    }
                     if (matched == null)
                     {
                         error = "account_not_found";
@@ -1349,7 +1975,7 @@ namespace DeskDiveTray
             {
                 lock (VaultLock)
                 {
-                    PersonalKbDocument doc = LoadDocumentInternalLocked().Clone();
+                    PersonalKbDocument doc = NormalizeDocument(LoadDocumentInternalLocked().Clone());
                     if (doc.Accounts != null)
                     {
                         for (int i = 0; i < doc.Accounts.Count; i++)
@@ -1766,6 +2392,18 @@ namespace DeskDiveTray
                 bool boostPlugins = ContainsAnyCue(normUtt, PluginIntentCues);
                 bool boostApps = ContainsAnyCue(normUtt, AppIntentCues);
 
+                // Pre-warm account-intent JIT on first KB context call (e.g. cold warmup) so first auth-intent lookup stays <1ms
+                if (!_accountMatchJitWarmed && doc.Accounts != null && doc.Accounts.Count > 0)
+                {
+                    _accountMatchJitWarmed = true;
+                    string warmReason;
+                    KbAccountEntry warmAcc = ResolveAccountForIntentPreTokenized(doc, utterance, normUtt, uttTokens, normWin, winTokens, out warmReason);
+                    if (warmAcc != null)
+                    {
+                        FormatAccountMatchLine(warmAcc, warmReason);
+                    }
+                }
+
                 var scored = new List<ScoredDoc>(index.Docs.Count);
                 int totalDocs = index.Docs.Count;
                 double avgDl = index.AvgDocLen > 0.0 ? index.AvgDocLen : 8.0;
@@ -1820,6 +2458,23 @@ namespace DeskDiveTray
                     if (boostAccounts && item.Category == "account")
                     {
                         score += (score > 0.0 ? 2.4 : 1.0);
+                        if (item.SourceIndex >= 0 && item.SourceIndex < doc.Accounts.Count)
+                        {
+                            KbAccountEntry accObj = doc.Accounts[item.SourceIndex];
+                            if (accObj != null)
+                            {
+                                string accRole = accObj.AccountRole ?? KbAccountEntry.RoleSecondary;
+                                bool isAccBackup = accObj.DoNotUseByDefault || accRole == KbAccountEntry.RoleBackupDoNotUse;
+                                if (accRole == KbAccountEntry.RolePrimary && !isAccBackup)
+                                {
+                                    score += 2.2;
+                                }
+                                else if (isAccBackup && !IsBackupExplicitlyRequested(utterance, accObj))
+                                {
+                                    score -= 2.5;
+                                }
+                            }
+                        }
                     }
                     else if (boostContacts && item.Category == "contact")
                     {
@@ -1914,6 +2569,19 @@ namespace DeskDiveTray
                             AppendLineCompact(body, accRule);
                             addedAccountHint = true;
                         }
+                        if (boostAccounts)
+                        {
+                            string matchReason;
+                            KbAccountEntry matchedAcc = ResolveAccountForIntentPreTokenized(doc, utterance, normUtt, uttTokens, normWin, winTokens, out matchReason);
+                            if (matchedAcc != null)
+                            {
+                                string matchLine = FormatAccountMatchLine(matchedAcc, matchReason);
+                                if (CanAppendLine(body, matchLine, bodyBudget))
+                                {
+                                    AppendLineCompact(body, matchLine);
+                                }
+                            }
+                        }
                     }
 
                     if (!CanAppendLine(body, d.RenderLine, bodyBudget))
@@ -1935,7 +2603,8 @@ namespace DeskDiveTray
                 return string.Empty;
             }
 
-            // Defense-in-depth (R5): eagerly hydrate DPAPI vault on cold start (stat-cached) so stored secrets are ALWAYS scrubbed
+            // Defense-in-depth (R5 / SEC-V17-R1-01): eagerly hydrate DPAPI vault on cold start (stat-cached)
+            // so stored secrets and any unintercepted token/API-key patterns are ALWAYS scrubbed before LLM injection.
             string rawBody = body.ToString();
             lock (VaultLock)
             {
@@ -1945,6 +2614,7 @@ namespace DeskDiveTray
                     rawBody = ScrubKnownVaultSecretsFromText(rawBody, creds);
                 }
             }
+            rawBody = SecurityPolicy.ScrubSecretsPreserveNewlines(rawBody);
 
             string wrapped = SecurityPolicy.WrapUntrustedData("PERSONAL_KB", rawBody, safeNonce, bodyBudget);
             if (wrapped.Length > effectiveMax)
@@ -2000,7 +2670,15 @@ namespace DeskDiveTray
                 return token;
             };
 
-            string working = rawPrompt;
+            string working = NormalizeSpokenDictationForKb(rawPrompt);
+
+            // SEC-R2-03 / SEC-R6-02: Neutralize pre-existing user-supplied VAULT_SECRET_REF_ spoof tokens BEFORE passes 1-4
+            // (bare prefix/suffix-glued tokens like "[VAULT_SECRET_REF_1]AlphaTail" or "LeakPrefix[VAULT_SECRET_REF_1]" become "[redacted_ref]",
+            // while keyword-preceded "пароль [VAULT_SECRET_REF_1]Leak99" strips only the spoofed ref so Leak99 is vaulted cleanly).
+            if (working.IndexOf("VAULT_SECRET_REF_", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                working = NeutralizeUserSuppliedVaultRefsBeforeIntercept(working);
+            }
 
             // 1. Quoted passwords after RU/EN keywords + optional prep target + optional filler
             try
@@ -2089,7 +2767,12 @@ namespace DeskDiveTray
                     {
                         return m.Value;
                     }
-                    // If Pass 1 / Pass 2a already placed [VAULT_SECRET_REF_N] immediately after this colon-terminated filler/label, do NOT re-capture it
+                    if (IsPrecededByBackRefModifier(working, m.Index))
+                    {
+                        return m.Value;
+                    }
+                    // If Pass 1 / Pass 2a already placed [VAULT_SECRET_REF_N] immediately after this colon-terminated filler/label
+                    // or multi-word parenthesized descriptor "(foo bar): [VAULT_SECRET_REF_N]", do NOT re-capture it.
                     if (core.EndsWith(":", StringComparison.Ordinal))
                     {
                         int nextIdx = m.Index + m.Length;
@@ -2098,6 +2781,20 @@ namespace DeskDiveTray
                             string.Compare(working, nextIdx, VaultSecretRefPrefix, 0, VaultSecretRefPrefix.Length, StringComparison.Ordinal) == 0)
                         {
                             return m.Value;
+                        }
+                    }
+                    if (rawToken.Length > 1 && rawToken[0] == '(' && rawToken.IndexOf(')') < 0)
+                    {
+                        int closeParen = working.IndexOf(')', m.Index + m.Length);
+                        if (closeParen > 0 && closeParen - (m.Index + m.Length) <= 128)
+                        {
+                            int afterClose = closeParen + 1;
+                            while (afterClose < working.Length && (working[afterClose] == ':' || working[afterClose] == '=' || char.IsWhiteSpace(working[afterClose]))) afterClose++;
+                            if (afterClose < working.Length &&
+                                string.Compare(working, afterClose, VaultSecretRefPrefix, 0, VaultSecretRefPrefix.Length, StringComparison.Ordinal) == 0)
+                            {
+                                return m.Value;
+                            }
                         }
                     }
 
@@ -2173,6 +2870,149 @@ namespace DeskDiveTray
                 try { TrayLogger.Log("PERSONAL_KB_PRE_INTERCEPT_TIMEOUT pass=prep_clause"); } catch { }
             }
 
+            // 2d-q (SEC-V17-R1-01). Quoted tokens / API keys / secrets (runs AFTER password passes so passwords starting with Secret.../Token... are captured first)
+            try
+            {
+                working = QuotedTokenSecretRegex.Replace(working, delegate(Match m)
+                {
+                    string prefix = m.Groups[1].Value;
+                    string secret = m.Groups[2].Success ? m.Groups[2].Value :
+                                    (m.Groups[3].Success ? m.Groups[3].Value : m.Groups[4].Value);
+                    if (string.IsNullOrWhiteSpace(secret) || IsAlreadyVaultRef(secret))
+                    {
+                        return m.Value;
+                    }
+                    string trimmedSecret = secret.Trim();
+                    if (trimmedSecret.Length < 2 || LooksLikeUrlOrPathOrEmail(trimmedSecret))
+                    {
+                        return m.Value;
+                    }
+                    if (NonSecretStopWords.Contains(trimmedSecret) && !HasDigitOrSymbol(trimmedSecret))
+                    {
+                        return m.Value;
+                    }
+                    string refToken = registerSecret(trimmedSecret);
+                    return prefix + refToken;
+                });
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                hadTimeout = true;
+                try { TrayLogger.Log("PERSONAL_KB_PRE_INTERCEPT_TIMEOUT pass=quoted_token_secret"); } catch { }
+            }
+
+            // 2d (SEC-V17-R1-01). Explicit-delimiter token / secret / API-key interception (:, =, -, – , —)
+            try
+            {
+                working = TokenSecretExplicitDelimRegex.Replace(working, delegate(Match m)
+                {
+                    string prefix = m.Groups[1].Value;
+                    string rawToken = m.Groups[2].Value;
+                    if (string.IsNullOrEmpty(rawToken) || IsAlreadyVaultRef(rawToken))
+                    {
+                        return m.Value;
+                    }
+
+                    string leadingWrap;
+                    string core;
+                    string trailing;
+                    SplitProsePunctuationAndOuterParens(rawToken, m.Index + m.Length, working, out leadingWrap, out core, out trailing);
+                    if (core.Length < 3 || IsAlreadyVaultRef(core) || LooksLikeUrlOrPathOrEmail(core))
+                    {
+                        return m.Value;
+                    }
+                    if (NonSecretStopWords.Contains(core) && !HasDigitOrSymbol(core))
+                    {
+                        return m.Value;
+                    }
+
+                    string refToken = registerSecret(core);
+                    return prefix + leadingWrap + refToken + trailing;
+                });
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                hadTimeout = true;
+                try { TrayLogger.Log("PERSONAL_KB_PRE_INTERCEPT_TIMEOUT pass=token_secret_explicit_delim"); } catch { }
+            }
+
+            // 2e (SEC-V17-R1-01). Whitespace-delimited token / secret / API-key interception (strong secret shape to avoid prose FPs)
+            try
+            {
+                working = TokenSecretWhitespaceRegex.Replace(working, delegate(Match m)
+                {
+                    string prefix = m.Groups[1].Value;
+                    string keyword = m.Groups[2].Value;
+                    string rawToken = m.Groups[3].Value;
+                    if (string.IsNullOrEmpty(rawToken) || IsAlreadyVaultRef(rawToken))
+                    {
+                        return m.Value;
+                    }
+
+                    string leadingWrap;
+                    string core;
+                    string trailing;
+                    SplitProsePunctuationAndOuterParens(rawToken, m.Index + m.Length, working, out leadingWrap, out core, out trailing);
+                    if (core.Length < 3 || IsAlreadyVaultRef(core) || LooksLikeUrlOrPathOrEmail(core))
+                    {
+                        return m.Value;
+                    }
+                    string coreNoColon = core.TrimEnd(':');
+                    if (NonSecretStopWords.Contains(core) || NonSecretStopWords.Contains(coreNoColon))
+                    {
+                        return m.Value;
+                    }
+                    if (core.EndsWith(":", StringComparison.Ordinal))
+                    {
+                        int nextIdx = m.Index + m.Length;
+                        while (nextIdx < working.Length && char.IsWhiteSpace(working[nextIdx])) nextIdx++;
+                        if (nextIdx < working.Length &&
+                            string.Compare(working, nextIdx, VaultSecretRefPrefix, 0, VaultSecretRefPrefix.Length, StringComparison.Ordinal) == 0)
+                        {
+                            return m.Value;
+                        }
+                    }
+
+                    bool isCompoundKey =
+                        keyword.IndexOf('_') >= 0 ||
+                        keyword.IndexOf('-') >= 0 ||
+                        keyword.IndexOf(' ') >= 0 ||
+                        keyword.IndexOf("key", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        keyword.Length >= 9;
+
+                    bool strongSymbolOrDigit = HasDigitOrSymbol(core) && !IsPureAlphabeticHyphenatedWord(core);
+                    bool strongMixedCase = HasMixedAsciiCase(core) &&
+                                           !PlainServiceWords.Contains(core) &&
+                                           !IsSimpleAsciiTitleCase(core);
+
+                    if (!strongSymbolOrDigit && !strongMixedCase)
+                    {
+                        bool allowLongCompoundAscii = isCompoundKey &&
+                            core.Length >= 8 &&
+                            IsAllAsciiLetters(core) &&
+                            !PlainServiceWords.Contains(core) &&
+                            !BenignTargetOrVerbWords.Contains(core);
+                        if (!allowLongCompoundAscii)
+                        {
+                            return m.Value;
+                        }
+                    }
+
+                    if (BenignTargetOrVerbWords.Contains(core) && !strongSymbolOrDigit && !strongMixedCase)
+                    {
+                        return m.Value;
+                    }
+
+                    string refToken = registerSecret(core);
+                    return prefix + leadingWrap + refToken + trailing;
+                });
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                hadTimeout = true;
+                try { TrayLogger.Log("PERSONAL_KB_PRE_INTERCEPT_TIMEOUT pass=token_secret_whitespace"); } catch { }
+            }
+
             // 3. Email + (/ | :) + password token
             try
             {
@@ -2240,7 +3080,7 @@ namespace DeskDiveTray
                     string core;
                     string trailing;
                     SplitProsePunctuationAndOuterParens(rawToken, m.Index + m.Length, working, out leadingWrap, out core, out trailing);
-                    if (core.Length < 4 || !HasAnyDigit(core))
+                    if (core.Length < 4 || IsAlreadyVaultRef(core) || !HasAnyDigit(core))
                     {
                         return m.Value;
                     }
@@ -2253,6 +3093,20 @@ namespace DeskDiveTray
             {
                 hadTimeout = true;
                 try { TrayLogger.Log("PERSONAL_KB_PRE_INTERCEPT_TIMEOUT pass=explicit_pin"); } catch { }
+            }
+
+            // 4.5 (v17). Spoken same-password back-references ("пароль такой же", "тот же пароль", "пароль как у основного", "same password")
+            if (refsDict.Count > 0)
+            {
+                try
+                {
+                    working = ResolveSamePasswordBackRefsInText(working, refsDict);
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    hadTimeout = true;
+                    try { TrayLogger.Log("PERSONAL_KB_PRE_INTERCEPT_TIMEOUT pass=same_password_backref"); } catch { }
+                }
             }
 
             // 5. Final sweep: ensure any repeated occurrence of an already-extracted secret is also replaced
@@ -2275,7 +3129,138 @@ namespace DeskDiveTray
                 }
             }
 
+            // 6 (SEC-V17-R1-01). Final defense-in-depth scrub via SecurityPolicy while preserving legitimate local vault refs
+            bool scrubTimeout;
+            working = ScrubSanitizedPromptPreservingVaultRefs(working, refsDict, out scrubTimeout);
+            if (scrubTimeout)
+            {
+                hadTimeout = true;
+                try { TrayLogger.Log("PERSONAL_KB_PRE_INTERCEPT_TIMEOUT pass=defense_in_depth_scrub"); } catch { }
+            }
+
             return working;
+        }
+
+        private static string ScrubSanitizedPromptPreservingVaultRefs(
+            string sanitized,
+            Dictionary<string, string> extractedRefs,
+            out bool hadScrubTimeout)
+        {
+            hadScrubTimeout = false;
+            if (string.IsNullOrEmpty(sanitized))
+            {
+                return string.Empty;
+            }
+
+            var spans = new List<KeyValuePair<int, int>>();
+
+            // 1. Preserve valid extracted [VAULT_SECRET_REF_N] placeholder spans
+            if (extractedRefs != null && extractedRefs.Count > 0)
+            {
+                foreach (KeyValuePair<string, string> kv in extractedRefs)
+                {
+                    string refTok = kv.Key;
+                    if (string.IsNullOrEmpty(refTok)) continue;
+                    int scan = 0;
+                    while (scan < sanitized.Length)
+                    {
+                        int idx = sanitized.IndexOf(refTok, scan, StringComparison.Ordinal);
+                        if (idx < 0) break;
+                        spans.Add(new KeyValuePair<int, int>(idx, refTok.Length));
+                        scan = idx + refTok.Length;
+                    }
+                }
+            }
+
+            // 2. COMBAT-R2-01: Preserve legitimate phone spans alongside [VAULT_SECRET_REF_N] tokens
+            // so SecurityPolicy.ScrubSecretsPreserveNewlines never corrupts phone numbers before ", пароль".
+            try
+            {
+                MatchCollection phoneMatches = PhoneExtractRegex.Matches(sanitized);
+                for (int i = 0; i < phoneMatches.Count; i++)
+                {
+                    Match pm = phoneMatches[i];
+                    if (pm.Success && pm.Length >= 10 && !IsPrecededByPasswordNotPhoneKeyword(sanitized, pm.Index))
+                    {
+                        spans.Add(new KeyValuePair<int, int>(pm.Index, pm.Length));
+                    }
+                }
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                hadScrubTimeout = true;
+                return "[redacted_timeout]";
+            }
+
+            // 3. COMBAT-R5-01: Preserve legitimate @handle spans (e.g. "@r5_tg_main пароль [VAULT_SECRET_REF_1]")
+            // so downstream regex scrubbing never mis-redacts digit-bearing handles before "пароль".
+            try
+            {
+                MatchCollection handleMatches = HandleExtractRegex.Matches(sanitized);
+                for (int i = 0; i < handleMatches.Count; i++)
+                {
+                    Match hm = handleMatches[i];
+                    if (hm.Success && hm.Length >= 4 && !IsPrecededByPasswordNotPhoneKeyword(sanitized, hm.Index))
+                    {
+                        spans.Add(new KeyValuePair<int, int>(hm.Index, hm.Length));
+                    }
+                }
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                hadScrubTimeout = true;
+                return "[redacted_timeout]";
+            }
+
+            if (spans.Count == 0)
+            {
+                string fullScrubbed = SecurityPolicy.ScrubSecretsPreserveNewlines(sanitized);
+                if (string.Equals(fullScrubbed, "[redacted_timeout]", StringComparison.Ordinal))
+                {
+                    hadScrubTimeout = true;
+                }
+                return fullScrubbed;
+            }
+
+            spans.Sort(delegate(KeyValuePair<int, int> a, KeyValuePair<int, int> b)
+            {
+                int cmp = a.Key.CompareTo(b.Key);
+                return cmp != 0 ? cmp : b.Value.CompareTo(a.Value);
+            });
+
+            var sb = new StringBuilder(sanitized.Length + 16);
+            int cursor = 0;
+            for (int i = 0; i < spans.Count; i++)
+            {
+                int start = spans[i].Key;
+                int len = spans[i].Value;
+                if (start < cursor) continue;
+                if (start > cursor)
+                {
+                    string chunk = sanitized.Substring(cursor, start - cursor);
+                    string scrubbedChunk = SecurityPolicy.ScrubSecretsPreserveNewlines(chunk);
+                    if (string.Equals(scrubbedChunk, "[redacted_timeout]", StringComparison.Ordinal))
+                    {
+                        hadScrubTimeout = true;
+                        return "[redacted_timeout]";
+                    }
+                    sb.Append(scrubbedChunk);
+                }
+                sb.Append(sanitized, start, len);
+                cursor = start + len;
+            }
+            if (cursor < sanitized.Length)
+            {
+                string tail = sanitized.Substring(cursor);
+                string scrubbedTail = SecurityPolicy.ScrubSecretsPreserveNewlines(tail);
+                if (string.Equals(scrubbedTail, "[redacted_timeout]", StringComparison.Ordinal))
+                {
+                    hadScrubTimeout = true;
+                    return "[redacted_timeout]";
+                }
+                sb.Append(scrubbedTail);
+            }
+            return sb.ToString();
         }
 
         // =========================================================================
@@ -2360,6 +3345,72 @@ namespace DeskDiveTray
                     return result;
                 }
 
+                // v17: Merge deterministic local dictation extraction into LLM payload so zero spoken emails, phones,
+                // Telegram counts, primary/backup roles, or vaulted password bindings are ever dropped.
+                ParsedCompilePayload localSupplement = ExtractPayloadLocallyFromSanitized(sanitizedPrompt, extractedRefs);
+                MergeLocalSupplementIntoPayload(payload, localSupplement);
+
+                return CommitCompiledPayloadAtomic(payload, extractedRefs, sanitizedPrompt, result);
+            }
+            catch (Exception ex)
+            {
+                result.Ok = false;
+                result.ErrorDetail = SecurityPolicy.ScrubSecretsForLog(ex.Message);
+                result.SummaryRu = "Ошибка компиляции базы: " + TruncateInline(result.ErrorDetail, 90);
+                return result;
+            }
+            finally
+            {
+                ClearSecretDictionary(extractedRefs);
+            }
+        }
+
+        public static KbCompileResult CompileFromDictationLocalOnly(string rawPrompt)
+        {
+            var result = new KbCompileResult();
+            result.UsedModel = "local-deterministic";
+
+            if (string.IsNullOrWhiteSpace(rawPrompt))
+            {
+                result.ErrorDetail = "empty_prompt";
+                result.SummaryRu = "Введите или надиктуйте описание, чтобы собрать базу знаний.";
+                return result;
+            }
+
+            Dictionary<string, string> extractedRefs;
+            bool interceptTimeout;
+            string sanitizedPrompt = PreInterceptPasswordsLocallyStrict(rawPrompt, out extractedRefs, out interceptTimeout);
+            if (interceptTimeout)
+            {
+                result.ErrorDetail = "password_pre_intercept_timeout_aborted";
+                result.SummaryRu = "Сборка остановлена для защиты паролей (таймаут локальной очистки). Повторите попытку.";
+                return result;
+            }
+
+            try
+            {
+                ParsedCompilePayload payload = ExtractPayloadLocallyFromSanitized(sanitizedPrompt, extractedRefs);
+                return CommitCompiledPayloadAtomic(payload, extractedRefs, sanitizedPrompt, result);
+            }
+            catch (Exception ex)
+            {
+                result.Ok = false;
+                result.ErrorDetail = SecurityPolicy.ScrubSecretsForLog(ex.Message);
+                result.SummaryRu = "Ошибка локального разбора диктовки: " + TruncateInline(result.ErrorDetail, 90);
+                return result;
+            }
+            finally
+            {
+                ClearSecretDictionary(extractedRefs);
+            }
+        }
+
+        private static KbCompileResult CommitCompiledPayloadAtomic(
+            ParsedCompilePayload payload,
+            Dictionary<string, string> extractedRefs,
+            string sanitizedPrompt,
+            KbCompileResult result)
+        {
                 lock (KbLock)
                 {
                     lock (VaultLock)
@@ -2442,6 +3493,44 @@ namespace DeskDiveTray
                             }
                         }
 
+                        // Scrub any known vault secrets from all KB text fields before persisting JSON
+                        if (creds != null && creds.Count > 0)
+                        {
+                            if (doc.Profile != null && !string.IsNullOrEmpty(doc.Profile.Notes))
+                            {
+                                doc.Profile.Notes = ScrubKnownVaultSecretsFromText(doc.Profile.Notes, creds);
+                            }
+                            for (int i = 0; i < doc.Apps.Count; i++)
+                            {
+                                KbAppEntry ap = doc.Apps[i];
+                                if (ap != null && !string.IsNullOrEmpty(ap.Notes)) ap.Notes = ScrubKnownVaultSecretsFromText(ap.Notes, creds);
+                            }
+                            for (int i = 0; i < doc.Plugins.Count; i++)
+                            {
+                                KbPluginScriptEntry pl = doc.Plugins[i];
+                                if (pl != null && !string.IsNullOrEmpty(pl.Purpose)) pl.Purpose = ScrubKnownVaultSecretsFromText(pl.Purpose, creds);
+                            }
+                            for (int i = 0; i < doc.Contacts.Count; i++)
+                            {
+                                KbContactEntry ct = doc.Contacts[i];
+                                if (ct != null && !string.IsNullOrEmpty(ct.Notes)) ct.Notes = ScrubKnownVaultSecretsFromText(ct.Notes, creds);
+                            }
+                            for (int i = 0; i < doc.Accounts.Count; i++)
+                            {
+                                KbAccountEntry a = doc.Accounts[i];
+                                if (a == null) continue;
+                                if (!string.IsNullOrEmpty(a.Notes)) a.Notes = ScrubKnownVaultSecretsFromText(a.Notes, creds);
+                                if (!string.IsNullOrEmpty(a.Alias)) a.Alias = ScrubKnownVaultSecretsFromText(a.Alias, creds);
+                            }
+                            for (int i = 0; i < doc.Facts.Count; i++)
+                            {
+                                KbFactEntry f = doc.Facts[i];
+                                if (f == null) continue;
+                                if (!string.IsNullOrEmpty(f.Value)) f.Value = ScrubKnownVaultSecretsFromText(f.Value, creds);
+                                if (!string.IsNullOrEmpty(f.Key)) f.Key = ScrubKnownVaultSecretsFromText(f.Key, creds);
+                            }
+                        }
+
                         // Sync HasPassword flags from vault across ALL accounts
                         ReconcileAccountHasPasswordFlags(doc.Accounts, creds);
 
@@ -2482,18 +3571,6 @@ namespace DeskDiveTray
                         return result;
                     }
                 }
-            }
-            catch (Exception ex)
-            {
-                result.Ok = false;
-                result.ErrorDetail = SecurityPolicy.ScrubSecretsForLog(ex.Message);
-                result.SummaryRu = "Ошибка компиляции базы: " + TruncateInline(result.ErrorDetail, 90);
-                return result;
-            }
-            finally
-            {
-                ClearSecretDictionary(extractedRefs);
-            }
         }
 
         // =========================================================================
@@ -3418,13 +4495,20 @@ namespace DeskDiveTray
                 {
                     KbAccountEntry acc = doc.Accounts[i];
                     if (acc == null) continue;
-                    var m = new Dictionary<string, object>(6, StringComparer.Ordinal);
+                    string role = NormalizeAccountRole(acc.AccountRole);
+                    bool doNotUse = acc.DoNotUseByDefault || role == KbAccountEntry.RoleBackupDoNotUse;
+                    int prio = acc.Priority > 0 ? acc.Priority : DefaultPriorityForRole(role);
+                    var m = new Dictionary<string, object>(10, StringComparer.Ordinal);
                     m["id"] = acc.Id ?? string.Empty;
                     m["alias"] = acc.Alias ?? string.Empty;
                     m["services"] = CloneStringList(acc.Services);
                     m["login"] = acc.Login ?? string.Empty;
                     m["notes"] = acc.Notes ?? string.Empty;
                     m["hasPassword"] = acc.HasPassword;
+                    m["accountRole"] = role;
+                    m["priority"] = prio;
+                    m["doNotUseByDefault"] = doNotUse;
+                    m["phoneNumber"] = acc.PhoneNumber ?? string.Empty;
                     accountsArr.Add(m);
                 }
             }
@@ -3674,6 +4758,30 @@ namespace DeskDiveTray
             acc.Login = StripVaultRefTokens(ReadStringAny(d, new string[] { "login", "Login", "email", "username" }));
             acc.Notes = StripVaultRefTokens(ReadStringAny(d, new string[] { "notes", "Notes" }));
             acc.HasPassword = ReadBoolAny(d, new string[] { "hasPassword", "HasPassword", "has_password" }, false);
+
+            string rawRole = ReadStringAny(d, new string[] { "accountRole", "AccountRole", "account_role", "role", "Role" });
+            string normRole = NormalizeAccountRole(rawRole);
+            bool doNotUse = ReadBoolAny(
+                d,
+                new string[] { "doNotUseByDefault", "DoNotUseByDefault", "do_not_use_by_default" },
+                normRole == KbAccountEntry.RoleBackupDoNotUse);
+            if (doNotUse && normRole == KbAccountEntry.RoleSecondary)
+            {
+                normRole = KbAccountEntry.RoleBackupDoNotUse;
+            }
+            else if (normRole == KbAccountEntry.RoleBackupDoNotUse)
+            {
+                doNotUse = true;
+            }
+            acc.AccountRole = normRole;
+            acc.DoNotUseByDefault = doNotUse;
+            acc.Priority = ReadIntAny(d, new string[] { "priority", "Priority" }, DefaultPriorityForRole(normRole));
+            if (acc.Priority <= 0)
+            {
+                acc.Priority = DefaultPriorityForRole(normRole);
+            }
+            acc.PhoneNumber = NormalizePhoneNumberClean(
+                StripVaultRefTokens(ReadStringAny(d, new string[] { "phoneNumber", "PhoneNumber", "phone_number", "phone", "Phone" })));
             return acc;
         }
 
@@ -3696,7 +4804,7 @@ namespace DeskDiveTray
         private static string BuildCompilerSystemPrompt()
         {
             return
-                "You are a strict JSON compiler for a Windows desktop assistant's Personal Knowledge Base.\n" +
+                "You are a strict JSON compiler for a Windows desktop assistant's Personal Knowledge Base (Schema v2).\n" +
                 "Extract structured personal knowledge from the user's free-form Russian or English text.\n" +
                 "Return ONLY ONE valid JSON object (no markdown fences, no commentary) with this exact schema:\n" +
                 "{\n" +
@@ -3704,15 +4812,17 @@ namespace DeskDiveTray
                 "  \"apps\": [{\"name\":\"\",\"aliases\":[\"\"],\"kind\":\"app|clone|browser|harness|url\",\"targetPath\":\"\",\"windowTitleHint\":\"\",\"notes\":\"\"}],\n" +
                 "  \"plugins\": [{\"name\":\"\",\"aliases\":[\"\"],\"harnessOrTool\":\"\",\"howToOpen\":\"\",\"pathOrCommand\":\"\",\"purpose\":\"\"}],\n" +
                 "  \"contacts\": [{\"name\":\"\",\"aliases\":[\"\"],\"messenger\":\"\",\"accountHint\":\"\",\"handleOrChatName\":\"\",\"notes\":\"\"}],\n" +
-                "  \"accounts\": [{\"alias\":\"\",\"services\":[\"\"],\"login\":\"\",\"notes\":\"\",\"secretRef\":\"\"}],\n" +
+                "  \"accounts\": [{\"alias\":\"\",\"services\":[\"\"],\"login\":\"\",\"phoneNumber\":\"\",\"accountRole\":\"primary|work|telegram|secondary|backup_do_not_use\",\"priority\":50,\"doNotUseByDefault\":false,\"notes\":\"\",\"secretRef\":\"\"}],\n" +
                 "  \"facts\": [{\"category\":\"preference|workflow|hardware|project|general\",\"key\":\"\",\"value\":\"\",\"tags\":[\"\"]}]\n" +
                 "}\n" +
                 "RULES:\n" +
                 "1. Extract ONLY facts explicitly mentioned by the user. Do NOT invent paths, accounts, or contacts.\n" +
                 "2. Add helpful Russian and English aliases for apps/clones/plugins/contacts (e.g. \"Кодекс 2\" -> [\"кодекс 2\",\"codex 2\",\"клон кодекс 2\"]).\n" +
-                "3. If the input contains placeholders like [VAULT_SECRET_REF_1], put that EXACT placeholder string into the matching account's \"secretRef\" field and NEVER put it in notes or facts.\n" +
-                "4. Omit empty items; use empty arrays [] when a category has no items.\n" +
-                "5. Keep all text concise, accurate, and UTF-8 clean.";
+                "3. If the input contains placeholders like [VAULT_SECRET_REF_1], put that EXACT placeholder string into the matching account's \"secretRef\" field (multiple accounts may share the same ref when user says same password) and NEVER put it in notes or facts.\n" +
+                "4. Account roles: set accountRole=\"primary\" (priority=100) for main/default accounts; \"work\" (priority=80) for work/corp accounts; \"telegram\" (priority=70) for Telegram accounts (if user mentions N Telegram accounts, capture each and/or record total count); \"backup_do_not_use\" (priority=10, doNotUseByDefault=true) for backup/reserve/do-not-use accounts.\n" +
+                "5. Preserve phone numbers in \"phoneNumber\" (e.g. \"+7 999 123-45-67\").\n" +
+                "6. Omit empty items; use empty arrays [] when a category has no items.\n" +
+                "7. Keep all text concise, accurate, and UTF-8 clean.";
         }
 
         private static string ExtractJsonObjectFromResponse(string raw)
@@ -3861,9 +4971,10 @@ namespace DeskDiveTray
             }
 
             var usedRefs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var boundCountByRef = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             int vaultedCount = 0;
 
-            // Pass 1: Explicit secretRef returned by LLM
+            // Pass 1: Explicit secretRef returned by LLM or deterministic local extractor
             for (int i = 0; i < bindings.Count; i++)
             {
                 SecretBindingEntry b = bindings[i];
@@ -3876,6 +4987,8 @@ namespace DeskDiveTray
                     b.Account.HasPassword = true;
                     b.Bound = true;
                     usedRefs.Add(b.SecretRef);
+                    int curCount;
+                    boundCountByRef[b.SecretRef] = boundCountByRef.TryGetValue(b.SecretRef, out curCount) ? (curCount + 1) : 1;
                     vaultedCount++;
                 }
             }
@@ -3898,38 +5011,98 @@ namespace DeskDiveTray
                 return vaultedCount;
             }
 
-            // Pass 3: Proximity matching in sanitizedPrompt for any unbound refs
+            // Pass 3: Proximity matching ONLY for unbound ref occurrences in sanitizedPrompt
+            // (never over-binds passwords onto unrelated passwordless accounts like Telegram entries)
             if (!string.IsNullOrEmpty(sanitizedPrompt))
             {
+                var refOccurrences = new List<KeyValuePair<int, KeyValuePair<string, string>>>();
                 foreach (KeyValuePair<string, string> kv in extractedRefs)
                 {
-                    if (usedRefs.Contains(kv.Key) || string.IsNullOrEmpty(kv.Value)) continue;
+                    if (string.IsNullOrEmpty(kv.Value)) continue;
+                    var positionsForKey = new List<int>();
+                    int scanFrom = 0;
+                    while (scanFrom < sanitizedPrompt.Length)
+                    {
+                        int pos = sanitizedPrompt.IndexOf(kv.Key, scanFrom, StringComparison.OrdinalIgnoreCase);
+                        if (pos < 0) break;
+                        positionsForKey.Add(pos);
+                        scanFrom = pos + kv.Key.Length;
+                    }
 
-                    int refPos = sanitizedPrompt.IndexOf(kv.Key, StringComparison.OrdinalIgnoreCase);
-                    if (refPos < 0) continue;
+                    int alreadyBound = 0;
+                    boundCountByRef.TryGetValue(kv.Key, out alreadyBound);
+                    if (alreadyBound >= positionsForKey.Count)
+                    {
+                        continue;
+                    }
 
-                    SecretBindingEntry bestBinding = null;
-                    int bestDistance = int.MaxValue;
+                    for (int p = 0; p < positionsForKey.Count; p++)
+                    {
+                        refOccurrences.Add(new KeyValuePair<int, KeyValuePair<string, string>>(positionsForKey[p], kv));
+                    }
+                }
+                refOccurrences.Sort(delegate(KeyValuePair<int, KeyValuePair<string, string>> a, KeyValuePair<int, KeyValuePair<string, string>> b)
+                {
+                    return a.Key.CompareTo(b.Key);
+                });
+
+                var occCountByKey = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                for (int r = 0; r < refOccurrences.Count; r++)
+                {
+                    string k = refOccurrences[r].Value.Key;
+                    int oc;
+                    occCountByKey[k] = occCountByKey.TryGetValue(k, out oc) ? (oc + 1) : 1;
+                }
+
+                for (int r = 0; r < refOccurrences.Count; r++)
+                {
+                    int refPos = refOccurrences[r].Key;
+                    KeyValuePair<string, string> kv = refOccurrences[r].Value;
+                    int alreadyBound = 0;
+                    boundCountByRef.TryGetValue(kv.Key, out alreadyBound);
+                    int totalOcc = 0;
+                    occCountByKey.TryGetValue(kv.Key, out totalOcc);
+                    if (alreadyBound >= totalOcc)
+                    {
+                        continue;
+                    }
+
+                    // If a bound account sits right next to this occurrence, this occurrence is already satisfied
+                    int closestBoundDist = int.MaxValue;
+                    SecretBindingEntry bestUnbound = null;
+                    int bestUnboundDist = int.MaxValue;
 
                     for (int i = 0; i < bindings.Count; i++)
                     {
                         SecretBindingEntry b = bindings[i];
-                        if (b.Bound) continue;
-
                         int dist = FindClosestAccountMentionDistance(sanitizedPrompt, refPos, b.Account);
-                        if (dist < bestDistance)
+                        if (b.Bound)
                         {
-                            bestDistance = dist;
-                            bestBinding = b;
+                            if (dist < closestBoundDist) closestBoundDist = dist;
+                        }
+                        else
+                        {
+                            // COMBAT-R6-01: Never bind an unbound secret occurring before a backup/coordination clause boundary
+                            // onto a passwordless account located in a later backup clause.
+                            if (CrossesBackupClauseBoundaryBeforeAccount(sanitizedPrompt, refPos, b.Account))
+                            {
+                                continue;
+                            }
+                            if (dist < bestUnboundDist)
+                            {
+                                bestUnboundDist = dist;
+                                bestUnbound = b;
+                            }
                         }
                     }
 
-                    if (bestBinding != null && bestDistance <= 180)
+                    if (bestUnbound != null && bestUnboundDist <= 180 && bestUnboundDist < closestBoundDist)
                     {
-                        creds[bestBinding.Account.Id] = kv.Value;
-                        bestBinding.Account.HasPassword = true;
-                        bestBinding.Bound = true;
+                        creds[bestUnbound.Account.Id] = kv.Value;
+                        bestUnbound.Account.HasPassword = true;
+                        bestUnbound.Bound = true;
                         usedRefs.Add(kv.Key);
+                        boundCountByRef[kv.Key] = alreadyBound + 1;
                         vaultedCount++;
                     }
                 }
@@ -3974,6 +5147,48 @@ namespace DeskDiveTray
             {
                 return string.Empty;
             }
+        }
+
+        private static bool CrossesBackupClauseBoundaryBeforeAccount(string prompt, int refPos, KbAccountEntry acc)
+        {
+            if (string.IsNullOrEmpty(prompt) || acc == null || refPos < 0 || refPos >= prompt.Length) return false;
+            bool isBackupAcc = acc.DoNotUseByDefault || acc.AccountRole == KbAccountEntry.RoleBackupDoNotUse;
+            if (!isBackupAcc) return false;
+
+            int closestIdx = -1;
+            int bestDist = int.MaxValue;
+            string[] needles = new string[] { acc.Login, acc.PhoneNumber, acc.Alias };
+            for (int i = 0; i < needles.Length; i++)
+            {
+                if (string.IsNullOrWhiteSpace(needles[i])) continue;
+                int idx = FindClosestIndex(prompt, needles[i], refPos);
+                if (idx >= 0)
+                {
+                    int d = Math.Abs(idx - refPos);
+                    if (d < bestDist)
+                    {
+                        bestDist = d;
+                        closestIdx = idx;
+                    }
+                }
+            }
+
+            if (closestIdx <= refPos) return false;
+
+            string between = prompt.Substring(refPos, closestIdx - refPos).ToLowerInvariant().Replace('ё', 'е');
+            return between.IndexOf(',') >= 0 ||
+                   between.IndexOf(';') >= 0 ||
+                   between.IndexOf('.') >= 0 ||
+                   between.IndexOf('\n') >= 0 ||
+                   between.IndexOf(" и ", StringComparison.Ordinal) >= 0 ||
+                   between.IndexOf(" а ", StringComparison.Ordinal) >= 0 ||
+                   between.IndexOf(" резерв", StringComparison.Ordinal) >= 0 ||
+                   between.IndexOf(" запасн", StringComparison.Ordinal) >= 0 ||
+                   between.IndexOf(" бэкап", StringComparison.Ordinal) >= 0 ||
+                   between.IndexOf(" бекап", StringComparison.Ordinal) >= 0 ||
+                   between.IndexOf(" backup", StringComparison.Ordinal) >= 0 ||
+                   between.IndexOf(" reserve", StringComparison.Ordinal) >= 0 ||
+                   between.IndexOf(" spare", StringComparison.Ordinal) >= 0;
         }
 
         private static int FindClosestAccountMentionDistance(string prompt, int refPos, KbAccountEntry acc)
@@ -4155,6 +5370,24 @@ namespace DeskDiveTray
             acc.Login = CleanField(src.Login, 160);
             acc.Notes = CleanField(src.Notes, 240);
             acc.HasPassword = src.HasPassword;
+
+            string normRole = NormalizeAccountRole(src.AccountRole);
+            bool doNotUse = src.DoNotUseByDefault || normRole == KbAccountEntry.RoleBackupDoNotUse;
+            if (doNotUse && normRole == KbAccountEntry.RoleSecondary)
+            {
+                normRole = KbAccountEntry.RoleBackupDoNotUse;
+            }
+            acc.AccountRole = normRole;
+            acc.DoNotUseByDefault = doNotUse;
+            if (doNotUse)
+            {
+                acc.Priority = (src.Priority > 0 && src.Priority <= 20) ? src.Priority : 10;
+            }
+            else
+            {
+                acc.Priority = src.Priority > 0 ? src.Priority : DefaultPriorityForRole(normRole);
+            }
+            acc.PhoneNumber = NormalizePhoneNumberClean(CleanField(src.PhoneNumber, 40));
             return acc;
         }
 
@@ -4520,6 +5753,20 @@ namespace DeskDiveTray
                 if (!string.IsNullOrEmpty(norm.Alias)) existing.Alias = norm.Alias;
                 if (!string.IsNullOrEmpty(norm.Login)) existing.Login = norm.Login;
                 existing.Services = UnionStrings(existing.Services, norm.Services, 16);
+                if (!string.IsNullOrEmpty(norm.PhoneNumber))
+                {
+                    existing.PhoneNumber = norm.PhoneNumber;
+                }
+                if (norm.DoNotUseByDefault || norm.AccountRole != KbAccountEntry.RoleSecondary)
+                {
+                    existing.AccountRole = norm.AccountRole;
+                    existing.DoNotUseByDefault = norm.DoNotUseByDefault;
+                    existing.Priority = norm.Priority > 0 ? norm.Priority : DefaultPriorityForRole(norm.AccountRole);
+                }
+                else if (existing.Priority <= 0)
+                {
+                    existing.Priority = DefaultPriorityForRole(NormalizeAccountRole(existing.AccountRole));
+                }
                 if (!string.IsNullOrEmpty(norm.Notes))
                 {
                     if (string.IsNullOrEmpty(existing.Notes))
@@ -5178,17 +6425,55 @@ namespace DeskDiveTray
 
         private static string BuildAccountIndexText(KbAccountEntry acc)
         {
+            string role = NormalizeAccountRole(acc.AccountRole);
+            string roleWords = string.Empty;
+            if (acc.DoNotUseByDefault || role == KbAccountEntry.RoleBackupDoNotUse)
+            {
+                roleWords = "backup reserve резерв резервный запасной";
+            }
+            else if (role == KbAccountEntry.RolePrimary)
+            {
+                roleWords = "primary main default основной главный";
+            }
+            else if (role == KbAccountEntry.RoleWork)
+            {
+                roleWords = "work corp рабочий корпоративный";
+            }
+            else if (role == KbAccountEntry.RoleTelegram)
+            {
+                roleWords = "telegram телеграм тг";
+            }
+
             return (acc.Alias ?? string.Empty) + " " +
                 string.Join(" ", acc.Services != null ? acc.Services.ToArray() : new string[0]) + " " +
                 (acc.Login ?? string.Empty) + " " +
+                (acc.PhoneNumber ?? string.Empty) + " " +
+                roleWords + " " +
                 (acc.Notes ?? string.Empty);
         }
 
         private static string FormatAccountContextLine(KbAccountEntry acc)
         {
             // STRICT ZERO-PASSWORD FORMAT: metadata only
-            var sb = new StringBuilder(140);
+            var sb = new StringBuilder(180);
             sb.Append("- account_id=").Append(acc.Id ?? string.Empty);
+            string role = NormalizeAccountRole(acc.AccountRole);
+            if (acc.DoNotUseByDefault || role == KbAccountEntry.RoleBackupDoNotUse)
+            {
+                sb.Append(" [РЕЗЕРВ — НЕ ИСПОЛЬЗОВАТЬ ПО УМОЛЧАНИЮ]");
+            }
+            else if (role == KbAccountEntry.RolePrimary)
+            {
+                sb.Append(" [ОСНОВНОЙ]");
+            }
+            else if (role == KbAccountEntry.RoleWork)
+            {
+                sb.Append(" [РАБОЧИЙ]");
+            }
+            else if (role == KbAccountEntry.RoleTelegram)
+            {
+                sb.Append(" [TELEGRAM]");
+            }
             if (!string.IsNullOrEmpty(acc.Alias))
             {
                 sb.Append(" alias=").Append(TruncateInline(acc.Alias, 36));
@@ -5200,6 +6485,10 @@ namespace DeskDiveTray
             if (!string.IsNullOrEmpty(acc.Login))
             {
                 sb.Append(" login=").Append(TruncateInline(acc.Login, 48));
+            }
+            if (!string.IsNullOrEmpty(acc.PhoneNumber))
+            {
+                sb.Append(" [ТЕЛЕФОН: ").Append(TruncateInline(acc.PhoneNumber, 24)).Append(']');
             }
             sb.Append(" has_password=").Append(acc.HasPassword ? "true" : "false");
             if (!string.IsNullOrEmpty(acc.Notes))
@@ -5591,6 +6880,28 @@ namespace DeskDiveTray
             }
             catch { }
 
+            // COMBAT-R3-MIN-01: When no email matches, fall back to @handle or phone number for Login
+            if (string.IsNullOrEmpty(acc.Login))
+            {
+                try
+                {
+                    Match hm = HandleExtractRegex.Match(cleaned);
+                    if (hm.Success)
+                    {
+                        acc.Login = hm.Value.Trim();
+                    }
+                }
+                catch { }
+            }
+            if (string.IsNullOrEmpty(acc.Login))
+            {
+                string ph = ExtractFirstPhoneInText(cleaned);
+                if (!string.IsNullOrEmpty(ph))
+                {
+                    acc.Login = ph;
+                }
+            }
+
             string low = cleaned.ToLowerInvariant();
             string[] knownServices = new string[]
             {
@@ -5616,11 +6927,45 @@ namespace DeskDiveTray
             }
             else
             {
-                acc.Alias = DeriveFactKey(cleaned);
+                string aliasSeed = StripTrailingPhoneFragmentForAlias(cleaned);
+                acc.Alias = DeriveFactKey(!string.IsNullOrEmpty(aliasSeed) ? aliasSeed : cleaned);
             }
 
             acc.Notes = TruncateInline(cleaned, 180);
             return acc;
+        }
+
+        private static string StripTrailingPhoneFragmentForAlias(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+            string s = raw;
+            try
+            {
+                s = PhoneExtractRegex.Replace(s, " ");
+            }
+            catch { }
+            s = s.Trim();
+            // Strip dangling phone prepositions/labels left at the end after removing the phone digits (e.g. "рабочий @ops на ")
+            string[] trailingNoise = new string[]
+            {
+                " на номере", " по номеру", " на телефоне", " телефон", " номер", " на", " on phone", " phone", " on"
+            };
+            bool changed = true;
+            while (changed && s.Length > 0)
+            {
+                changed = false;
+                string low = s.ToLowerInvariant().Replace('ё', 'е').TrimEnd(' ', ',', ':', '-', '—', '–');
+                for (int i = 0; i < trailingNoise.Length; i++)
+                {
+                    if (low.EndsWith(trailingNoise[i], StringComparison.Ordinal))
+                    {
+                        s = s.Substring(0, low.Length - trailingNoise[i].Length).TrimEnd(' ', ',', ':', '-', '—', '–');
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            return s.Trim();
         }
 
         private static KbContactEntry TryParseHeuristicContact(string text)
@@ -6067,6 +7412,8 @@ namespace DeskDiveTray
         {
             if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
             string s = StripVaultRefTokens(raw).Trim();
+            bool ignoredTimeout;
+            s = ScrubSanitizedPromptPreservingVaultRefs(s, null, out ignoredTimeout);
             if (s.IndexOf('\r') >= 0 || s.IndexOf('\n') >= 0 || s.IndexOf('\0') >= 0)
             {
                 s = s.Replace("\r", " ").Replace("\n", " ").Replace("\0", string.Empty).Trim();
@@ -6592,6 +7939,144 @@ namespace DeskDiveTray
             return s;
         }
 
+        private static string NeutralizeUserSuppliedVaultRefsBeforeIntercept(string text)
+        {
+            if (string.IsNullOrEmpty(text) || text.IndexOf("VAULT_SECRET_REF_", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                return text;
+            }
+
+            var sb = new StringBuilder(text.Length + 16);
+            int pos = 0;
+            while (pos < text.Length)
+            {
+                if (char.IsWhiteSpace(text[pos]))
+                {
+                    sb.Append(text[pos]);
+                    pos++;
+                    continue;
+                }
+
+                int tokStart = pos;
+                while (pos < text.Length && !char.IsWhiteSpace(text[pos])) pos++;
+                int tokEnd = pos;
+                string rawTok = text.Substring(tokStart, tokEnd - tokStart);
+
+                if (rawTok.IndexOf("VAULT_SECRET_REF_", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    sb.Append(rawTok);
+                    continue;
+                }
+
+                // Separate outer benign prose punctuation from the core token
+                int leadCount = 0;
+                while (leadCount < rawTok.Length && (rawTok[leadCount] == '"' || rawTok[leadCount] == '\'' || rawTok[leadCount] == '«' || rawTok[leadCount] == '('))
+                {
+                    leadCount++;
+                }
+                int trailStart = rawTok.Length;
+                while (trailStart > leadCount && (rawTok[trailStart - 1] == ',' || rawTok[trailStart - 1] == ';' || rawTok[trailStart - 1] == '"' || rawTok[trailStart - 1] == '\'' || rawTok[trailStart - 1] == '»' || rawTok[trailStart - 1] == ')'))
+                {
+                    trailStart--;
+                }
+                if (trailStart > leadCount && rawTok[trailStart - 1] == '.' && (tokEnd >= text.Length || char.IsWhiteSpace(text[tokEnd])))
+                {
+                    trailStart--;
+                }
+
+                string lead = rawTok.Substring(0, leadCount);
+                string core = rawTok.Substring(leadCount, trailStart - leadCount);
+                string trail = rawTok.Substring(trailStart);
+
+                string strippedCore = StripVaultRefTokens(core);
+                if (string.IsNullOrEmpty(strippedCore))
+                {
+                    // Pure standalone/nested user-supplied vault ref token -> strip cleanly
+                    sb.Append(lead).Append(trail);
+                    continue;
+                }
+
+                // Glued prefix or suffix attached to a user-supplied VAULT_SECRET_REF_ token!
+                // If preceded by a credential keyword (either before token or inline like "токен:[VAULT_SECRET_REF_1]Tok99!"),
+                // strip ONLY the spoofed ref so Passes 1-4 intercept & vault the attached secret (e.g. "пароль [VAULT_SECRET_REF_1]Leak99").
+                // Otherwise (bare "[VAULT_SECRET_REF_1]AlphaTail" or "LeakPrefix[VAULT_SECRET_REF_1]"), fail-closed to "[redacted_ref]".
+                bool hasInlineCredPrefix = false;
+                int refIdxInCore = core.IndexOf("VAULT_SECRET_REF_", StringComparison.OrdinalIgnoreCase);
+                if (refIdxInCore > 1)
+                {
+                    string inlineBefore = core.Substring(0, refIdxInCore).TrimEnd('[');
+                    if (inlineBefore.EndsWith(":", StringComparison.Ordinal) || inlineBefore.EndsWith("=", StringComparison.Ordinal))
+                    {
+                        string inlineKey = inlineBefore.TrimEnd(':', '=').ToLowerInvariant().Replace('ё', 'е');
+                        if (inlineKey.StartsWith("парол", StringComparison.Ordinal) ||
+                            inlineKey.StartsWith("пасс", StringComparison.Ordinal) ||
+                            inlineKey == "пвд" || inlineKey.StartsWith("pass", StringComparison.Ordinal) || inlineKey == "pwd" ||
+                            inlineKey.StartsWith("токен", StringComparison.Ordinal) || inlineKey.EndsWith("token", StringComparison.Ordinal) ||
+                            inlineKey.StartsWith("секрет", StringComparison.Ordinal) || inlineKey.EndsWith("secret", StringComparison.Ordinal) ||
+                            inlineKey.EndsWith("key", StringComparison.Ordinal) || inlineKey.StartsWith("пин", StringComparison.Ordinal) ||
+                            inlineKey.StartsWith("pin", StringComparison.Ordinal))
+                        {
+                            hasInlineCredPrefix = true;
+                        }
+                    }
+                }
+
+                if (hasInlineCredPrefix || IsPrecededByCredentialKeywordInClause(text, tokStart))
+                {
+                    sb.Append(lead).Append(strippedCore).Append(trail);
+                }
+                else
+                {
+                    sb.Append(lead).Append("[redacted_ref]").Append(trail);
+                }
+            }
+
+            string result = sb.ToString();
+            if (result.IndexOf("VAULT_SECRET_REF_", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                result = StripVaultRefTokens(result);
+            }
+            return result;
+        }
+
+        private static bool IsPrecededByCredentialKeywordInClause(string text, int pos)
+        {
+            if (string.IsNullOrEmpty(text) || pos <= 0) return false;
+            int clauseStart = Math.Max(0, pos - 96);
+            for (int i = pos - 1; i >= clauseStart; i--)
+            {
+                char ch = text[i];
+                if (ch == ',' || ch == ';' || ch == '\r' || ch == '\n' || ch == '!' || ch == '?')
+                {
+                    clauseStart = i + 1;
+                    break;
+                }
+                if (ch == '.' && (i + 1 >= text.Length || !char.IsLetterOrDigit(text[i + 1])))
+                {
+                    clauseStart = i + 1;
+                    break;
+                }
+            }
+            string before = text.Substring(clauseStart, pos - clauseStart).ToLowerInvariant().Replace('ё', 'е');
+            string[] words = before.Split(new char[] { ' ', '\t', ':', '=', '-', '—', '–', '(', ')', '"', '\'', '«', '»' }, StringSplitOptions.RemoveEmptyEntries);
+            int checkFrom = Math.Max(0, words.Length - 6);
+            for (int i = words.Length - 1; i >= checkFrom; i--)
+            {
+                string w = words[i];
+                if (w.StartsWith("парол", StringComparison.Ordinal) ||
+                    w.StartsWith("пасс", StringComparison.Ordinal) ||
+                    w == "пвд" || w.StartsWith("pass", StringComparison.Ordinal) || w == "pwd" ||
+                    w.StartsWith("токен", StringComparison.Ordinal) || w == "token" || w.EndsWith("_token", StringComparison.Ordinal) ||
+                    w.StartsWith("секрет", StringComparison.Ordinal) || w == "secret" || w.EndsWith("_secret", StringComparison.Ordinal) ||
+                    w.EndsWith("_key", StringComparison.Ordinal) || w == "apikey" ||
+                    w.StartsWith("пин", StringComparison.Ordinal) || w.StartsWith("pin", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private static string StripVaultRefTokens(string raw)
         {
             if (string.IsNullOrEmpty(raw)) return string.Empty;
@@ -6601,18 +8086,70 @@ namespace DeskDiveTray
             }
             try
             {
-                return VaultRefTokenRegex.Replace(raw, string.Empty).Trim();
+                string current = raw;
+                for (int iter = 0; iter < 6; iter++)
+                {
+                    if (current.IndexOf("VAULT_SECRET_REF_", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        break;
+                    }
+                    string next = VaultRefTokenRegex.Replace(current, string.Empty);
+                    if (string.Equals(next, current, StringComparison.Ordinal))
+                    {
+                        break;
+                    }
+                    current = next;
+                }
+                if (current.IndexOf("VAULT_SECRET_REF_", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return "[redacted_ref]";
+                }
+                return current.Trim();
             }
             catch
             {
-                return raw;
+                return "[redacted_ref]";
             }
         }
 
         private static bool IsAlreadyVaultRef(string tok)
         {
-            return !string.IsNullOrEmpty(tok) &&
-                   tok.IndexOf("VAULT_SECRET_REF_", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (string.IsNullOrEmpty(tok)) return false;
+            string t = tok.Trim();
+            // SEC-R2-03: Strict exact anchored ^\[VAULT_SECRET_REF_\d+\]$ match (rejects spoofed attachments like "[VAULT_SECRET_REF_1]Leak99")
+            int prefixLen = VaultSecretRefPrefix.Length;
+            if (t.Length < prefixLen + 2) return false;
+            if (!t.StartsWith(VaultSecretRefPrefix, StringComparison.OrdinalIgnoreCase)) return false;
+            if (t[t.Length - 1] != ']') return false;
+            for (int i = prefixLen; i < t.Length - 1; i++)
+            {
+                char c = t[i];
+                if (c < '0' || c > '9') return false;
+            }
+            return true;
+        }
+
+        private static bool ContainsStandaloneVaultRef(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            int scan = 0;
+            while (scan < s.Length)
+            {
+                int idx = s.IndexOf(VaultSecretRefPrefix, scan, StringComparison.OrdinalIgnoreCase);
+                if (idx < 0) return false;
+                int numStart = idx + VaultSecretRefPrefix.Length;
+                int numEnd = numStart;
+                while (numEnd < s.Length && s[numEnd] >= '0' && s[numEnd] <= '9') numEnd++;
+                if (numEnd > numStart && numEnd < s.Length && s[numEnd] == ']')
+                {
+                    bool leftOk = (idx == 0) || !char.IsLetterOrDigit(s[idx - 1]);
+                    int after = numEnd + 1;
+                    bool rightOk = (after >= s.Length) || !char.IsLetterOrDigit(s[after]);
+                    if (leftOk && rightOk) return true;
+                }
+                scan = idx + 1;
+            }
+            return false;
         }
 
         private static bool IsPrecededByNegativePasswordVerb(string fullText, int keywordIndex)
@@ -6680,9 +8217,9 @@ namespace DeskDiveTray
             replacedEndInClause = 0;
             if (string.IsNullOrWhiteSpace(clause)) return null;
 
-            // LC-R3-02: If Pass 1 or Pass 2a already intercepted a password in this clause (e.g. "пароль от моей почты: [VAULT_SECRET_REF_1]"),
-            // do NOT re-scan and falsely capture the colon-suffixed descriptor noun.
-            if (clause.IndexOf(VaultSecretRefPrefix, StringComparison.Ordinal) >= 0)
+            // LC-R3-02 / SEC-R2-03: If Pass 1 or Pass 2a already intercepted a password in this clause (e.g. "пароль от моей почты: [VAULT_SECRET_REF_1]"),
+            // do NOT re-scan and falsely capture the colon-suffixed descriptor noun — but ONLY skip on genuine standalone [VAULT_SECRET_REF_\d+].
+            if (ContainsStandaloneVaultRef(clause))
             {
                 return null;
             }
@@ -6727,11 +8264,21 @@ namespace DeskDiveTray
                 if (core.Length == 0) continue;
 
                 string coreLow = core.ToLowerInvariant();
-                // Stop if we hit a clause boundary conjunction or personal pronoun before finding a strong secret
+                // Stop if we hit a clause boundary conjunction, personal pronoun, or separate explicit token/key pair before finding a strong secret
                 if (coreLow == "и" || coreLow == "а" || coreLow == "но" || coreLow == "или" ||
                     coreLow == "я" || coreLow == "мы" || coreLow == "and" || coreLow == "but" || coreLow == "or")
                 {
                     break;
+                }
+                if (i >= 2 && (rawTok.IndexOf(':') > 0 || rawTok.IndexOf('=') > 0) && TokenSecretExplicitDelimRegex.IsMatch(rawTok))
+                {
+                    break;
+                }
+                // SEC-R4-01: Skip colon-terminated descriptor/label tokens (e.g. "user@example.com:", "(user@example.com):", "C:\app\cfg:")
+                // when another token follows so scanning advances to the actual secret after ':'.
+                if (i + 1 < tokStarts.Count && core.EndsWith(":", StringComparison.Ordinal))
+                {
+                    continue;
                 }
 
                 if (core.Length >= 3 && !LooksLikeUrlOrPathOrEmail(core) && !NonSecretStopWords.Contains(core))
@@ -6765,6 +8312,7 @@ namespace DeskDiveTray
                 string core;
                 string trail;
                 SplitProsePunctuationAndOuterParens(rawTok, clauseStartInFull + tokStarts[i] + tokLens[i], fullText, out lead, out core, out trail);
+                if (i + 1 < tokStarts.Count && core.EndsWith(":", StringComparison.Ordinal)) continue;
                 if (core.Length < 4 || LooksLikeUrlOrPathOrEmail(core)) continue;
 
                 string coreLow = core.ToLowerInvariant().Replace('ё', 'е');
@@ -6874,25 +8422,55 @@ namespace DeskDiveTray
         private static bool LooksLikeUrlOrPathOrEmail(string tok)
         {
             if (string.IsNullOrEmpty(tok)) return false;
-            if (tok.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                tok.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            string s = tok.Trim();
+            // SEC-R4-01: Strip trailing label delimiters (:, ;, ,) and outer matching ()/[] before URL/path/email checks
+            // so "user@example.com:", "(user@example.com):", "https://api.example.com:", and "C:\app\cfg:" are all recognized.
+            bool changed = true;
+            while (changed && s.Length > 0)
+            {
+                changed = false;
+                while (s.Length > 0)
+                {
+                    char last = s[s.Length - 1];
+                    if (last == ':' || last == ';' || last == ',')
+                    {
+                        s = s.Substring(0, s.Length - 1).TrimEnd();
+                        changed = true;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                if (s.Length >= 2 &&
+                    ((s[0] == '(' && s[s.Length - 1] == ')') ||
+                     (s[0] == '[' && s[s.Length - 1] == ']')))
+                {
+                    s = s.Substring(1, s.Length - 2).Trim();
+                    changed = true;
+                }
+            }
+            if (s.Length == 0) return false;
+
+            if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                s.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
-            if (tok.Length >= 3 && char.IsLetter(tok[0]) && tok[1] == ':' && (tok[2] == '\\' || tok[2] == '/'))
+            if (s.Length >= 3 && char.IsLetter(s[0]) && s[1] == ':' && (s[2] == '\\' || s[2] == '/'))
             {
                 return true;
             }
-            if (tok.StartsWith(@"\\", StringComparison.Ordinal))
+            if (s.StartsWith(@"\\", StringComparison.Ordinal))
             {
                 return true;
             }
-            int at = tok.IndexOf('@');
-            if (at > 0 && tok.IndexOf('.', at + 1) > at + 1 && tok.IndexOf(' ') < 0)
+            int at = s.IndexOf('@');
+            if (at > 0 && s.IndexOf('.', at + 1) > at + 1 && s.IndexOf(' ') < 0)
             {
                 // Email-like token (only treat as email if tail after dot is 2+ letters)
-                int lastDot = tok.LastIndexOf('.');
-                if (lastDot > at + 1 && tok.Length - lastDot - 1 >= 2 && IsAllAsciiLetters(tok.Substring(lastDot + 1)))
+                int lastDot = s.LastIndexOf('.');
+                if (lastDot > at + 1 && s.Length - lastDot - 1 >= 2 && IsAllAsciiLetters(s.Substring(lastDot + 1)))
                 {
                     return true;
                 }
@@ -7174,6 +8752,2717 @@ namespace DeskDiveTray
                 }
             }
             return res;
+        }
+
+        // =========================================================================
+        // V17: NATURAL DICTATION-TO-VAULT NORMALIZER, LOCAL EXTRACTOR & ROLE HELPERS
+        // =========================================================================
+
+        private struct DictationTokenSpan
+        {
+            public int Start;
+            public int Length;
+            public string Raw;
+        }
+
+        private static readonly Dictionary<string, string> SpokenEmailDomains =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "джимейл", "gmail" }, { "джмейл", "gmail" }, { "гмейл", "gmail" }, { "гмайл", "gmail" },
+                { "жмейл", "gmail" }, { "жмайл", "gmail" }, { "гуглмейл", "gmail" }, { "gmail", "gmail" },
+                { "яндекс", "yandex" }, { "яндекса", "yandex" }, { "yandex", "yandex" }, { "ya", "ya" },
+                { "мейл", "mail" }, { "мэйл", "mail" }, { "майл", "mail" }, { "маил", "mail" }, { "mail", "mail" },
+                { "аутлук", "outlook" }, { "оутлук", "outlook" }, { "outlook", "outlook" },
+                { "айклауд", "icloud" }, { "иклауд", "icloud" }, { "icloud", "icloud" },
+                { "протон", "proton" }, { "proton", "proton" },
+                { "протонмейл", "protonmail" }, { "протонмэйл", "protonmail" }, { "protonmail", "protonmail" },
+                { "рамблер", "rambler" }, { "rambler", "rambler" },
+                { "хотмейл", "hotmail" }, { "хотмэйл", "hotmail" }, { "hotmail", "hotmail" },
+                { "яху", "yahoo" }, { "yahoo", "yahoo" },
+                { "лист", "list" }, { "list", "list" },
+                { "инбокс", "inbox" }, { "inbox", "inbox" },
+                { "бк", "bk" }, { "bk", "bk" },
+                { "лайв", "live" }, { "live", "live" },
+                { "гмкс", "gmx" }, { "gmx", "gmx" },
+                { "фастмейл", "fastmail" }, { "fastmail", "fastmail" },
+                { "корп", "corp" }, { "corp", "corp" },
+                { "компани", "company" }, { "company", "company" }
+            };
+
+        private static readonly Dictionary<string, string> SpokenEmailTlds =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "ком", "com" }, { "сом", "com" }, { "com", "com" },
+                { "ру", "ru" }, { "ru", "ru" },
+                { "нет", "net" }, { "net", "net" },
+                { "орг", "org" }, { "org", "org" },
+                { "ми", "me" }, { "ме", "me" }, { "me", "me" },
+                { "ио", "io" }, { "айо", "io" }, { "io", "io" },
+                { "инфо", "info" }, { "info", "info" },
+                { "биз", "biz" }, { "biz", "biz" },
+                { "ко", "co" }, { "co", "co" },
+                { "де", "de" }, { "de", "de" },
+                { "юкей", "uk" }, { "uk", "uk" },
+                { "ай", "ai" }, { "аи", "ai" }, { "ai", "ai" },
+                { "дев", "dev" }, { "dev", "dev" },
+                { "апп", "app" }, { "app", "app" },
+                { "кз", "kz" }, { "kz", "kz" },
+                { "бай", "by" }, { "by", "by" },
+                { "уа", "ua" }, { "ua", "ua" },
+                { "рф", "rf" }, { "rf", "rf" },
+                { "су", "su" }, { "su", "su" },
+                { "про", "pro" }, { "pro", "pro" },
+                { "еу", "eu" }, { "eu", "eu" },
+                { "xyz", "xyz" }, { "gg", "gg" }, { "tv", "tv" }, { "cc", "cc" },
+                { "edu", "edu" }, { "gov", "gov" }, { "us", "us" }, { "ca", "ca" },
+                { "fr", "fr" }, { "es", "es" }, { "it", "it" }, { "nl", "nl" },
+                { "pl", "pl" }, { "ch", "ch" }, { "au", "au" }, { "jp", "jp" },
+                { "test", "test" }, { "local", "local" }
+            };
+
+        private static readonly HashSet<string> EmailLocalStopWords = new HashSet<string>(
+            new string[]
+            {
+                "почта", "почту", "почты", "почте", "почтой", "email", "e-mail", "емейл", "е-мейл",
+                "мейл", "мэйл", "логин", "аккаунт", "аккаунта", "аккаунту", "учетка", "учётка",
+                "мой", "моя", "мое", "моё", "моей", "моего", "наш", "наша", "это", "есть",
+                "основной", "основная", "рабочий", "рабочая", "резервный", "резервная",
+                "запасной", "запасная", "второй", "вторая", "личный", "личная",
+                "пароль", "паролем", "телефон", "номер", "и", "а", "но", "или", "в", "на", "от", "для", "к", "у",
+                "my", "email", "mail", "login", "account", "primary", "main", "work", "backup", "is", "at"
+            },
+            StringComparer.OrdinalIgnoreCase);
+
+        private static readonly HashSet<string> GenericAccountWords = new HashSet<string>(
+            new string[]
+            {
+                "gmail", "google", "yandex", "mail", "mail.ru", "outlook", "icloud", "proton", "protonmail",
+                "telegram", "github", "gitlab", "discord", "steam", "slack", "vk", "whatsapp", "openai", "claude",
+                "почта", "аккаунт", "учетка", "профиль", "гугл", "яндекс", "телеграм", "телега", "тг",
+                "основной", "основная", "рабочий", "рабочая", "личный", "личная", "main", "primary", "work", "user", "info", "test"
+            },
+            StringComparer.OrdinalIgnoreCase);
+
+        public static string NormalizeSpokenDictationForKb(string rawText)
+        {
+            if (string.IsNullOrWhiteSpace(rawText))
+            {
+                return rawText ?? string.Empty;
+            }
+
+            string text = NormalizeSpokenEmailsInText(rawText);
+            text = NormalizeSpokenPhonesInText(text);
+            return text;
+        }
+
+        private static string NormalizeSpokenEmailsInText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return string.Empty;
+            bool mayHaveSpoken =
+                text.IndexOf('@') >= 0 ||
+                text.IndexOf("собак", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf("собач", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf(" at ", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (!mayHaveSpoken)
+            {
+                return text;
+            }
+
+            List<DictationTokenSpan> tokens = TokenizeByWhitespace(text);
+            if (tokens.Count == 0) return text;
+
+            var sb = new StringBuilder(text.Length + 16);
+            int emittedUpTo = 0;
+            int idx = 0;
+
+            while (idx < tokens.Count)
+            {
+                DictationTokenSpan tok = tokens[idx];
+                string leadPunct;
+                string core;
+                string trailPunct;
+                SplitTokenEdgePunct(tok.Raw, out leadPunct, out core, out trailPunct);
+                string coreLow = core.ToLowerInvariant().Replace('ё', 'е');
+
+                // Case 1: Inline "@" with Cyrillic or trailing spoken "точка ком" (e.g. "слонг@джимейл.ком", "slong@gmail точка com")
+                int atPos = core.IndexOf('@');
+                if (atPos > 0 && core.IndexOf('@', atPos + 1) < 0)
+                {
+                    bool alreadyCleanAsciiEmail = false;
+                    try
+                    {
+                        Match em = EmailExtractRegex.Match(core);
+                        alreadyCleanAsciiEmail = em.Success && em.Index == 0 && em.Length == core.Length;
+                    }
+                    catch { }
+
+                    if (!alreadyCleanAsciiEmail)
+                    {
+                        string rawLocal = core.Substring(0, atPos);
+                        string rawDomFirst = core.Substring(atPos + 1);
+                        string normLocal = TransliterateEmailLocalPart(rawLocal);
+                        if (normLocal.Length >= 1)
+                        {
+                            string domBuilt;
+                            int rightEndIdx;
+                            string rightTrail;
+                            if (TryParseSpokenEmailDomainFromInline(tokens, idx, rawDomFirst, trailPunct, out domBuilt, out rightEndIdx, out rightTrail))
+                            {
+                                sb.Append(text, emittedUpTo, tok.Start - emittedUpTo);
+                                sb.Append(leadPunct).Append(normLocal).Append('@').Append(domBuilt).Append(rightTrail);
+                                emittedUpTo = tokens[rightEndIdx].Start + tokens[rightEndIdx].Length;
+                                idx = rightEndIdx + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // Case 2: Standalone "@" anchor ("собака", "собачка", "@", or English "at" with strict domain check)
+                bool isAtAnchor = (coreLow == "собака" || coreLow == "собачка" || core == "@");
+                bool isEnglishAt = (!isAtAnchor && coreLow == "at");
+                if ((isAtAnchor || isEnglishAt) && idx > 0 && idx + 1 < tokens.Count)
+                {
+                    string domBuilt;
+                    int rightEndIdx;
+                    string rightTrail;
+                    bool usedExplicitDotOrKnownProvider;
+                    if (TryParseSpokenEmailDomain(tokens, idx + 1, out domBuilt, out rightEndIdx, out rightTrail, out usedExplicitDotOrKnownProvider))
+                    {
+                        if (!isEnglishAt || usedExplicitDotOrKnownProvider)
+                        {
+                            int leftStartIdx;
+                            string leftLead;
+                            string localPart;
+                            if (TryParseSpokenEmailLocalLeft(tokens, idx - 1, out leftStartIdx, out leftLead, out localPart))
+                            {
+                                int spanStart = tokens[leftStartIdx].Start;
+                                if (spanStart >= emittedUpTo)
+                                {
+                                    sb.Append(text, emittedUpTo, spanStart - emittedUpTo);
+                                    sb.Append(leftLead).Append(localPart).Append('@').Append(domBuilt).Append(rightTrail);
+                                    emittedUpTo = tokens[rightEndIdx].Start + tokens[rightEndIdx].Length;
+                                    idx = rightEndIdx + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                idx++;
+            }
+
+            if (emittedUpTo == 0)
+            {
+                return text;
+            }
+            if (emittedUpTo < text.Length)
+            {
+                sb.Append(text, emittedUpTo, text.Length - emittedUpTo);
+            }
+            return sb.ToString();
+        }
+
+        private static List<DictationTokenSpan> TokenizeByWhitespace(string text)
+        {
+            var list = new List<DictationTokenSpan>(32);
+            int i = 0;
+            while (i < text.Length)
+            {
+                while (i < text.Length && char.IsWhiteSpace(text[i])) i++;
+                if (i >= text.Length) break;
+                int start = i;
+                while (i < text.Length && !char.IsWhiteSpace(text[i])) i++;
+                var span = new DictationTokenSpan();
+                span.Start = start;
+                span.Length = i - start;
+                span.Raw = text.Substring(start, i - start);
+                list.Add(span);
+            }
+            return list;
+        }
+
+        private static void SplitTokenEdgePunct(string raw, out string lead, out string core, out string trail)
+        {
+            lead = string.Empty;
+            core = raw ?? string.Empty;
+            trail = string.Empty;
+            if (string.IsNullOrEmpty(raw)) return;
+
+            int s = 0;
+            while (s < raw.Length && (raw[s] == '(' || raw[s] == '[' || raw[s] == '"' || raw[s] == '\'' || raw[s] == '«'))
+            {
+                s++;
+            }
+            int e = raw.Length;
+            while (e > s && (raw[e - 1] == ',' || raw[e - 1] == ';' || raw[e - 1] == ':' ||
+                             raw[e - 1] == '!' || raw[e - 1] == '?' || raw[e - 1] == ')' ||
+                             raw[e - 1] == ']' || raw[e - 1] == '"' || raw[e - 1] == '\'' ||
+                             raw[e - 1] == '»' || raw[e - 1] == '.'))
+            {
+                e--;
+            }
+
+            lead = raw.Substring(0, s);
+            core = raw.Substring(s, e - s);
+            trail = raw.Substring(e);
+        }
+
+        private static bool TryParseSpokenEmailLocalLeft(
+            List<DictationTokenSpan> tokens,
+            int anchorLeftIdx,
+            out int leftStartIdx,
+            out string leftLead,
+            out string localPart)
+        {
+            leftStartIdx = anchorLeftIdx;
+            leftLead = string.Empty;
+            localPart = string.Empty;
+            if (anchorLeftIdx < 0 || anchorLeftIdx >= tokens.Count) return false;
+
+            string lead0;
+            string core0;
+            string trail0;
+            SplitTokenEdgePunct(tokens[anchorLeftIdx].Raw, out lead0, out core0, out trail0);
+            if (!string.IsNullOrEmpty(trail0)) return false;
+            string low0 = core0.ToLowerInvariant().Replace('ё', 'е');
+            if (low0.Length == 0 || EmailLocalStopWords.Contains(low0)) return false;
+
+            string trans0 = TransliterateEmailLocalPart(core0);
+            if (trans0.Length == 0) return false;
+
+            var parts = new List<string>(6);
+            parts.Add(trans0);
+            leftStartIdx = anchorLeftIdx;
+            leftLead = lead0;
+
+            int cur = anchorLeftIdx;
+            for (int step = 0; step < 3 && cur >= 2; step++)
+            {
+                string sepLead;
+                string sepCore;
+                string sepTrail;
+                SplitTokenEdgePunct(tokens[cur - 1].Raw, out sepLead, out sepCore, out sepTrail);
+                if (!string.IsNullOrEmpty(sepLead) || !string.IsNullOrEmpty(sepTrail)) break;
+                string sepLow = sepCore.ToLowerInvariant().Replace('ё', 'е');
+
+                string sepChar = null;
+                int prevWordIdx = cur - 2;
+                if (sepLow == "точка" || sepLow == "точку" || sepLow == "dot" || sepLow == ".")
+                {
+                    sepChar = ".";
+                }
+                else if (sepLow == "дефис" || sepLow == "тире" || sepLow == "минус" || sepLow == "dash" || sepLow == "hyphen" || sepLow == "-")
+                {
+                    sepChar = "-";
+                }
+                else if (sepLow == "подчеркивание" || sepLow == "underscore" || sepLow == "_")
+                {
+                    sepChar = "_";
+                    if (prevWordIdx >= 1)
+                    {
+                        string modLow = tokens[prevWordIdx].Raw.ToLowerInvariant().Replace('ё', 'е');
+                        if (modLow == "нижнее" || modLow == "нижним")
+                        {
+                            prevWordIdx--;
+                        }
+                    }
+                }
+
+                if (sepChar == null || prevWordIdx < 0) break;
+
+                string wLead;
+                string wCore;
+                string wTrail;
+                SplitTokenEdgePunct(tokens[prevWordIdx].Raw, out wLead, out wCore, out wTrail);
+                if (!string.IsNullOrEmpty(wTrail)) break;
+                string wLow = wCore.ToLowerInvariant().Replace('ё', 'е');
+                if (wLow.Length == 0 || EmailLocalStopWords.Contains(wLow)) break;
+
+                string wTrans = TransliterateEmailLocalPart(wCore);
+                if (wTrans.Length == 0) break;
+
+                parts.Add(sepChar);
+                parts.Add(wTrans);
+                leftStartIdx = prevWordIdx;
+                leftLead = wLead;
+                cur = prevWordIdx;
+            }
+
+            parts.Reverse();
+            string joined = string.Concat(parts.ToArray()).Trim('.');
+            if (joined.Length == 0 || joined.Length > 64) return false;
+            localPart = joined;
+            return true;
+        }
+
+        private static bool TryParseSpokenEmailDomainFromInline(
+            List<DictationTokenSpan> tokens,
+            int tokIdx,
+            string inlineDomainPart,
+            string inlineTrail,
+            out string domainBuilt,
+            out int rightEndIdx,
+            out string rightTrail)
+        {
+            domainBuilt = string.Empty;
+            rightEndIdx = tokIdx;
+            rightTrail = inlineTrail;
+
+            var labels = new List<string>(4);
+            bool sawKnownProvider = false;
+            bool sawDot = false;
+
+            if (!string.IsNullOrEmpty(inlineDomainPart))
+            {
+                string[] segs = inlineDomainPart.Split(new char[] { '.' }, StringSplitOptions.RemoveEmptyEntries);
+                if (segs.Length >= 2) sawDot = true;
+                for (int s = 0; s < segs.Length; s++)
+                {
+                    bool isKnown;
+                    string mapped = MapSpokenDomainOrTldSegment(segs[s], s == segs.Length - 1 && segs.Length >= 2, out isKnown);
+                    if (mapped.Length == 0) return false;
+                    if (s == 0 && isKnown) sawKnownProvider = true;
+                    labels.Add(mapped);
+                }
+            }
+
+            if (labels.Count >= 2 && IsValidEmailTld(labels[labels.Count - 1]))
+            {
+                domainBuilt = string.Join(".", labels.ToArray());
+                return true;
+            }
+
+            // Continue reading spoken "точка ком" after inline "@gmail"
+            if (string.IsNullOrEmpty(inlineTrail) && tokIdx + 1 < tokens.Count)
+            {
+                int cur = tokIdx + 1;
+                return ContinueParseDomainTokens(tokens, cur, labels, sawKnownProvider, sawDot, out domainBuilt, out rightEndIdx, out rightTrail, out sawDot);
+            }
+            return false;
+        }
+
+        private static bool TryParseSpokenEmailDomain(
+            List<DictationTokenSpan> tokens,
+            int startIdx,
+            out string domainBuilt,
+            out int rightEndIdx,
+            out string rightTrail,
+            out bool usedExplicitDotOrKnownProvider)
+        {
+            var labels = new List<string>(4);
+            return ContinueParseDomainTokens(tokens, startIdx, labels, false, false, out domainBuilt, out rightEndIdx, out rightTrail, out usedExplicitDotOrKnownProvider);
+        }
+
+        private static bool ContinueParseDomainTokens(
+            List<DictationTokenSpan> tokens,
+            int startIdx,
+            List<string> labels,
+            bool sawKnownProvider,
+            bool sawDot,
+            out string domainBuilt,
+            out int rightEndIdx,
+            out string rightTrail,
+            out bool usedExplicitDotOrKnownProvider)
+        {
+            domainBuilt = string.Empty;
+            rightEndIdx = startIdx;
+            rightTrail = string.Empty;
+            usedExplicitDotOrKnownProvider = sawKnownProvider || sawDot;
+
+            int cur = startIdx;
+            bool expectingDot = labels.Count > 0;
+            int consumedLastIdx = startIdx - 1;
+            string lastTrail = string.Empty;
+
+            for (int step = 0; step < 6 && cur < tokens.Count; step++)
+            {
+                string lead;
+                string core;
+                string trail;
+                SplitTokenEdgePunct(tokens[cur].Raw, out lead, out core, out trail);
+                if (!string.IsNullOrEmpty(lead)) break;
+
+                string low = core.ToLowerInvariant().Replace('ё', 'е');
+                if (low == "точка" || low == "точку" || low == "dot" || low == ".")
+                {
+                    if (!string.IsNullOrEmpty(trail) || labels.Count == 0) break;
+                    sawDot = true;
+                    expectingDot = false;
+                    cur++;
+                    continue;
+                }
+
+                if (expectingDot)
+                {
+                    // Allow omitted "точка" ONLY when previous label was a known spoken email provider AND this token is a known TLD
+                    string tldMapped;
+                    if (labels.Count == 1 && sawKnownProvider && SpokenEmailTlds.TryGetValue(low, out tldMapped))
+                    {
+                        labels.Add(tldMapped);
+                        consumedLastIdx = cur;
+                        lastTrail = trail;
+                        break;
+                    }
+                    break;
+                }
+
+                string[] segs = core.Split(new char[] { '.' }, StringSplitOptions.RemoveEmptyEntries);
+                if (segs.Length == 0) break;
+                if (segs.Length >= 2) sawDot = true;
+
+                for (int s = 0; s < segs.Length; s++)
+                {
+                    bool isTldPos = (labels.Count >= 1 || s > 0) && (s == segs.Length - 1);
+                    bool isKnown;
+                    string mapped = MapSpokenDomainOrTldSegment(segs[s], isTldPos, out isKnown);
+                    if (mapped.Length == 0) return false;
+                    if (labels.Count == 0 && isKnown) sawKnownProvider = true;
+                    labels.Add(mapped);
+                }
+
+                consumedLastIdx = cur;
+                lastTrail = trail;
+                cur++;
+                expectingDot = true;
+
+                if (!string.IsNullOrEmpty(trail))
+                {
+                    break;
+                }
+
+                // Stop once we have >= 2 labels ending in a valid TLD, unless followed by "точка <knownTld>" (e.g. co.uk)
+                if (labels.Count >= 2 && IsValidEmailTld(labels[labels.Count - 1]))
+                {
+                    bool moreTld = false;
+                    if (cur + 1 < tokens.Count)
+                    {
+                        string nextLow = tokens[cur].Raw.ToLowerInvariant().Replace('ё', 'е');
+                        if (nextLow == "точка" || nextLow == "dot")
+                        {
+                            string l2;
+                            string c2;
+                            string t2;
+                            SplitTokenEdgePunct(tokens[cur + 1].Raw, out l2, out c2, out t2);
+                            if (SpokenEmailTlds.ContainsKey(c2.ToLowerInvariant().Replace('ё', 'е')))
+                            {
+                                moreTld = true;
+                            }
+                        }
+                    }
+                    if (!moreTld) break;
+                }
+            }
+
+            if (labels.Count < 2 || consumedLastIdx < startIdx)
+            {
+                return false;
+            }
+            string finalTld = labels[labels.Count - 1];
+            if (!IsValidEmailTld(finalTld))
+            {
+                return false;
+            }
+
+            domainBuilt = string.Join(".", labels.ToArray());
+            rightEndIdx = consumedLastIdx;
+            rightTrail = lastTrail;
+            usedExplicitDotOrKnownProvider = sawKnownProvider || sawDot;
+            return true;
+        }
+
+        private static string MapSpokenDomainOrTldSegment(string seg, bool allowTldMap, out bool isKnownProvider)
+        {
+            isKnownProvider = false;
+            if (string.IsNullOrWhiteSpace(seg)) return string.Empty;
+            string low = seg.Trim().ToLowerInvariant().Replace('ё', 'е');
+
+            if (allowTldMap)
+            {
+                string tld;
+                if (SpokenEmailTlds.TryGetValue(low, out tld))
+                {
+                    return tld;
+                }
+            }
+
+            string dom;
+            if (SpokenEmailDomains.TryGetValue(low, out dom))
+            {
+                isKnownProvider = true;
+                return dom;
+            }
+
+            return TransliterateDomainLabel(low);
+        }
+
+        private static bool IsValidEmailTld(string tld)
+        {
+            if (string.IsNullOrEmpty(tld) || tld.Length < 2 || tld.Length > 8) return false;
+            if (SpokenEmailTlds.ContainsKey(tld)) return true;
+            return IsAllAsciiLetters(tld) && tld.Length <= 6;
+        }
+
+        private static string TransliterateEmailLocalPart(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return string.Empty;
+            var sb = new StringBuilder(raw.Length + 4);
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '+')
+                {
+                    sb.Append(c);
+                }
+                else if (c >= 'A' && c <= 'Z')
+                {
+                    sb.Append(char.ToLowerInvariant(c));
+                }
+                else
+                {
+                    string tr = TransliterateRussianChar(char.ToLowerInvariant(c));
+                    if (tr.Length > 0) sb.Append(tr);
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static string TransliterateDomainLabel(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return string.Empty;
+            var sb = new StringBuilder(raw.Length + 4);
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')
+                {
+                    sb.Append(c);
+                }
+                else if (c >= 'A' && c <= 'Z')
+                {
+                    sb.Append(char.ToLowerInvariant(c));
+                }
+                else
+                {
+                    string tr = TransliterateRussianChar(char.ToLowerInvariant(c));
+                    if (tr.Length > 0) sb.Append(tr);
+                }
+            }
+            return sb.ToString().Trim('-');
+        }
+
+        private static string TransliterateRussianChar(char c)
+        {
+            switch (c)
+            {
+                case 'а': return "a";
+                case 'б': return "b";
+                case 'в': return "v";
+                case 'г': return "g";
+                case 'д': return "d";
+                case 'е': return "e";
+                case 'ё': return "e";
+                case 'ж': return "zh";
+                case 'з': return "z";
+                case 'и': return "i";
+                case 'й': return "y";
+                case 'к': return "k";
+                case 'л': return "l";
+                case 'м': return "m";
+                case 'н': return "n";
+                case 'о': return "o";
+                case 'п': return "p";
+                case 'р': return "r";
+                case 'с': return "s";
+                case 'т': return "t";
+                case 'у': return "u";
+                case 'ф': return "f";
+                case 'х': return "kh";
+                case 'ц': return "ts";
+                case 'ч': return "ch";
+                case 'ш': return "sh";
+                case 'щ': return "shch";
+                case 'ъ': return string.Empty;
+                case 'ы': return "y";
+                case 'ь': return string.Empty;
+                case 'э': return "e";
+                case 'ю': return "yu";
+                case 'я': return "ya";
+                default: return string.Empty;
+            }
+        }
+
+        private static string NormalizeSpokenPhonesInText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return string.Empty;
+            bool hasDigit = false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (text[i] >= '0' && text[i] <= '9')
+                {
+                    hasDigit = true;
+                    break;
+                }
+            }
+            if (!hasDigit) return text;
+
+            string working = text;
+            try
+            {
+                working = SpokenPlusSevenRegex.Replace(working, delegate(Match m)
+                {
+                    if (IsPrecededByPasswordNotPhoneKeyword(working, m.Index)) return m.Value;
+                    return "+7";
+                });
+                working = SpokenEightPhoneRegex.Replace(working, delegate(Match m)
+                {
+                    if (IsPrecededByPasswordNotPhoneKeyword(working, m.Index)) return m.Value;
+                    return "8";
+                });
+                working = PhoneExtractRegex.Replace(working, delegate(Match m)
+                {
+                    if (IsPrecededByPasswordNotPhoneKeyword(working, m.Index)) return m.Value;
+                    string formatted = NormalizePhoneNumberClean(m.Value);
+                    return string.IsNullOrEmpty(formatted) ? m.Value : formatted;
+                });
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return text;
+            }
+            return working;
+        }
+
+        private static bool IsPrecededByPasswordNotPhoneKeyword(string text, int index)
+        {
+            if (string.IsNullOrEmpty(text) || index <= 0) return false;
+            int start = Math.Max(0, index - 32);
+            string before = text.Substring(start, index - start).ToLowerInvariant().Replace('ё', 'е');
+            int lastBreak = before.LastIndexOfAny(new char[] { '.', ',', ';', '\r', '\n', '!' });
+            if (lastBreak >= 0) before = before.Substring(lastBreak + 1);
+
+            if (before.IndexOf("телефон", StringComparison.Ordinal) >= 0 ||
+                before.IndexOf("номер", StringComparison.Ordinal) >= 0 ||
+                before.IndexOf("phone", StringComparison.Ordinal) >= 0 ||
+                before.IndexOf("тел", StringComparison.Ordinal) >= 0)
+            {
+                return false;
+            }
+            return before.IndexOf("парол", StringComparison.Ordinal) >= 0 ||
+                   before.IndexOf("пасс", StringComparison.Ordinal) >= 0 ||
+                   before.IndexOf("pass", StringComparison.Ordinal) >= 0 ||
+                   before.IndexOf("pwd", StringComparison.Ordinal) >= 0 ||
+                   before.IndexOf("пин", StringComparison.Ordinal) >= 0 ||
+                   before.IndexOf("pin", StringComparison.Ordinal) >= 0;
+        }
+
+        private static string NormalizePhoneNumberClean(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+            string s = raw.Trim();
+            string digits = ExtractDigitsOnly(s);
+            if (digits.Length == 11 && (digits[0] == '7' || digits[0] == '8'))
+            {
+                return "+7 " + digits.Substring(1, 3) + " " + digits.Substring(4, 3) + "-" +
+                    digits.Substring(7, 2) + "-" + digits.Substring(9, 2);
+            }
+            if (digits.Length >= 10 && digits.Length <= 15 && s.StartsWith("+", StringComparison.Ordinal))
+            {
+                var sb = new StringBuilder(s.Length);
+                bool prevSpace = false;
+                for (int i = 0; i < s.Length; i++)
+                {
+                    char c = s[i];
+                    if ((c >= '0' && c <= '9') || c == '+' || c == '-')
+                    {
+                        sb.Append(c);
+                        prevSpace = false;
+                    }
+                    else if ((c == ' ' || c == '(' || c == ')') && !prevSpace && sb.Length > 0)
+                    {
+                        sb.Append(' ');
+                        prevSpace = true;
+                    }
+                }
+                return sb.ToString().Trim();
+            }
+            return string.Empty;
+        }
+
+        private static string ExtractDigitsOnly(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            var sb = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c >= '0' && c <= '9') sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        private static bool IsPrecededByBackRefModifier(string fullText, int keywordIndex)
+        {
+            if (string.IsNullOrEmpty(fullText) || keywordIndex <= 0) return false;
+            int start = Math.Max(0, keywordIndex - 24);
+            string before = fullText.Substring(start, keywordIndex - start).ToLowerInvariant().Replace('ё', 'е').TrimEnd();
+            return before.EndsWith("такой же", StringComparison.Ordinal) ||
+                   before.EndsWith("таким же", StringComparison.Ordinal) ||
+                   before.EndsWith("тот же", StringComparison.Ordinal) ||
+                   before.EndsWith("тем же", StringComparison.Ordinal) ||
+                   before.EndsWith("same", StringComparison.Ordinal);
+        }
+
+        private static string ResolveSamePasswordBackRefsInText(
+            string text,
+            Dictionary<string, string> refsDict)
+        {
+            if (string.IsNullOrEmpty(text) || refsDict == null || refsDict.Count == 0)
+            {
+                return text;
+            }
+
+            // Collect ordered positions of all existing [VAULT_SECRET_REF_N] markers in text
+            var refPositions = new List<KeyValuePair<int, string>>();
+            foreach (KeyValuePair<string, string> kv in refsDict)
+            {
+                int scan = 0;
+                while (scan < text.Length)
+                {
+                    int p = text.IndexOf(kv.Key, scan, StringComparison.OrdinalIgnoreCase);
+                    if (p < 0) break;
+                    refPositions.Add(new KeyValuePair<int, string>(p, kv.Key));
+                    scan = p + kv.Key.Length;
+                }
+            }
+            if (refPositions.Count == 0) return text;
+            refPositions.Sort(delegate(KeyValuePair<int, string> a, KeyValuePair<int, string> b)
+            {
+                return a.Key.CompareTo(b.Key);
+            });
+
+            return SamePasswordBackRefRegex.Replace(text, delegate(Match m)
+            {
+                if (ContainsStandaloneVaultRef(m.Value)) return m.Value;
+                string lowMatch = m.Value.ToLowerInvariant().Replace('ё', 'е');
+                bool asksForPrimary =
+                    lowMatch.IndexOf("основн", StringComparison.Ordinal) >= 0 ||
+                    lowMatch.IndexOf("главн", StringComparison.Ordinal) >= 0 ||
+                    lowMatch.IndexOf("перв", StringComparison.Ordinal) >= 0 ||
+                    lowMatch.IndexOf("primary", StringComparison.Ordinal) >= 0 ||
+                    lowMatch.IndexOf("main", StringComparison.Ordinal) >= 0 ||
+                    lowMatch.IndexOf("first", StringComparison.Ordinal) >= 0;
+
+                string chosenRef = null;
+                if (asksForPrimary)
+                {
+                    // Prefer ref closest to a primary mention before m.Index, else first extracted ref
+                    int priIdx = text.IndexOf("основн", StringComparison.OrdinalIgnoreCase);
+                    if (priIdx < 0) priIdx = text.IndexOf("primary", StringComparison.OrdinalIgnoreCase);
+                    if (priIdx >= 0 && priIdx < m.Index)
+                    {
+                        for (int i = 0; i < refPositions.Count; i++)
+                        {
+                            if (refPositions[i].Key >= priIdx && refPositions[i].Key < m.Index)
+                            {
+                                chosenRef = refPositions[i].Value;
+                                break;
+                            }
+                        }
+                    }
+                    if (chosenRef == null)
+                    {
+                        chosenRef = refPositions[0].Value;
+                    }
+                }
+                else
+                {
+                    // Most recent preceding [VAULT_SECRET_REF_N] strictly before this back-reference
+                    for (int i = refPositions.Count - 1; i >= 0; i--)
+                    {
+                        if (refPositions[i].Key < m.Index)
+                        {
+                            chosenRef = refPositions[i].Value;
+                            break;
+                        }
+                    }
+                    if (chosenRef == null && refsDict.Count == 1)
+                    {
+                        chosenRef = refPositions[0].Value;
+                    }
+                }
+
+                if (string.IsNullOrEmpty(chosenRef))
+                {
+                    return m.Value;
+                }
+                return "пароль " + chosenRef;
+            });
+        }
+
+        private static ParsedCompilePayload ExtractPayloadLocallyFromSanitized(
+            string sanitizedPrompt,
+            Dictionary<string, string> extractedRefs)
+        {
+            var payload = new ParsedCompilePayload();
+            if (string.IsNullOrWhiteSpace(sanitizedPrompt))
+            {
+                return payload;
+            }
+
+            List<string> clauses = SplitDictationIntoSemanticClauses(sanitizedPrompt);
+            int telegramDeclaredCount = 0;
+            string telegramCountClausePhone = string.Empty;
+            string telegramCountClauseSecretRef = string.Empty;
+            bool inTelegramEnumContext = false;
+            int tgEnumAddedCount = 0;
+            var standalonePhones = new List<string>();
+
+            for (int c = 0; c < clauses.Count; c++)
+            {
+                string clause = clauses[c];
+                if (string.IsNullOrWhiteSpace(clause)) continue;
+
+                // Optional owner name extraction ("меня зовут <Имя>")
+                if (string.IsNullOrEmpty(payload.Profile.OwnerName))
+                {
+                    string owner = TryExtractOwnerNameFromClause(clause);
+                    if (!string.IsNullOrEmpty(owner))
+                    {
+                        payload.Profile.OwnerName = owner;
+                    }
+                }
+
+                string clausePhone = ExtractFirstPhoneInText(clause);
+                string clauseSecretRef = ExtractFirstVaultRefInText(clause);
+                string clauseLow = clause.ToLowerInvariant().Replace('ё', 'е');
+
+                // Check for Telegram account count declaration (e.g. "у меня 3 аккаунта в телеграме", "всего у меня три телеграм аккаунта")
+                int tgCount = TryParseTelegramAccountCount(clause);
+                if (tgCount > telegramDeclaredCount)
+                {
+                    telegramDeclaredCount = tgCount;
+                    if (!string.IsNullOrEmpty(clausePhone))
+                    {
+                        telegramCountClausePhone = clausePhone;
+                    }
+                }
+
+                // 1. Email-based account extraction (COMBAT-R1-01 / COMBAT-R1-02: iterate ALL coordinated emails
+                // and bind each email's SecretRef to the FIRST [VAULT_SECRET_REF_N] after emailMatch end, falling back to preceding)
+                MatchCollection emailMatches = null;
+                try { emailMatches = EmailExtractRegex.Matches(clause); } catch { }
+                if (emailMatches != null && emailMatches.Count > 0)
+                {
+                    inTelegramEnumContext = false;
+                    string role;
+                    bool doNotUse;
+                    int prio;
+                    DetectAccountRoleFromClause(clauseLow, false, out role, out doNotUse, out prio);
+
+                    for (int emIdx = 0; emIdx < emailMatches.Count; emIdx++)
+                    {
+                        Match emailMatch = emailMatches[emIdx];
+                        if (emailMatch == null || !emailMatch.Success) continue;
+
+                        string email = emailMatch.Value.Trim();
+                        string emailSecretRef = ExtractVaultRefForEmailInClause(clause, emailMatch.Index + emailMatch.Length);
+
+                        var acc = new KbAccountEntry();
+                        acc.Login = email;
+                        acc.Services = InferServicesFromClauseAndEmail(clauseLow, email);
+                        acc.AccountRole = role;
+                        acc.DoNotUseByDefault = doNotUse;
+                        acc.Priority = prio;
+                        acc.PhoneNumber = clausePhone;
+                        acc.Alias = BuildDescriptiveAccountAlias(role, acc.Services, email, payload.Accounts);
+                        acc.Notes = TruncateInline(StripVaultRefTokens(clause), 180);
+
+                        var pa = new ParsedIncomingAccount();
+                        pa.Entry = acc;
+                        pa.SecretRef = emailSecretRef;
+                        payload.Accounts.Add(pa);
+                    }
+                    continue;
+                }
+
+                // 2. Telegram-specific account clause (phone, @handle, password, or explicit role without email)
+                // COMBAT-R3-MIN-01 / COMBAT-R5-02: Carry forward active Telegram enumeration context across immediately following
+                // @handle/phone clauses after ANY Telegram account clause or count header (resetting on emails, non-Telegram services, and standalone facts).
+                string clauseNorm = NormalizeLookupKey(clause);
+                bool explicitMentionsTelegram = ContainsTelegramAccountCue(clauseNorm);
+                bool mentionsOtherService = !explicitMentionsTelegram && ContainsNonTelegramServiceCue(clauseLow);
+                if (mentionsOtherService)
+                {
+                    inTelegramEnumContext = false;
+                }
+                if (tgCount > 0 || explicitMentionsTelegram)
+                {
+                    inTelegramEnumContext = true;
+                }
+
+                var tgHandleMatches = new List<Match>(4);
+                var seenTgHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                string tgHandle = string.Empty;
+                try
+                {
+                    MatchCollection hmc = HandleExtractRegex.Matches(clause);
+                    for (int h = 0; h < hmc.Count; h++)
+                    {
+                        if (hmc[h].Success)
+                        {
+                            string hv = hmc[h].Value.Trim();
+                            if (seenTgHandles.Add(hv))
+                            {
+                                tgHandleMatches.Add(hmc[h]);
+                                if (tgHandle.Length == 0) tgHandle = hv;
+                            }
+                        }
+                    }
+                }
+                catch { }
+                bool hasHandleInClause = tgHandleMatches.Count > 0;
+
+                bool inheritedTelegramContext = false;
+                if (!explicitMentionsTelegram && inTelegramEnumContext && !mentionsOtherService &&
+                    (telegramDeclaredCount <= 0 || tgEnumAddedCount < telegramDeclaredCount))
+                {
+                    bool isExplicitMyPhoneFact = clauseLow.IndexOf("мой телефон", StringComparison.Ordinal) >= 0 &&
+                                                 string.IsNullOrEmpty(clauseSecretRef) && !hasHandleInClause;
+                    if (!isExplicitMyPhoneFact &&
+                        (hasHandleInClause ||
+                         (!string.IsNullOrEmpty(clausePhone) &&
+                          (!string.IsNullOrEmpty(clauseSecretRef) ||
+                           ContainsBackupRequestCue(clause) ||
+                           ContainsWorkAccountCue(clauseNorm) ||
+                           ContainsPrimaryAccountCue(clause)))))
+                    {
+                        inheritedTelegramContext = true;
+                    }
+                }
+
+                bool mentionsTelegram = explicitMentionsTelegram || inheritedTelegramContext;
+                if (mentionsTelegram &&
+                    (!string.IsNullOrEmpty(clausePhone) || !string.IsNullOrEmpty(clauseSecretRef) ||
+                     hasHandleInClause || tgCount > 0))
+                {
+                    bool hasExplicitTgRole = ContainsBackupRequestCue(clause) || ContainsWorkAccountCue(clauseNorm);
+                    bool hasSpecificTgIdentity = !string.IsNullOrEmpty(clausePhone) || !string.IsNullOrEmpty(tgHandle) || hasExplicitTgRole;
+
+                    if (tgCount > 0 && !hasSpecificTgIdentity)
+                    {
+                        // Count-declaration clause (e.g. "всего у меня три телеграм аккаунта, пароль такой же"):
+                        // propagate its SecretRef onto existing passwordless Telegram account(s) rather than spawning a nameless duplicate.
+                        if (!string.IsNullOrEmpty(clauseSecretRef))
+                        {
+                            if (string.IsNullOrEmpty(telegramCountClauseSecretRef))
+                            {
+                                telegramCountClauseSecretRef = clauseSecretRef;
+                            }
+                            for (int k = 0; k < payload.Accounts.Count; k++)
+                            {
+                                ParsedIncomingAccount existingPa = payload.Accounts[k];
+                                if (existingPa != null && existingPa.Entry != null &&
+                                    string.IsNullOrEmpty(existingPa.SecretRef) &&
+                                    (existingPa.Entry.AccountRole == KbAccountEntry.RoleTelegram ||
+                                     AccountHasService(existingPa.Entry, "telegram")))
+                                {
+                                    existingPa.SecretRef = clauseSecretRef;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    // If this clause has a specific Telegram identity (phone, handle(s), password, or backup/work cue)
+                    if (hasSpecificTgIdentity || !string.IsNullOrEmpty(clauseSecretRef))
+                    {
+                        string role;
+                        bool doNotUse;
+                        int prio;
+                        DetectAccountRoleFromClause(clauseLow, true, out role, out doNotUse, out prio);
+
+                        if (tgHandleMatches.Count > 1)
+                        {
+                            // COMBAT-R6-02: Emit one Telegram KbAccountEntry per distinct @handle in a plain comma/conjunction list
+                            // (e.g. "Мои телеграм аккаунты: @adv_tg1, @adv_tg2, @adv_tg3, @adv_tg4"), binding per-handle SecretRef when present.
+                            int lastHandleEnd = tgHandleMatches[tgHandleMatches.Count - 1].Index + tgHandleMatches[tgHandleMatches.Count - 1].Length;
+                            string sharedTrailingRef = lastHandleEnd < clause.Length
+                                ? ExtractFirstVaultRefInText(clause.Substring(lastHandleEnd))
+                                : string.Empty;
+                            bool hasAnyPerHandleRef = false;
+                            for (int h = 0; h < tgHandleMatches.Count - 1; h++)
+                            {
+                                int hEnd = tgHandleMatches[h].Index + tgHandleMatches[h].Length;
+                                int nextStart = tgHandleMatches[h + 1].Index;
+                                if (nextStart > hEnd && !string.IsNullOrEmpty(ExtractFirstVaultRefInText(clause.Substring(hEnd, nextStart - hEnd))))
+                                {
+                                    hasAnyPerHandleRef = true;
+                                    break;
+                                }
+                            }
+
+                            for (int h = 0; h < tgHandleMatches.Count; h++)
+                            {
+                                Match hm = tgHandleMatches[h];
+                                string curHandle = hm.Value.Trim();
+                                int segStart = hm.Index;
+                                int segEnd = (h + 1 < tgHandleMatches.Count) ? tgHandleMatches[h + 1].Index : clause.Length;
+                                string localSeg = clause.Substring(segStart, segEnd - segStart);
+                                string localPhone = ExtractFirstPhoneInText(localSeg);
+                                string localRef = ExtractFirstVaultRefInText(localSeg);
+                                if (string.IsNullOrEmpty(localRef) && !hasAnyPerHandleRef && !string.IsNullOrEmpty(sharedTrailingRef))
+                                {
+                                    localRef = sharedTrailingRef;
+                                }
+
+                                var acc = new KbAccountEntry();
+                                acc.Services.Add("telegram");
+                                acc.AccountRole = role;
+                                acc.DoNotUseByDefault = doNotUse;
+                                acc.Priority = prio;
+                                acc.PhoneNumber = localPhone;
+                                acc.Login = curHandle;
+                                acc.Alias = BuildTelegramAlias(clauseLow, curHandle, localPhone, payload.Accounts);
+                                acc.Notes = TruncateInline(StripVaultRefTokens(clause), 180);
+
+                                var pa = new ParsedIncomingAccount();
+                                pa.Entry = acc;
+                                pa.SecretRef = localRef;
+                                payload.Accounts.Add(pa);
+                                tgEnumAddedCount++;
+                            }
+                            if (telegramDeclaredCount > 0 && tgEnumAddedCount >= telegramDeclaredCount)
+                            {
+                                inTelegramEnumContext = false;
+                            }
+                        }
+                        else
+                        {
+                            var acc = new KbAccountEntry();
+                            acc.Services.Add("telegram");
+                            acc.AccountRole = role;
+                            acc.DoNotUseByDefault = doNotUse;
+                            acc.Priority = prio;
+                            acc.PhoneNumber = clausePhone;
+                            acc.Login = !string.IsNullOrEmpty(tgHandle) ? tgHandle : clausePhone;
+                            acc.Alias = BuildTelegramAlias(clauseLow, tgHandle, clausePhone, payload.Accounts);
+                            acc.Notes = TruncateInline(StripVaultRefTokens(clause), 180);
+
+                            var pa = new ParsedIncomingAccount();
+                            pa.Entry = acc;
+                            pa.SecretRef = clauseSecretRef;
+                            payload.Accounts.Add(pa);
+                            tgEnumAddedCount++;
+                            if (telegramDeclaredCount > 0 && tgEnumAddedCount >= telegramDeclaredCount)
+                            {
+                                inTelegramEnumContext = false;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // 3. Any other clause with a vaulted password ref -> attach to preceding passwordless account if continuation, else heuristic account
+                if (!string.IsNullOrEmpty(clauseSecretRef))
+                {
+                    if (string.IsNullOrEmpty(clausePhone) &&
+                        payload.Accounts.Count > 0 &&
+                        string.IsNullOrEmpty(payload.Accounts[payload.Accounts.Count - 1].SecretRef) &&
+                        IsPasswordOnlyContinuationClause(clause))
+                    {
+                        payload.Accounts[payload.Accounts.Count - 1].SecretRef = clauseSecretRef;
+                        continue;
+                    }
+
+                    inTelegramEnumContext = false;
+                    KbAccountEntry acc = BuildHeuristicAccountFromText(clause);
+                    string role;
+                    bool doNotUse;
+                    int prio;
+                    DetectAccountRoleFromClause(clauseLow, false, out role, out doNotUse, out prio);
+                    acc.AccountRole = role;
+                    acc.DoNotUseByDefault = doNotUse;
+                    acc.Priority = prio;
+                    if (!string.IsNullOrEmpty(clausePhone))
+                    {
+                        acc.PhoneNumber = clausePhone;
+                    }
+                    var pa = new ParsedIncomingAccount();
+                    pa.Entry = acc;
+                    pa.SecretRef = clauseSecretRef;
+                    payload.Accounts.Add(pa);
+                    continue;
+                }
+
+                // Non-account / standalone fact clauses terminate Telegram enumeration context
+                inTelegramEnumContext = false;
+
+                // 4. Standalone phone number fact (e.g. "мой телефон +7 999 123-45-67")
+                if (!string.IsNullOrEmpty(clausePhone))
+                {
+                    standalonePhones.Add(clausePhone);
+                    var pf = new KbFactEntry();
+                    pf.Category = "general";
+                    pf.Key = "Мой телефон";
+                    pf.Value = clausePhone;
+                    pf.Tags.Add("телефон");
+                    pf.Tags.Add("phone");
+                    payload.Facts.Add(pf);
+                    continue;
+                }
+
+                // 5. Contacts / Apps / Preference facts
+                string cleanClause = StripVaultRefTokens(clause).Trim();
+                if (cleanClause.Length < 4) continue;
+
+                KbContactEntry contact = TryParseHeuristicContact(cleanClause);
+                if (contact != null)
+                {
+                    payload.Contacts.Add(contact);
+                    continue;
+                }
+
+                KbAppEntry app = TryParseHeuristicApp(cleanClause);
+                if (app != null)
+                {
+                    payload.Apps.Add(app);
+                    continue;
+                }
+
+                if (cleanClause.Length >= 10 &&
+                    (clauseLow.IndexOf("предпочита", StringComparison.Ordinal) >= 0 ||
+                     clauseLow.IndexOf("всегда ", StringComparison.Ordinal) >= 0 ||
+                     clauseLow.IndexOf("обычно ", StringComparison.Ordinal) >= 0 ||
+                     clauseLow.IndexOf("проект", StringComparison.Ordinal) >= 0 ||
+                     clauseLow.IndexOf("использую ", StringComparison.Ordinal) >= 0 ||
+                     clauseLow.IndexOf("работаю ", StringComparison.Ordinal) >= 0 ||
+                     clauseLow.IndexOf("prefer", StringComparison.Ordinal) >= 0))
+                {
+                    payload.Facts.Add(BuildHeuristicFact(cleanClause));
+                }
+            }
+
+            // Reconcile standalone "мой телефон" onto primary account if it has no phone yet
+            if (standalonePhones.Count > 0)
+            {
+                for (int i = 0; i < payload.Accounts.Count; i++)
+                {
+                    KbAccountEntry a = payload.Accounts[i].Entry;
+                    if (a != null && a.AccountRole == KbAccountEntry.RolePrimary && string.IsNullOrEmpty(a.PhoneNumber))
+                    {
+                        a.PhoneNumber = standalonePhones[0];
+                        break;
+                    }
+                }
+            }
+
+            // Materialize declared Telegram account count (e.g. "у меня 3 аккаунта в телеграме")
+            if (telegramDeclaredCount > 0)
+            {
+                int existingTg = 0;
+                for (int i = 0; i < payload.Accounts.Count; i++)
+                {
+                    ParsedIncomingAccount paExisting = payload.Accounts[i];
+                    KbAccountEntry a = paExisting != null ? paExisting.Entry : null;
+                    if (a != null && (a.AccountRole == KbAccountEntry.RoleTelegram || AccountHasService(a, "telegram")))
+                    {
+                        existingTg++;
+                        if (string.IsNullOrEmpty(paExisting.SecretRef) && !string.IsNullOrEmpty(telegramCountClauseSecretRef))
+                        {
+                            paExisting.SecretRef = telegramCountClauseSecretRef;
+                        }
+                    }
+                }
+
+                for (int n = existingTg + 1; n <= telegramDeclaredCount; n++)
+                {
+                    var tgAcc = new KbAccountEntry();
+                    tgAcc.Alias = "Telegram #" + n.ToString(CultureInfo.InvariantCulture);
+                    tgAcc.Services.Add("telegram");
+                    tgAcc.AccountRole = KbAccountEntry.RoleTelegram;
+                    tgAcc.Priority = DefaultPriorityForRole(KbAccountEntry.RoleTelegram);
+                    tgAcc.DoNotUseByDefault = false;
+                    if (n == 1 && !string.IsNullOrEmpty(telegramCountClausePhone))
+                    {
+                        tgAcc.PhoneNumber = telegramCountClausePhone;
+                        tgAcc.Login = telegramCountClausePhone;
+                    }
+                    tgAcc.Notes = "Аккаунт Telegram (" + n.ToString(CultureInfo.InvariantCulture) + " из " +
+                        telegramDeclaredCount.ToString(CultureInfo.InvariantCulture) + ")";
+
+                    var pa = new ParsedIncomingAccount();
+                    pa.Entry = tgAcc;
+                    pa.SecretRef = (n == 1 && !string.IsNullOrEmpty(telegramCountClauseSecretRef))
+                        ? telegramCountClauseSecretRef
+                        : string.Empty;
+                    payload.Accounts.Add(pa);
+                }
+
+                var tgFact = new KbFactEntry();
+                tgFact.Category = "general";
+                tgFact.Key = "Аккаунты Telegram";
+                tgFact.Value = "Всего аккаунтов Telegram: " + telegramDeclaredCount.ToString(CultureInfo.InvariantCulture);
+                tgFact.Tags.Add("telegram");
+                tgFact.Tags.Add("телеграм");
+                tgFact.Tags.Add("аккаунты");
+                payload.Facts.Add(tgFact);
+            }
+
+            // Safety: if there were extracted secrets not yet assigned to any account, ensure at least one binding exists
+            if (extractedRefs != null && extractedRefs.Count > 0 && payload.Accounts.Count == 0)
+            {
+                KbAccountEntry fallbackAcc = BuildHeuristicAccountFromText(sanitizedPrompt);
+                var pa = new ParsedIncomingAccount();
+                pa.Entry = fallbackAcc;
+                pa.SecretRef = ExtractFirstVaultRefInText(sanitizedPrompt);
+                payload.Accounts.Add(pa);
+            }
+
+            return payload;
+        }
+
+        private static void MergeLocalSupplementIntoPayload(ParsedCompilePayload target, ParsedCompilePayload local)
+        {
+            if (target == null || local == null) return;
+            MergeProfileInto(target.Profile, local.Profile, true);
+
+            for (int i = 0; i < local.Accounts.Count; i++)
+            {
+                ParsedIncomingAccount loc = local.Accounts[i];
+                if (loc == null || loc.Entry == null) continue;
+
+                ParsedIncomingAccount match = null;
+                for (int j = 0; j < target.Accounts.Count; j++)
+                {
+                    ParsedIncomingAccount existing = target.Accounts[j];
+                    if (existing == null || existing.Entry == null) continue;
+                    if (!string.IsNullOrEmpty(loc.Entry.Login) && !string.IsNullOrEmpty(existing.Entry.Login) &&
+                        string.Equals(loc.Entry.Login, existing.Entry.Login, StringComparison.OrdinalIgnoreCase))
+                    {
+                        match = existing;
+                        break;
+                    }
+                    if (!string.IsNullOrEmpty(loc.Entry.PhoneNumber) && !string.IsNullOrEmpty(existing.Entry.PhoneNumber) &&
+                        string.Equals(loc.Entry.PhoneNumber, existing.Entry.PhoneNumber, StringComparison.Ordinal) &&
+                        AccountHasService(existing.Entry, "telegram") && AccountHasService(loc.Entry, "telegram"))
+                    {
+                        match = existing;
+                        break;
+                    }
+                    if (!string.IsNullOrEmpty(loc.Entry.Alias) && !string.IsNullOrEmpty(existing.Entry.Alias) &&
+                        string.Equals(NormalizeLookupKey(loc.Entry.Alias), NormalizeLookupKey(existing.Entry.Alias), StringComparison.Ordinal))
+                    {
+                        match = existing;
+                        break;
+                    }
+                }
+
+                if (match != null)
+                {
+                    if (string.IsNullOrEmpty(match.Entry.PhoneNumber) && !string.IsNullOrEmpty(loc.Entry.PhoneNumber))
+                    {
+                        match.Entry.PhoneNumber = loc.Entry.PhoneNumber;
+                    }
+                    if (loc.Entry.DoNotUseByDefault)
+                    {
+                        match.Entry.DoNotUseByDefault = true;
+                        match.Entry.AccountRole = KbAccountEntry.RoleBackupDoNotUse;
+                        match.Entry.Priority = 10;
+                    }
+                    else if (match.Entry.AccountRole == KbAccountEntry.RoleSecondary &&
+                             loc.Entry.AccountRole != KbAccountEntry.RoleSecondary)
+                    {
+                        match.Entry.AccountRole = loc.Entry.AccountRole;
+                        match.Entry.Priority = loc.Entry.Priority > 0 ? loc.Entry.Priority : DefaultPriorityForRole(loc.Entry.AccountRole);
+                    }
+                    if (string.IsNullOrEmpty(match.SecretRef) && !string.IsNullOrEmpty(loc.SecretRef))
+                    {
+                        match.SecretRef = loc.SecretRef;
+                    }
+                    match.Entry.Services = UnionStrings(match.Entry.Services, loc.Entry.Services, 16);
+                }
+                else
+                {
+                    target.Accounts.Add(loc);
+                }
+            }
+
+            // Preserve Telegram count facts if LLM omitted them
+            for (int i = 0; i < local.Facts.Count; i++)
+            {
+                KbFactEntry lf = local.Facts[i];
+                if (lf == null) continue;
+                bool exists = false;
+                for (int j = 0; j < target.Facts.Count; j++)
+                {
+                    if (target.Facts[j] != null &&
+                        string.Equals(NormalizeLookupKey(target.Facts[j].Key), NormalizeLookupKey(lf.Key), StringComparison.Ordinal))
+                    {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) target.Facts.Add(lf);
+            }
+        }
+
+        private static List<string> SplitDictationIntoSemanticClauses(string text)
+        {
+            var rawSentences = new List<string>(8);
+            var cur = new StringBuilder(text.Length);
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i];
+                if (ch == '\r' || ch == '\n' || ch == ';')
+                {
+                    if (cur.Length > 0)
+                    {
+                        rawSentences.Add(cur.ToString().Trim());
+                        cur.Length = 0;
+                    }
+                    continue;
+                }
+
+                cur.Append(ch);
+                if (ch == '.' || ch == '!' || ch == '?')
+                {
+                    bool followedBySpaceOrEnd = (i + 1 >= text.Length) || char.IsWhiteSpace(text[i + 1]);
+                    bool precededByDigitOrEmail = false;
+                    if (ch == '.' && i > 0 && i + 1 < text.Length && !char.IsWhiteSpace(text[i + 1]))
+                    {
+                        precededByDigitOrEmail = true;
+                    }
+                    if (followedBySpaceOrEnd && !precededByDigitOrEmail)
+                    {
+                        rawSentences.Add(cur.ToString().Trim());
+                        cur.Length = 0;
+                    }
+                }
+            }
+            if (cur.Length > 0)
+            {
+                rawSentences.Add(cur.ToString().Trim());
+            }
+
+            // Stage 2 (COMBAT-R1-01): Sub-split comma-delimited run-on clauses right after [VAULT_SECRET_REF_N]
+            // followed by comma/conjunction AND before clause starters (", на номере", ", всего у меня", ", а ")
+            // without EVER splitting inside "<count> телеграм*" phrases.
+            var runOnExpanded = new List<string>(rawSentences.Count + 6);
+            for (int i = 0; i < rawSentences.Count; i++)
+            {
+                string s = rawSentences[i];
+                if (string.IsNullOrWhiteSpace(s)) continue;
+                List<string> pieces = SubSplitRunOnDictationClause(s);
+                for (int p = 0; p < pieces.Count; p++)
+                {
+                    if (!string.IsNullOrWhiteSpace(pieces[p]))
+                    {
+                        runOnExpanded.Add(pieces[p]);
+                    }
+                }
+            }
+
+            // Stage 3 (COMBAT-R1-01 / COMBAT-R1-02): Sub-split clauses containing 2+ distinct emails UNLESS
+            // consecutive emails are joined purely by a list coordinator (",", "и", "или", "and", "плюс").
+            var finalClauses = new List<string>(runOnExpanded.Count + 4);
+            for (int i = 0; i < runOnExpanded.Count; i++)
+            {
+                string s = runOnExpanded[i];
+                if (string.IsNullOrWhiteSpace(s)) continue;
+
+                MatchCollection ems = null;
+                try { ems = EmailExtractRegex.Matches(s); } catch { }
+                if (ems == null || ems.Count <= 1)
+                {
+                    finalClauses.Add(s);
+                    continue;
+                }
+
+                int splitStart = 0;
+                for (int e = 1; e < ems.Count; e++)
+                {
+                    int prevEnd = ems[e - 1].Index + ems[e - 1].Length;
+                    int nextStart = ems[e].Index;
+                    if (nextStart > prevEnd)
+                    {
+                        string between = s.Substring(prevEnd, nextStart - prevEnd);
+                        if (EmailListCoordinatorRegex.IsMatch(between))
+                        {
+                            // Keep coordinated emails together so ALL inherit shared role & SecretRef
+                            continue;
+                        }
+                    }
+
+                    int cutPos = FindAccountClauseSplitPoint(s, prevEnd, nextStart);
+                    if (cutPos > splitStart && cutPos < s.Length)
+                    {
+                        string part = s.Substring(splitStart, cutPos - splitStart).Trim(',', ' ', '\t');
+                        if (part.Length > 0) finalClauses.Add(part);
+                        splitStart = cutPos;
+                    }
+                }
+                if (splitStart < s.Length)
+                {
+                    string tail = s.Substring(splitStart).Trim(',', ' ', '\t');
+                    if (tail.Length > 0) finalClauses.Add(tail);
+                }
+            }
+
+            return finalClauses;
+        }
+
+        private static List<string> SubSplitRunOnDictationClause(string sentence)
+        {
+            var result = new List<string>(4);
+            if (string.IsNullOrWhiteSpace(sentence)) return result;
+
+            var cutPoints = new List<int>(6);
+
+            // Collect protected spans of "<count> телеграм*" so we NEVER split inside them
+            var protectedSpans = new List<KeyValuePair<int, int>>();
+            try
+            {
+                MatchCollection tgMatches = TelegramCountRegex.Matches(sentence);
+                for (int i = 0; i < tgMatches.Count; i++)
+                {
+                    if (tgMatches[i].Success)
+                    {
+                        protectedSpans.Add(new KeyValuePair<int, int>(tgMatches[i].Index, tgMatches[i].Index + tgMatches[i].Length));
+                    }
+                }
+            }
+            catch { }
+
+            // 1. Cut right after [VAULT_SECRET_REF_N] followed by comma or clause-switching conjunction
+            try
+            {
+                MatchCollection refMatches = VaultRefTokenRegex.Matches(sentence);
+                for (int i = 0; i < refMatches.Count; i++)
+                {
+                    if (!refMatches[i].Success) continue;
+                    int refEnd = refMatches[i].Index + refMatches[i].Length;
+                    int p = refEnd;
+                    while (p < sentence.Length && char.IsWhiteSpace(sentence[p])) p++;
+                    if (p >= sentence.Length) continue;
+
+                    if (sentence[p] == ',')
+                    {
+                        int afterComma = p + 1;
+                        while (afterComma < sentence.Length && (sentence[afterComma] == ',' || char.IsWhiteSpace(sentence[afterComma])))
+                        {
+                            afterComma++;
+                        }
+                        if (afterComma < sentence.Length &&
+                            !IsPositionStrictlyInsideSpans(afterComma, protectedSpans) &&
+                            !IsSameAccountTrailingQualifier(sentence, afterComma))
+                        {
+                            cutPoints.Add(afterComma);
+                        }
+                    }
+                    else
+                    {
+                        string remLow = sentence.Substring(p).ToLowerInvariant().Replace('ё', 'е');
+                        bool isConjSwitch =
+                            (remLow.StartsWith("а ", StringComparison.Ordinal) && !remLow.StartsWith("а не ", StringComparison.Ordinal)) ||
+                            remLow.StartsWith("но ", StringComparison.Ordinal) ||
+                            remLow.StartsWith("еще ", StringComparison.Ordinal) ||
+                            remLow.StartsWith("также ", StringComparison.Ordinal) ||
+                            remLow.StartsWith("плюс ", StringComparison.Ordinal) ||
+                            remLow.StartsWith("and my ", StringComparison.Ordinal) ||
+                            remLow.StartsWith("but ", StringComparison.Ordinal) ||
+                            remLow.StartsWith("also ", StringComparison.Ordinal);
+                        // COMBAT-R5-01 / COMBAT-R6-01: Split coordinated ("и рабочий ...") OR direct unpunctuated
+                        // role/ordinal account starters ("рабочий @...", "основной ...", "резервный ...", "второй ...")
+                        // immediately after [VAULT_SECRET_REF_N] when the following segment introduces a distinct phone/@handle/email.
+                        bool isCoordAccountSwitch =
+                            !isConjSwitch &&
+                            (IsCoordinatedAccountClauseStart(remLow) || IsCoordinatedAccountClauseStart("и " + remLow)) &&
+                            SegmentHasAccountIdentity(sentence, p);
+                        if ((isConjSwitch || isCoordAccountSwitch) &&
+                            sentence.Length - p >= 6 &&
+                            !IsPositionStrictlyInsideSpans(p, protectedSpans) &&
+                            !IsSameAccountTrailingQualifier(sentence, p))
+                        {
+                            cutPoints.Add(p);
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // 2. Cut before explicit comma clause starters (", на номере", ", всего у меня", ", а ", etc.)
+            try
+            {
+                MatchCollection starterMatches = RunOnCommaStarterRegex.Matches(sentence);
+                for (int i = 0; i < starterMatches.Count; i++)
+                {
+                    if (!starterMatches[i].Success) continue;
+                    int cut = starterMatches[i].Index + starterMatches[i].Length;
+                    if (cut > 0 && cut < sentence.Length && !IsPositionStrictlyInsideSpans(cut, protectedSpans))
+                    {
+                        cutPoints.Add(cut);
+                    }
+                }
+            }
+            catch { }
+
+            // 3 (COMBAT-R4-02). When sentence contains 2+ distinct @handles/phones, also split comma-delimited
+            // ordinal/role enumeration items (", второй @...", ", третий @...", ", рабочий ...", ", резервный +7...")
+            // ONLY when the segment after the comma carries a new account identity (handle/phone/email/ref),
+            // preserving single-account coordinated aliases like "+7 916 888-77-66 и хендл @ivan_backup_tg".
+            if (CountDistinctHandlesAndPhones(sentence) >= 2)
+            {
+                try
+                {
+                    MatchCollection enumMatches = RunOnCommaEnumStarterRegex.Matches(sentence);
+                    for (int i = 0; i < enumMatches.Count; i++)
+                    {
+                        if (!enumMatches[i].Success) continue;
+                        int cut = enumMatches[i].Index + enumMatches[i].Length;
+                        if (cut > 0 && cut < sentence.Length &&
+                            !IsPositionStrictlyInsideSpans(cut, protectedSpans) &&
+                            SegmentHasAccountIdentity(sentence, cut))
+                        {
+                            cutPoints.Add(cut);
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (cutPoints.Count == 0)
+            {
+                result.Add(sentence.Trim());
+                return result;
+            }
+
+            cutPoints.Sort();
+            int prev = 0;
+            for (int i = 0; i < cutPoints.Count; i++)
+            {
+                int cut = cutPoints[i];
+                if (cut <= prev || cut >= sentence.Length) continue;
+                string part = sentence.Substring(prev, cut - prev).Trim(',', ' ', '\t');
+                if (part.Length > 0) result.Add(part);
+                prev = cut;
+            }
+            if (prev < sentence.Length)
+            {
+                string tail = sentence.Substring(prev).Trim(',', ' ', '\t');
+                if (tail.Length > 0) result.Add(tail);
+            }
+            return result;
+        }
+
+        private static int CountDistinctHandlesAndPhones(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return 0;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                MatchCollection hm = HandleExtractRegex.Matches(text);
+                for (int i = 0; i < hm.Count; i++)
+                {
+                    if (hm[i].Success) seen.Add("h:" + hm[i].Value.Trim());
+                }
+            }
+            catch { }
+            try
+            {
+                MatchCollection pm = PhoneExtractRegex.Matches(text);
+                for (int i = 0; i < pm.Count; i++)
+                {
+                    if (pm[i].Success)
+                    {
+                        string norm = NormalizePhoneNumberClean(pm[i].Value);
+                        if (!string.IsNullOrEmpty(norm)) seen.Add("p:" + norm);
+                    }
+                }
+            }
+            catch { }
+            return seen.Count;
+        }
+
+        private static bool IsCoordinatedAccountClauseStart(string remLow)
+        {
+            if (string.IsNullOrEmpty(remLow)) return false;
+            string afterConj = string.Empty;
+            if (remLow.StartsWith("и ", StringComparison.Ordinal)) afterConj = remLow.Substring(2).TrimStart();
+            else if (remLow.StartsWith("and ", StringComparison.Ordinal)) afterConj = remLow.Substring(4).TrimStart();
+            else return false;
+            if (afterConj.Length < 4) return false;
+
+            string[] starters = new string[]
+            {
+                "резерв", "запасн", "бэкап", "бекап", "рабоч", "корпоратив", "основн", "главн",
+                "личн", "втор", "трет", "четверт", "дополнительн", "телеграм", "телег", "telegram",
+                "почт", "аккаунт", "backup", "reserve", "spare", "work", "primary", "personal", "main", "second", "third"
+            };
+            for (int i = 0; i < starters.Length; i++)
+            {
+                if (afterConj.StartsWith(starters[i], StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool SegmentHasAccountIdentity(string sentence, int startIdx)
+        {
+            if (string.IsNullOrEmpty(sentence) || startIdx < 0 || startIdx >= sentence.Length) return false;
+            int nextComma = sentence.IndexOf(',', startIdx);
+            string seg = nextComma >= 0 ? sentence.Substring(startIdx, nextComma - startIdx) : sentence.Substring(startIdx);
+            if (string.IsNullOrWhiteSpace(seg)) return false;
+            try
+            {
+                if (HandleExtractRegex.IsMatch(seg)) return true;
+                if (PhoneExtractRegex.IsMatch(seg)) return true;
+                if (EmailExtractRegex.IsMatch(seg)) return true;
+                if (VaultRefTokenRegex.IsMatch(seg)) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool IsPositionStrictlyInsideSpans(int pos, List<KeyValuePair<int, int>> spans)
+        {
+            if (spans == null || spans.Count == 0) return false;
+            for (int i = 0; i < spans.Count; i++)
+            {
+                if (pos > spans[i].Key && pos < spans[i].Value)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsSameAccountTrailingQualifier(string sentence, int startIdx)
+        {
+            if (string.IsNullOrEmpty(sentence) || startIdx < 0 || startIdx >= sentence.Length) return false;
+            string rest = sentence.Substring(startIdx);
+            int nextComma = rest.IndexOf(',');
+            string seg = nextComma >= 0 ? rest.Substring(0, nextComma).Trim() : rest.Trim();
+            if (seg.Length == 0) return true;
+
+            // If segment introduces a new email, phone, vault ref, or Telegram account, it is a NEW clause (do split!)
+            try
+            {
+                if (EmailExtractRegex.IsMatch(seg)) return false;
+                if (PhoneExtractRegex.IsMatch(seg)) return false;
+                if (VaultRefTokenRegex.IsMatch(seg)) return false;
+            }
+            catch { }
+
+            string segLow = seg.ToLowerInvariant().Replace('ё', 'е');
+            if (ContainsTelegramAccountCue(NormalizeLookupKey(segLow))) return false;
+
+            return segLow.StartsWith("это ", StringComparison.Ordinal) ||
+                   segLow.StartsWith("он ", StringComparison.Ordinal) ||
+                   segLow.StartsWith("она ", StringComparison.Ordinal) ||
+                   segLow.StartsWith("оно ", StringComparison.Ordinal) ||
+                   segLow.StartsWith("они ", StringComparison.Ordinal) ||
+                   segLow.StartsWith("его ", StringComparison.Ordinal) ||
+                   segLow.StartsWith("ее ", StringComparison.Ordinal) ||
+                   segLow.StartsWith("их ", StringComparison.Ordinal) ||
+                   segLow.StartsWith("котор", StringComparison.Ordinal) ||
+                   segLow.StartsWith("используй по умолчанию", StringComparison.Ordinal) ||
+                   segLow.StartsWith("используй ее", StringComparison.Ordinal) ||
+                   segLow.StartsWith("используй его", StringComparison.Ordinal) ||
+                   segLow.StartsWith("используй их", StringComparison.Ordinal) ||
+                   segLow.StartsWith("использовать по умолчанию", StringComparison.Ordinal) ||
+                   segLow.StartsWith("использовать ее", StringComparison.Ordinal) ||
+                   segLow.StartsWith("использовать его", StringComparison.Ordinal) ||
+                   segLow.StartsWith("use by default", StringComparison.Ordinal) ||
+                   segLow.StartsWith("use it by default", StringComparison.Ordinal) ||
+                   segLow.StartsWith("не используй", StringComparison.Ordinal) ||
+                   segLow.StartsWith("не использовать", StringComparison.Ordinal) ||
+                   segLow.StartsWith("не надо использовать", StringComparison.Ordinal) ||
+                   segLow.StartsWith("не трогай", StringComparison.Ordinal) ||
+                   segLow.StartsWith("только по запросу", StringComparison.Ordinal) ||
+                   segLow.StartsWith("do not use", StringComparison.Ordinal) ||
+                   segLow.StartsWith("don't use", StringComparison.Ordinal) ||
+                   segLow.StartsWith("dont use", StringComparison.Ordinal) ||
+                   segLow.StartsWith("which ", StringComparison.Ordinal);
+        }
+
+        private static int FindAccountClauseSplitPoint(string text, int prevEmailEnd, int nextEmailStart)
+        {
+            if (nextEmailStart <= prevEmailEnd) return prevEmailEnd;
+            string mid = text.Substring(prevEmailEnd, nextEmailStart - prevEmailEnd);
+            string midLow = mid.ToLowerInvariant().Replace('ё', 'е');
+
+            // Collect TelegramCountRegex spans inside mid so we NEVER split inside "<count> телеграм*"
+            var tgSpans = new List<KeyValuePair<int, int>>();
+            try
+            {
+                MatchCollection tgMatches = TelegramCountRegex.Matches(mid);
+                for (int i = 0; i < tgMatches.Count; i++)
+                {
+                    if (tgMatches[i].Success)
+                    {
+                        tgSpans.Add(new KeyValuePair<int, int>(tgMatches[i].Index, tgMatches[i].Index + tgMatches[i].Length));
+                    }
+                }
+            }
+            catch { }
+
+            int lastRefEnd = mid.LastIndexOf(VaultSecretRefSuffix, StringComparison.Ordinal);
+            int lastComma = mid.LastIndexOf(',');
+            int minStarterPos = lastRefEnd > 0 ? (lastRefEnd + 1) : (lastComma > 0 ? (lastComma + 1) : 0);
+
+            // Prefer splitting right before a role starter keyword preceding the next email (after any ref/comma belonging to prevEmail)
+            string[] starters = new string[]
+            {
+                "рабоч", "резерв", "запасн", "бэкап", "бекап", "основн", "вторая", "второй",
+                "дополнительн", "телеграм", "work", "backup", "reserve", "primary", "secondary"
+            };
+            int bestRel = -1;
+            for (int i = 0; i < starters.Length; i++)
+            {
+                int searchEnd = midLow.Length;
+                while (searchEnd > minStarterPos)
+                {
+                    int p = midLow.LastIndexOf(starters[i], searchEnd - 1, StringComparison.Ordinal);
+                    if (p < minStarterPos) break;
+                    searchEnd = p;
+
+                    // Require word boundary before starter
+                    if (p > 0 && char.IsLetterOrDigit(midLow[p - 1])) continue;
+                    // NEVER split inside a "<count> телеграм*" phrase
+                    if (IsPositionStrictlyInsideSpans(p, tgSpans)) continue;
+
+                    // Walk back to start of comma/whitespace if immediately before
+                    int walk = p;
+                    while (walk > minStarterPos && mid[walk - 1] == ' ') walk--;
+                    if (walk > minStarterPos && mid[walk - 1] == ',') walk--;
+                    if (IsPositionStrictlyInsideSpans(walk, tgSpans)) continue;
+
+                    if (walk > bestRel) bestRel = walk;
+                    break;
+                }
+            }
+            if (bestRel > 0)
+            {
+                return prevEmailEnd + bestRel;
+            }
+
+            // Otherwise split right after a [VAULT_SECRET_REF_N] or comma between the two emails
+            // (COMBAT-R2-02: if a same-account trailing qualifier like ", используй по умолчанию," sits between lastRefEnd and lastComma,
+            // keep that qualifier on prevEmail by splitting after lastComma instead of lastRefEnd!)
+            if (lastRefEnd > 0 && lastComma > lastRefEnd && !IsPositionStrictlyInsideSpans(lastComma + 1, tgSpans))
+            {
+                int afterRef = lastRefEnd + 1;
+                while (afterRef < lastComma && (mid[afterRef] == ',' || char.IsWhiteSpace(mid[afterRef]))) afterRef++;
+                if (afterRef < lastComma && IsSameAccountTrailingQualifier(mid, afterRef))
+                {
+                    return prevEmailEnd + lastComma + 1;
+                }
+            }
+            if (lastRefEnd > 0 && !IsPositionStrictlyInsideSpans(lastRefEnd + 1, tgSpans))
+            {
+                return prevEmailEnd + lastRefEnd + 1;
+            }
+            if (lastComma > 0 && !IsPositionStrictlyInsideSpans(lastComma + 1, tgSpans))
+            {
+                return prevEmailEnd + lastComma + 1;
+            }
+            int fallback = mid.Length / 2;
+            if (IsPositionStrictlyInsideSpans(fallback, tgSpans))
+            {
+                for (int i = 0; i < tgSpans.Count; i++)
+                {
+                    if (fallback > tgSpans[i].Key && fallback < tgSpans[i].Value)
+                    {
+                        fallback = tgSpans[i].Key;
+                        break;
+                    }
+                }
+            }
+            return prevEmailEnd + fallback;
+        }
+
+        private static string ExtractVaultRefForEmailInClause(string clause, int emailEndIndex)
+        {
+            if (string.IsNullOrWhiteSpace(clause)) return string.Empty;
+            try
+            {
+                if (emailEndIndex >= 0 && emailEndIndex < clause.Length)
+                {
+                    Match after = VaultRefTokenRegex.Match(clause, emailEndIndex);
+                    if (after.Success)
+                    {
+                        return NormalizeVaultRefToken(after.Value);
+                    }
+                }
+                Match any = VaultRefTokenRegex.Match(clause);
+                if (any.Success)
+                {
+                    return NormalizeVaultRefToken(any.Value);
+                }
+            }
+            catch { }
+            return string.Empty;
+        }
+
+        private static bool IsPasswordOnlyContinuationClause(string clause)
+        {
+            if (string.IsNullOrWhiteSpace(clause)) return false;
+            string stripped = StripVaultRefTokens(clause).ToLowerInvariant().Replace('ё', 'е');
+            string[] words = stripped.Split(new char[] { ' ', '\t', ',', '.', ':', ';', '-', '—', '–', '!', '?' }, StringSplitOptions.RemoveEmptyEntries);
+            if (words.Length == 0 || words.Length > 6) return false;
+            bool hasPassWord = false;
+            for (int i = 0; i < words.Length; i++)
+            {
+                string w = words[i];
+                if (!PasswordOnlyContinuationWords.Contains(w))
+                {
+                    return false;
+                }
+                if (w.StartsWith("парол", StringComparison.Ordinal) ||
+                    w.StartsWith("пасс", StringComparison.Ordinal) ||
+                    w == "пвд" || w == "pass" || w == "password" || w == "pwd")
+                {
+                    hasPassWord = true;
+                }
+            }
+            return hasPassWord;
+        }
+
+        private static void DetectAccountRoleFromClause(
+            string clauseLow,
+            bool isTelegramDefault,
+            out string role,
+            out bool doNotUseByDefault,
+            out int priority)
+        {
+            role = isTelegramDefault ? KbAccountEntry.RoleTelegram : KbAccountEntry.RoleSecondary;
+            doNotUseByDefault = false;
+
+            bool hasDoNotUse =
+                clauseLow.IndexOf("не использовать", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("не надо использовать", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("не стоит использовать", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("не используй", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("не трогать", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("не трогай", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("только по запросу", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("do not use", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("don't use", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("dont use", StringComparison.Ordinal) >= 0;
+
+            bool hasBackupWord =
+                clauseLow.IndexOf("резерв", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("запасн", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("бэкап", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("бекап", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("backup", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("reserve", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("spare", StringComparison.Ordinal) >= 0;
+
+            if (hasDoNotUse || hasBackupWord)
+            {
+                role = KbAccountEntry.RoleBackupDoNotUse;
+                doNotUseByDefault = true;
+                priority = 10;
+                return;
+            }
+
+            if (isTelegramDefault)
+            {
+                bool hasWorkTg =
+                    clauseLow.IndexOf("рабоч", StringComparison.Ordinal) >= 0 ||
+                    clauseLow.IndexOf("корпоратив", StringComparison.Ordinal) >= 0 ||
+                    clauseLow.IndexOf("офисн", StringComparison.Ordinal) >= 0 ||
+                    ContainsWholeWordToken(clauseLow, "work") ||
+                    ContainsWholeWordToken(clauseLow, "corp");
+                if (hasWorkTg)
+                {
+                    role = KbAccountEntry.RoleWork;
+                    priority = DefaultPriorityForRole(KbAccountEntry.RoleWork);
+                    return;
+                }
+
+                role = KbAccountEntry.RoleTelegram;
+                bool isMainTg = clauseLow.IndexOf("основн", StringComparison.Ordinal) >= 0 ||
+                                clauseLow.IndexOf("главн", StringComparison.Ordinal) >= 0 ||
+                                clauseLow.IndexOf("по умолчанию", StringComparison.Ordinal) >= 0 ||
+                                clauseLow.IndexOf("by default", StringComparison.Ordinal) >= 0 ||
+                                clauseLow.IndexOf("primary", StringComparison.Ordinal) >= 0 ||
+                                clauseLow.IndexOf("main", StringComparison.Ordinal) >= 0 ||
+                                ContainsWholeWordToken(clauseLow, "default");
+                // COMBAT-R4-01 / COMBAT-R5-02: Primary/default Telegram priority=85 (above RoleWork=80, below global RolePrimary=100)
+                priority = isMainTg ? 85 : DefaultPriorityForRole(KbAccountEntry.RoleTelegram);
+                return;
+            }
+
+            bool hasPrimaryWord =
+                clauseLow.IndexOf("основн", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("главн", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("primary", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("main", StringComparison.Ordinal) >= 0 ||
+                (clauseLow.IndexOf("по умолчанию", StringComparison.Ordinal) >= 0 && !hasDoNotUse);
+
+            if (hasPrimaryWord)
+            {
+                role = KbAccountEntry.RolePrimary;
+                priority = DefaultPriorityForRole(KbAccountEntry.RolePrimary);
+                return;
+            }
+
+            bool hasWorkWord =
+                clauseLow.IndexOf("рабоч", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("корпоратив", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("офисн", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("work", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("corp", StringComparison.Ordinal) >= 0;
+
+            if (hasWorkWord)
+            {
+                role = KbAccountEntry.RoleWork;
+                priority = DefaultPriorityForRole(KbAccountEntry.RoleWork);
+                return;
+            }
+
+            priority = DefaultPriorityForRole(role);
+        }
+
+        private static List<string> InferServicesFromClauseAndEmail(string clauseLow, string email)
+        {
+            var services = new List<string>(4);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            int at = email.IndexOf('@');
+            if (at > 0 && at + 1 < email.Length)
+            {
+                string dom = email.Substring(at + 1).ToLowerInvariant();
+                if (dom == "gmail.com" || dom == "googlemail.com")
+                {
+                    if (seen.Add("gmail")) services.Add("gmail");
+                    if (seen.Add("google")) services.Add("google");
+                }
+                else if (dom == "yandex.ru" || dom == "ya.ru" || dom == "yandex.com")
+                {
+                    if (seen.Add("yandex")) services.Add("yandex");
+                }
+                else if (dom == "mail.ru" || dom == "bk.ru" || dom == "list.ru" || dom == "inbox.ru")
+                {
+                    if (seen.Add("mail.ru")) services.Add("mail.ru");
+                }
+                else if (dom == "outlook.com" || dom == "hotmail.com" || dom == "live.com")
+                {
+                    if (seen.Add("outlook")) services.Add("outlook");
+                    if (seen.Add("microsoft")) services.Add("microsoft");
+                }
+                else if (dom == "icloud.com" || dom == "me.com")
+                {
+                    if (seen.Add("icloud")) services.Add("icloud");
+                }
+                else if (dom == "proton.me" || dom == "protonmail.com")
+                {
+                    if (seen.Add("proton")) services.Add("proton");
+                }
+                else
+                {
+                    if (seen.Add(dom)) services.Add(dom);
+                }
+            }
+
+            string[] extraServices = new string[]
+            {
+                "github", "gitlab", "telegram", "discord", "slack", "notion", "figma",
+                "steam", "openai", "claude", "anthropic", "vk", "aws", "azure", "cloudflare", "vercel"
+            };
+            for (int i = 0; i < extraServices.Length; i++)
+            {
+                if (clauseLow.IndexOf(extraServices[i], StringComparison.Ordinal) >= 0 && seen.Add(extraServices[i]))
+                {
+                    services.Add(extraServices[i]);
+                }
+            }
+            if (clauseLow.IndexOf("гитхаб", StringComparison.Ordinal) >= 0 && seen.Add("github")) services.Add("github");
+            if (clauseLow.IndexOf("телеграм", StringComparison.Ordinal) >= 0 && seen.Add("telegram")) services.Add("telegram");
+            return services;
+        }
+
+        private static string BuildDescriptiveAccountAlias(
+            string role,
+            List<string> services,
+            string email,
+            List<ParsedIncomingAccount> existing)
+        {
+            string svcLabel = (services != null && services.Count > 0) ? services[0] : email;
+            if (string.Equals(svcLabel, "gmail", StringComparison.OrdinalIgnoreCase)) svcLabel = "Gmail";
+            else if (string.Equals(svcLabel, "yandex", StringComparison.OrdinalIgnoreCase)) svcLabel = "Yandex";
+            else if (string.Equals(svcLabel, "outlook", StringComparison.OrdinalIgnoreCase)) svcLabel = "Outlook";
+            else if (string.Equals(svcLabel, "icloud", StringComparison.OrdinalIgnoreCase)) svcLabel = "iCloud";
+            else if (string.Equals(svcLabel, "proton", StringComparison.OrdinalIgnoreCase)) svcLabel = "Proton";
+            else if (string.Equals(svcLabel, "github", StringComparison.OrdinalIgnoreCase)) svcLabel = "GitHub";
+
+            string prefix = string.Empty;
+            if (role == KbAccountEntry.RolePrimary) prefix = "Основной ";
+            else if (role == KbAccountEntry.RoleWork) prefix = "Рабочий ";
+            else if (role == KbAccountEntry.RoleBackupDoNotUse) prefix = "Резервный ";
+            else if (role == KbAccountEntry.RoleTelegram) prefix = "Telegram ";
+
+            string candidate = (prefix + svcLabel).Trim();
+            if (existing != null)
+            {
+                for (int i = 0; i < existing.Count; i++)
+                {
+                    if (existing[i] != null && existing[i].Entry != null &&
+                        string.Equals(existing[i].Entry.Alias, candidate, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return email;
+                    }
+                }
+            }
+            return candidate;
+        }
+
+        private static string BuildTelegramAlias(
+            string clauseLow,
+            string handle,
+            string phone,
+            List<ParsedIncomingAccount> existing)
+        {
+            string candidate = "Telegram";
+            if (clauseLow.IndexOf("резерв", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("запасн", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("backup", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("не используй", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("не использовать", StringComparison.Ordinal) >= 0 ||
+                clauseLow.IndexOf("не трогай", StringComparison.Ordinal) >= 0)
+            {
+                candidate = "Telegram резервный";
+            }
+            else if (clauseLow.IndexOf("рабоч", StringComparison.Ordinal) >= 0 ||
+                     clauseLow.IndexOf("work", StringComparison.Ordinal) >= 0)
+            {
+                candidate = "Telegram рабочий";
+            }
+            else if (clauseLow.IndexOf("основн", StringComparison.Ordinal) >= 0 ||
+                     clauseLow.IndexOf("главн", StringComparison.Ordinal) >= 0 ||
+                     clauseLow.IndexOf("по умолчанию", StringComparison.Ordinal) >= 0 ||
+                     clauseLow.IndexOf("by default", StringComparison.Ordinal) >= 0 ||
+                     clauseLow.IndexOf("primary", StringComparison.Ordinal) >= 0 ||
+                     clauseLow.IndexOf("main", StringComparison.Ordinal) >= 0)
+            {
+                candidate = "Telegram основной";
+            }
+            else if (!string.IsNullOrEmpty(handle))
+            {
+                candidate = "Telegram " + handle;
+            }
+            else if (!string.IsNullOrEmpty(phone))
+            {
+                candidate = "Telegram " + phone;
+            }
+
+            if (existing != null)
+            {
+                int suffix = 2;
+                string uniq = candidate;
+                while (true)
+                {
+                    bool collision = false;
+                    for (int i = 0; i < existing.Count; i++)
+                    {
+                        if (existing[i] != null && existing[i].Entry != null &&
+                            string.Equals(existing[i].Entry.Alias, uniq, StringComparison.OrdinalIgnoreCase))
+                        {
+                            collision = true;
+                            break;
+                        }
+                    }
+                    if (!collision) return uniq;
+                    uniq = candidate + " #" + suffix.ToString(CultureInfo.InvariantCulture);
+                    suffix++;
+                }
+            }
+            return candidate;
+        }
+
+        private static int TryParseTelegramAccountCount(string clause)
+        {
+            if (string.IsNullOrWhiteSpace(clause)) return 0;
+            try
+            {
+                Match m = TelegramCountRegex.Match(clause);
+                if (!m.Success) return 0;
+                string rawNum = m.Groups["cnt1"].Success ? m.Groups["cnt1"].Value :
+                                (m.Groups["cnt2"].Success ? m.Groups["cnt2"].Value : m.Groups["cnt3"].Value);
+                return ParseSmallCountWord(rawNum);
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        private static int ParseSmallCountWord(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return 0;
+            string s = raw.Trim().ToLowerInvariant().Replace('ё', 'е');
+            int n;
+            if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out n))
+            {
+                return (n >= 1 && n <= 10) ? n : 0;
+            }
+            if (s == "один" || s == "одна" || s == "one") return 1;
+            if (s == "два" || s == "две" || s == "two") return 2;
+            if (s == "три" || s == "three") return 3;
+            if (s == "четыре" || s == "four") return 4;
+            if (s == "пять" || s == "five") return 5;
+            if (s == "шесть" || s == "six") return 6;
+            if (s == "семь" || s == "seven") return 7;
+            if (s == "восемь" || s == "eight") return 8;
+            if (s == "девять" || s == "nine") return 9;
+            if (s == "десять" || s == "ten") return 10;
+            return 0;
+        }
+
+        private static string TryExtractOwnerNameFromClause(string clause)
+        {
+            if (string.IsNullOrWhiteSpace(clause)) return string.Empty;
+            string low = clause.ToLowerInvariant().Replace('ё', 'е');
+            int idx = low.IndexOf("меня зовут ", StringComparison.Ordinal);
+            int len = 11;
+            if (idx < 0)
+            {
+                idx = low.IndexOf("my name is ", StringComparison.Ordinal);
+                len = 11;
+            }
+            if (idx < 0) return string.Empty;
+            string rest = clause.Substring(idx + len).Trim();
+            string[] words = rest.Split(new char[] { ' ', '\t', ',', '.', ';', '!' }, StringSplitOptions.RemoveEmptyEntries);
+            if (words.Length == 0 || words[0].Length < 2 || words[0].Length > 32) return string.Empty;
+            return words[0];
+        }
+
+        private static string ExtractFirstPhoneInText(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+            try
+            {
+                Match m = PhoneExtractRegex.Match(text);
+                if (m.Success)
+                {
+                    return NormalizePhoneNumberClean(m.Value);
+                }
+            }
+            catch { }
+            return string.Empty;
+        }
+
+        private static string ExtractFirstVaultRefInText(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+            try
+            {
+                Match m = VaultRefTokenRegex.Match(text);
+                if (m.Success)
+                {
+                    return NormalizeVaultRefToken(m.Value);
+                }
+            }
+            catch { }
+            return string.Empty;
+        }
+
+        internal static string NormalizeAccountRole(string role)
+        {
+            if (string.IsNullOrWhiteSpace(role)) return KbAccountEntry.RoleSecondary;
+            string r = role.Trim().ToLowerInvariant().Replace('ё', 'е').Replace('-', '_').Replace(' ', '_');
+            if (r == KbAccountEntry.RolePrimary || r == "main" || r == "default" ||
+                r == "основной" || r == "основная" || r == "главный" || r == "главная")
+            {
+                return KbAccountEntry.RolePrimary;
+            }
+            if (r == KbAccountEntry.RoleWork || r == "office" || r == "corp" || r == "corporate" ||
+                r == "рабочий" || r == "рабочая" || r == "корпоративный")
+            {
+                return KbAccountEntry.RoleWork;
+            }
+            if (r == KbAccountEntry.RoleTelegram || r == "tg" || r == "телеграм" || r == "телега" || r == "тг")
+            {
+                return KbAccountEntry.RoleTelegram;
+            }
+            if (r == KbAccountEntry.RoleBackupDoNotUse || r == "backup" || r == "reserve" || r == "reserved" ||
+                r == "do_not_use" || r == "резерв" || r == "резервный" || r == "запасной" || r == "запасная")
+            {
+                return KbAccountEntry.RoleBackupDoNotUse;
+            }
+            return KbAccountEntry.RoleSecondary;
+        }
+
+        private static int DefaultPriorityForRole(string normalizedRole)
+        {
+            if (normalizedRole == KbAccountEntry.RolePrimary) return 100;
+            if (normalizedRole == KbAccountEntry.RoleWork) return 80;
+            if (normalizedRole == KbAccountEntry.RoleTelegram) return 70;
+            if (normalizedRole == KbAccountEntry.RoleBackupDoNotUse) return 10;
+            return 50;
+        }
+
+        private static bool ContainsNonTelegramServiceCue(string clauseLow)
+        {
+            if (string.IsNullOrEmpty(clauseLow)) return false;
+            string[] cues = new string[]
+            {
+                "github", "гитхаб", "gitlab", "гитлаб", "gmail", "джимейл", "google", "гугл",
+                "yandex", "яндекс", "mail.ru", "outlook", "icloud", "proton", "discord", "дискорд",
+                "slack", "notion", "figma", "steam", "стим", "openai", "claude", "anthropic",
+                "cloudflare", "aws", "azure", "vercel", "почт", "email", "e-mail", "банк", "вай-фа", "wifi", "wi-fi"
+            };
+            for (int i = 0; i < cues.Length; i++)
+            {
+                if (clauseLow.IndexOf(cues[i], StringComparison.Ordinal) >= 0)
+                {
+                    return true;
+                }
+            }
+            return ContainsWholeWordToken(clauseLow, "vk") || ContainsWholeWordToken(clauseLow, "вк") ||
+                   ContainsWholeWordToken(clauseLow, "mail");
+        }
+
+        private static bool ContainsBackupRequestCue(string normCmd)
+        {
+            if (string.IsNullOrEmpty(normCmd)) return false;
+            string low = normCmd.ToLowerInvariant().Replace('ё', 'е');
+            string[] cues = new string[] { "резерв", "запасн", "бэкап", "бекап", "backup", "reserve", "spare" };
+            for (int c = 0; c < cues.Length; c++)
+            {
+                string cue = cues[c];
+                int searchFrom = 0;
+                while (searchFrom < low.Length)
+                {
+                    int idx = low.IndexOf(cue, searchFrom, StringComparison.Ordinal);
+                    if (idx < 0) break;
+                    searchFrom = idx + cue.Length;
+
+                    // R3-SEC-01: Require clean left word boundary AND reject email/identifier punctuation (., @, _, -)
+                    // or matches inside an email token (e.g. old.backup@example.com, old.reserve@example.org, my.spare@example.net)
+                    // so email citations are evaluated strictly via full email-negation checks in IsBackupExplicitlyRequested.
+                    if (idx > 0)
+                    {
+                        char prevCh = low[idx - 1];
+                        if (char.IsLetterOrDigit(prevCh) || prevCh == '.' || prevCh == '@' || prevCh == '_' || prevCh == '-')
+                        {
+                            continue;
+                        }
+                    }
+                    if (IsPositionInsideEmailToken(low, idx))
+                    {
+                        continue;
+                    }
+
+                    // SEC-V17-R1-02 / COMBAT-R2-03: Reject any cue preceded within 1-6 words (in the same clause) by RU/EN negation/exclusion markers
+                    if (!IsPrecededByNegationInClause(low, idx))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static bool IsPositionInsideEmailToken(string s, int pos)
+        {
+            if (string.IsNullOrEmpty(s) || pos < 0 || pos >= s.Length) return false;
+            int start = pos;
+            while (start > 0 && IsEmailTokenChar(s[start - 1])) start--;
+            int end = pos;
+            while (end < s.Length && IsEmailTokenChar(s[end])) end++;
+            if (end - start < 5) return false;
+            int atIdx = s.IndexOf('@', start, end - start);
+            if (atIdx <= start || atIdx >= end - 3) return false;
+            int dotIdx = s.IndexOf('.', atIdx + 1, end - atIdx - 1);
+            return dotIdx > atIdx + 1 && dotIdx < end - 1;
+        }
+
+        private static bool IsEmailTokenChar(char ch)
+        {
+            return char.IsLetterOrDigit(ch) || ch == '.' || ch == '@' || ch == '_' || ch == '-' || ch == '+' || ch == '%';
+        }
+
+        private static bool IsPrecededByNegationInClause(string textLower, int matchIndex)
+        {
+            if (string.IsNullOrEmpty(textLower) || matchIndex <= 0) return false;
+
+            // Find the start of the current clause preceding matchIndex
+            int clauseStart = 0;
+            for (int i = matchIndex - 1; i >= 0; i--)
+            {
+                char ch = textLower[i];
+                if (ch == ',' || ch == ';' || ch == '!' || ch == '?' || ch == '\r' || ch == '\n')
+                {
+                    clauseStart = i + 1;
+                    break;
+                }
+                // R3-SEC-01: Never treat a dot inside an email/domain (e.g. old.backup@example.com) as a clause boundary
+                if (ch == '.' && (i + 1 >= textLower.Length || !char.IsLetterOrDigit(textLower[i + 1])))
+                {
+                    clauseStart = i + 1;
+                    break;
+                }
+            }
+
+            string before = textLower.Substring(clauseStart, matchIndex - clauseStart);
+            var rawWords = new List<string>(8);
+            var cur = new StringBuilder(16);
+            for (int i = 0; i < before.Length; i++)
+            {
+                char ch = before[i];
+                if (char.IsLetterOrDigit(ch) || ch == '\'' || ch == '\u2019')
+                {
+                    cur.Append(ch == '\u2019' ? '\'' : ch);
+                }
+                else
+                {
+                    if (cur.Length > 0)
+                    {
+                        rawWords.Add(cur.ToString());
+                        cur.Length = 0;
+                    }
+                }
+            }
+            if (cur.Length > 0) rawWords.Add(cur.ToString());
+            if (rawWords.Count == 0) return false;
+
+            // Merge split contractions produced by NormalizeLookupKey ("don" + "t" -> "don't")
+            var words = new List<string>(rawWords.Count);
+            for (int i = 0; i < rawWords.Count; i++)
+            {
+                if (i + 1 < rawWords.Count && rawWords[i + 1] == "t" &&
+                    (rawWords[i] == "don" || rawWords[i] == "doesn" || rawWords[i] == "didn" ||
+                     rawWords[i] == "can" || rawWords[i] == "won" || rawWords[i] == "isn" ||
+                     rawWords[i] == "aren" || rawWords[i] == "shouldn" || rawWords[i] == "wouldn"))
+                {
+                    words.Add(rawWords[i] + "'t");
+                    i++;
+                }
+                else
+                {
+                    words.Add(rawWords[i]);
+                }
+            }
+
+            // COMBAT-R2-03 / SEC-R2-01: Expand lookback within the same punctuation-delimited clause up to 6 words,
+            // stopping at contrastive conjunctions ("но" / "а" / "but" / "however") so affirmative contrasts still resolve.
+            int checkFrom = Math.Max(0, words.Count - 6);
+            for (int i = words.Count - 1; i >= checkFrom; i--)
+            {
+                string w = words[i];
+                if (w == "но" || w == "а" || w == "but" || w == "however")
+                {
+                    break;
+                }
+                if (BackupNegationMarkers.Contains(w) ||
+                    w == "doesn't" || w == "didn't" || w == "can't" || w == "won't" ||
+                    w == "isn't" || w == "aren't" || w == "shouldn't" || w == "wouldn't")
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool ContainsNonNegatedPhoneInCommand(string preparedLow, string tail10)
+        {
+            if (string.IsNullOrEmpty(preparedLow) || string.IsNullOrEmpty(tail10) || tail10.Length < 10)
+            {
+                return false;
+            }
+
+            var digitChars = new StringBuilder(preparedLow.Length);
+            var digitPos = new List<int>(24);
+            for (int i = 0; i < preparedLow.Length; i++)
+            {
+                char ch = preparedLow[i];
+                if (ch >= '0' && ch <= '9')
+                {
+                    digitChars.Append(ch);
+                    digitPos.Add(i);
+                }
+            }
+            if (digitChars.Length < tail10.Length) return false;
+
+            string cmdDigits = digitChars.ToString();
+            int searchFrom = 0;
+            while (searchFrom <= cmdDigits.Length - tail10.Length)
+            {
+                int found = cmdDigits.IndexOf(tail10, searchFrom, StringComparison.Ordinal);
+                if (found < 0) return false;
+                searchFrom = found + 1;
+
+                int phoneStartIdx = digitPos[found];
+                // Step back over optional leading country/trunk digit (+7 / 8) directly attached to this phone match
+                if (found > 0)
+                {
+                    int prevDigitIdx = digitPos[found - 1];
+                    char prevDigit = cmdDigits[found - 1];
+                    if ((prevDigit == '7' || prevDigit == '8') && (phoneStartIdx - prevDigitIdx) <= 4)
+                    {
+                        bool onlySep = true;
+                        for (int k = prevDigitIdx + 1; k < phoneStartIdx; k++)
+                        {
+                            char sc = preparedLow[k];
+                            if (sc != ' ' && sc != '-' && sc != '(' && sc != ')')
+                            {
+                                onlySep = false;
+                                break;
+                            }
+                        }
+                        if (onlySep)
+                        {
+                            phoneStartIdx = prevDigitIdx;
+                            if (phoneStartIdx > 0 && preparedLow[phoneStartIdx - 1] == '+')
+                            {
+                                phoneStartIdx--;
+                            }
+                        }
+                    }
+                }
+
+                if (!IsPrecededByNegationInClause(preparedLow, phoneStartIdx))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool ContainsNonNegatedSubstring(string rawLow, string needleLow)
+        {
+            if (string.IsNullOrEmpty(rawLow) || string.IsNullOrEmpty(needleLow)) return false;
+            int searchFrom = 0;
+            while (searchFrom < rawLow.Length)
+            {
+                int idx = rawLow.IndexOf(needleLow, searchFrom, StringComparison.Ordinal);
+                if (idx < 0) return false;
+                searchFrom = idx + needleLow.Length;
+                if (!IsPrecededByNegationInClause(rawLow, idx))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool ContainsNonNegatedPhraseInCommand(string rawLow, string normCmd, string normPhrase)
+        {
+            if (string.IsNullOrEmpty(normPhrase)) return false;
+            // First check in rawLow (preserves commas/clause boundaries)
+            if (!string.IsNullOrEmpty(rawLow))
+            {
+                int searchFrom = 0;
+                bool matchedRaw = false;
+                while (searchFrom < rawLow.Length)
+                {
+                    int idx = rawLow.IndexOf(normPhrase, searchFrom, StringComparison.Ordinal);
+                    if (idx < 0) break;
+                    searchFrom = idx + normPhrase.Length;
+                    bool leftOk = (idx == 0) || !char.IsLetterOrDigit(rawLow[idx - 1]);
+                    if (!leftOk) continue;
+                    matchedRaw = true;
+                    if (!IsPrecededByNegationInClause(rawLow, idx))
+                    {
+                        return true;
+                    }
+                }
+                if (matchedRaw) return false;
+            }
+            if (string.IsNullOrEmpty(normCmd)) return false;
+            int normFrom = 0;
+            while (normFrom < normCmd.Length)
+            {
+                int idx = normCmd.IndexOf(normPhrase, normFrom, StringComparison.Ordinal);
+                if (idx < 0) return false;
+                normFrom = idx + normPhrase.Length;
+                bool leftOk = (idx == 0) || !char.IsLetterOrDigit(normCmd[idx - 1]);
+                if (leftOk && !IsPrecededByNegationInClause(normCmd, idx))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool ContainsNonNegatedWholeWord(string rawLow, string normCmd, string word)
+        {
+            if (string.IsNullOrEmpty(word)) return false;
+            if (!string.IsNullOrEmpty(rawLow))
+            {
+                int searchFrom = 0;
+                bool matchedRaw = false;
+                while (searchFrom < rawLow.Length)
+                {
+                    int idx = rawLow.IndexOf(word, searchFrom, StringComparison.Ordinal);
+                    if (idx < 0) break;
+                    searchFrom = idx + word.Length;
+                    bool leftOk = (idx == 0) || !char.IsLetterOrDigit(rawLow[idx - 1]);
+                    int end = idx + word.Length;
+                    bool rightOk = (end >= rawLow.Length) || !char.IsLetterOrDigit(rawLow[end]);
+                    if (!leftOk || !rightOk) continue;
+                    matchedRaw = true;
+                    if (!IsPrecededByNegationInClause(rawLow, idx))
+                    {
+                        return true;
+                    }
+                }
+                if (matchedRaw) return false;
+            }
+            if (string.IsNullOrEmpty(normCmd)) return false;
+            int normFrom = 0;
+            while (normFrom < normCmd.Length)
+            {
+                int idx = normCmd.IndexOf(word, normFrom, StringComparison.Ordinal);
+                if (idx < 0) return false;
+                normFrom = idx + word.Length;
+                bool leftOk = (idx == 0) || !char.IsLetterOrDigit(normCmd[idx - 1]);
+                int end = idx + word.Length;
+                bool rightOk = (end >= normCmd.Length) || !char.IsLetterOrDigit(normCmd[end]);
+                if (leftOk && rightOk && !IsPrecededByNegationInClause(normCmd, idx))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool ContainsWorkAccountCue(string normCmd)
+        {
+            if (string.IsNullOrEmpty(normCmd)) return false;
+            return normCmd.IndexOf("рабоч", StringComparison.Ordinal) >= 0 ||
+                   normCmd.IndexOf("корпоратив", StringComparison.Ordinal) >= 0 ||
+                   normCmd.IndexOf("офисн", StringComparison.Ordinal) >= 0 ||
+                   ContainsWholeWordToken(normCmd, "work") ||
+                   ContainsWholeWordToken(normCmd, "corp") ||
+                   ContainsWholeWordToken(normCmd, "office");
+        }
+
+        private static bool ContainsTelegramAccountCue(string normCmd)
+        {
+            if (string.IsNullOrEmpty(normCmd)) return false;
+            return normCmd.IndexOf("телеграм", StringComparison.Ordinal) >= 0 ||
+                   normCmd.IndexOf("телег", StringComparison.Ordinal) >= 0 ||
+                   normCmd.IndexOf("telegram", StringComparison.Ordinal) >= 0 ||
+                   ContainsWholeWordToken(normCmd, "тг") ||
+                   ContainsWholeWordToken(normCmd, "tg");
+        }
+
+        private static bool ContainsPrimaryAccountCue(string normCmd)
+        {
+            if (string.IsNullOrEmpty(normCmd)) return false;
+            string low = normCmd.ToLowerInvariant().Replace('ё', 'е');
+            string[] prefixes = new string[] { "основн", "главн", "дефолт" };
+            for (int p = 0; p < prefixes.Length; p++)
+            {
+                string cue = prefixes[p];
+                int searchFrom = 0;
+                while (searchFrom < low.Length)
+                {
+                    int idx = low.IndexOf(cue, searchFrom, StringComparison.Ordinal);
+                    if (idx < 0) break;
+                    searchFrom = idx + cue.Length;
+                    if (idx > 0 && char.IsLetterOrDigit(low[idx - 1])) continue;
+                    if (!IsPrecededByNegationInClause(low, idx)) return true;
+                }
+            }
+            string[] exactWords = new string[] { "primary", "main", "default" };
+            for (int w = 0; w < exactWords.Length; w++)
+            {
+                string word = exactWords[w];
+                int searchFrom = 0;
+                while (searchFrom < low.Length)
+                {
+                    int idx = low.IndexOf(word, searchFrom, StringComparison.Ordinal);
+                    if (idx < 0) break;
+                    searchFrom = idx + word.Length;
+                    bool leftOk = (idx == 0) || !char.IsLetterOrDigit(low[idx - 1]);
+                    int end = idx + word.Length;
+                    bool rightOk = (end >= low.Length) || !char.IsLetterOrDigit(low[end]);
+                    if (leftOk && rightOk && !IsPrecededByNegationInClause(low, idx)) return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsPrimaryOnlyQuery(string normQuery)
+        {
+            if (string.IsNullOrEmpty(normQuery)) return true;
+            return normQuery == "primary" || normQuery == "main" || normQuery == "default" ||
+                   normQuery == "основной" || normQuery == "основная" || normQuery == "главный" ||
+                   normQuery == "основной аккаунт";
+        }
+
+        private static bool IsGenericAccountWord(string norm)
+        {
+            if (string.IsNullOrEmpty(norm)) return true;
+            return GenericAccountWords.Contains(norm);
+        }
+
+        private static bool ContainsWholeWordToken(string normHaystack, string word)
+        {
+            if (string.IsNullOrEmpty(normHaystack) || string.IsNullOrEmpty(word)) return false;
+            int idx = 0;
+            while (idx < normHaystack.Length)
+            {
+                int found = normHaystack.IndexOf(word, idx, StringComparison.Ordinal);
+                if (found < 0) return false;
+                bool leftOk = (found == 0) || !char.IsLetterOrDigit(normHaystack[found - 1]);
+                int end = found + word.Length;
+                bool rightOk = (end >= normHaystack.Length) || !char.IsLetterOrDigit(normHaystack[end]);
+                if (leftOk && rightOk) return true;
+                idx = found + 1;
+            }
+            return false;
+        }
+
+        private static bool AccountHasService(KbAccountEntry acc, string serviceName)
+        {
+            if (acc == null || acc.Services == null || string.IsNullOrEmpty(serviceName)) return false;
+            for (int i = 0; i < acc.Services.Count; i++)
+            {
+                if (string.Equals(NormalizeLookupKey(acc.Services[i]), serviceName, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static string FormatAccountMatchLine(KbAccountEntry acc, string reason)
+        {
+            var sb = new StringBuilder(140);
+            sb.Append("[ACCOUNT_MATCH] account_id=").Append(acc.Id ?? string.Empty);
+            if (!string.IsNullOrEmpty(acc.Login))
+            {
+                sb.Append(" login=").Append(TruncateInline(acc.Login, 48));
+            }
+            string role = NormalizeAccountRole(acc.AccountRole);
+            sb.Append(" role=").Append(role);
+            if (role == KbAccountEntry.RolePrimary && !acc.DoNotUseByDefault)
+            {
+                sb.Append(" [ОСНОВНОЙ]");
+            }
+            else if (acc.DoNotUseByDefault || role == KbAccountEntry.RoleBackupDoNotUse)
+            {
+                sb.Append(" [РЕЗЕРВ — НЕ ИСПОЛЬЗОВАТЬ ПО УМОЛЧАНИЮ]");
+            }
+            if (!string.IsNullOrEmpty(acc.PhoneNumber))
+            {
+                sb.Append(" [ТЕЛЕФОН: ").Append(TruncateInline(acc.PhoneNumber, 24)).Append(']');
+            }
+            if (!string.IsNullOrEmpty(reason))
+            {
+                sb.Append(" reason=").Append(reason);
+            }
+            return sb.ToString();
         }
     }
 }

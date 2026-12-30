@@ -9,15 +9,15 @@ const WORKER_ORIGIN = "https://skydive-releases.seryak-license-control.workers.d
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
 const RELEASE = Object.freeze({
-  version: "16.0.0",
-  tag: "v16.0.0",
-  publishedAt: "2026-12-29T16:32:30Z",
-  releaseNotesRu: "Skydive v16.0.0: полная независимость от AntiGravity/IDE/терминалов (ProcessDetacher через Desktop Explorer COM + опциональный автозапуск Windows с защитой HKCU), читаемый Obsidian HUD без обрезаний и зависших «Миссий 1/2» (карточка 460-600 px с полным переносом команды/шагов/правок, единая янтарная карточка паузы 2FA без дублей, закрытие × и Esc), умная диктовка до 120 с с терпимостью к паузам на раздумье (2.2-2.8 с) и дословной передачей промпта, работа с очередью Queued Messages в AntiGravity, локальная память частых алгоритмов ProceduralSkillMemory (<1 мс поиск, сворачивание личного текста в <user_text> и очистка секретов) и ускоренный отклик (хедж Gemini 1.5/2.0 с + прогретый резерв Codex CLI + локальный FastPath <1 мс).",
-  releaseNotesEn: "Skydive v16.0.0: Full process independence from Antigravity/IDEs/terminals (ProcessDetacher via Explorer COM + hardened HKCU AutoStart), zero-truncation Obsidian HUD eliminating stuck Mission 1/2 pills (460-600px wrapped context card, unified single HITL 2FA pause card, × and Esc dismiss), 120s smart dictation pause tolerance (2.2-2.8s thinking grace, verbatim prompt transfer), Antigravity Queued Messages handling, local ProceduralSkillMemory (<1ms BM25 playbook retrieval with <user_text> privacy stripping & secret scrubbing), and faster response latency (1.5/2.0s adaptive Gemini hedging + hot Codex standby + <1ms FastPath).",
+  version: "17.0.0",
+  tag: "v17.0.0",
+  publishedAt: "2026-12-30T02:43:13Z",
+  releaseNotesRu: "Skydive v17.0.0: полная переработка UI/UX по Studio Forge v5.2 на аппаратном ускорении GPU (WindowChrome + Win11 DWM, RenderCapability.Tier 2, тёплое открытие ~15 мс, вкладки <0.2 мс, высокий контраст рамок и фокуса клавиатуры, 0 эмодзи в хроме, живой русский язык), диктовка всех аккаунтов, телефонов, списков Telegram и паролей одним монологом с локальным перехватом в DPAPI-сейф до ИИ (0 утечек), мгновенный поиск основного аккаунта <0.1 мс с учётом активного окна и жёсткая защита резервных почт (включая отрицания и адреса с точками).",
+  releaseNotesEn: "Skydive v17.0.0: Full Studio Forge v5.2 hardware-accelerated UI/UX overhaul (opaque WindowChrome + Win11 DWM rounded corners, RenderCapability.Tier 2, ~15ms warm open, <0.2ms warm tab switch, WCAG 2.2 AA/AAA borders/focus rings, zero chrome emojis, natural Russian copy), single-monologue dictation-to-vault account graph with local Windows DPAPI password interception before any LLM call (zero plaintext leaks, multi-account Telegram lists, <0.1ms window-aware primary resolution, strict negated/dot-email backup exclusion), plus 208/208 CLI regression gates.",
   assets: Object.freeze({
     "DeskDiveTray.exe": Object.freeze({
-      sha256: "0222e76984b8123712e0462c8bb0454636e6d2fa4aad9479282b08946bf5e2c7",
-      sizeBytes: Number("2528256") || 0,
+      sha256: "02e0129d64712f5bed34031358c620b53f7be392c908aa873659bfd7067fd6e8",
+      sizeBytes: Number("2714624") || 0,
       contentType: "application/vnd.microsoft.portable-executable",
     }),
     "DeskDiveTray.exe.config": Object.freeze({
@@ -25,13 +25,13 @@ const RELEASE = Object.freeze({
       sizeBytes: Number("372") || 0,
       contentType: "application/xml; charset=utf-8",
     }),
-    "Skydive-v16.0.0-win-x64.zip": Object.freeze({
-      sha256: "4a33e0de6072bbf2356b0f7d1ba9c825cc897af16c5bdc22089673563689173b",
-      sizeBytes: Number("941064") || 0,
+    "Skydive-v17.0.0-win-x64.zip": Object.freeze({
+      sha256: "45d969b50fcca403b1c20ff0ec52ef90dbbbe2d4b1de7669adcef946cb483cd9",
+      sizeBytes: Number("1002944") || 0,
       contentType: "application/zip",
     }),
     "SHA256SUMS.txt": Object.freeze({
-      sha256: "940f01f95100d421024a02aef70c74b002423d7ffd8fb3938fe504741bc5badb",
+      sha256: "09cb17add6a5da1ea05a1b5bba80c171d6923377b2592a893e6c3f33a1567817",
       sizeBytes: Number("267") || 0,
       contentType: "text/plain; charset=utf-8",
     }),
@@ -42,7 +42,7 @@ function isReleaseStamped() {
   if (!RELEASE.publishedAt || RELEASE.publishedAt.includes("__")) return false;
   const exe = RELEASE.assets["DeskDiveTray.exe"];
   const cfg = RELEASE.assets["DeskDiveTray.exe.config"];
-  const zip = RELEASE.assets["Skydive-v16.0.0-win-x64.zip"];
+  const zip = RELEASE.assets["Skydive-v17.0.0-win-x64.zip"];
   return (
     SHA256_RE.test(exe.sha256) &&
     exe.sizeBytes > 0 &&
@@ -76,7 +76,7 @@ function workerMirrorUrl(fileName) {
 function buildManifest() {
   const exe = RELEASE.assets["DeskDiveTray.exe"];
   const cfg = RELEASE.assets["DeskDiveTray.exe.config"];
-  const zip = RELEASE.assets["Skydive-v16.0.0-win-x64.zip"];
+  const zip = RELEASE.assets["Skydive-v17.0.0-win-x64.zip"];
 
   return {
     schema_version: 1,
@@ -91,7 +91,7 @@ function buildManifest() {
     exe_size_bytes: exe.sizeBytes,
     config_download_url: workerMirrorUrl("DeskDiveTray.exe.config"),
     config_sha256: cfg.sha256,
-    zip_download_url: workerDownloadUrl("Skydive-v16.0.0-win-x64.zip"),
+    zip_download_url: workerDownloadUrl("Skydive-v17.0.0-win-x64.zip"),
     zip_sha256: zip.sha256,
     zip_size_bytes: zip.sizeBytes,
     files: [
@@ -114,12 +114,12 @@ function buildManifest() {
         ],
       },
       {
-        name: "Skydive-v16.0.0-win-x64.zip",
+        name: "Skydive-v17.0.0-win-x64.zip",
         size: zip.sizeBytes,
         sha256: zip.sha256,
         urls: [
-          workerDownloadUrl("Skydive-v16.0.0-win-x64.zip"),
-          githubAssetUrl("Skydive-v16.0.0-win-x64.zip"),
+          workerDownloadUrl("Skydive-v17.0.0-win-x64.zip"),
+          githubAssetUrl("Skydive-v17.0.0-win-x64.zip"),
         ],
       },
     ],
@@ -143,11 +143,11 @@ function escapeHtml(value) {
 }
 
 function renderLandingHtml() {
-  const zip = RELEASE.assets["Skydive-v16.0.0-win-x64.zip"];
+  const zip = RELEASE.assets["Skydive-v17.0.0-win-x64.zip"];
   const exe = RELEASE.assets["DeskDiveTray.exe"];
   const repoUrl = `https://github.com/${GITHUB_REPO}`;
   const releaseUrl = `${repoUrl}/releases/tag/${RELEASE.tag}`;
-  const zipHref = workerDownloadUrl("Skydive-v16.0.0-win-x64.zip");
+  const zipHref = workerDownloadUrl("Skydive-v17.0.0-win-x64.zip");
   const exeHref = workerMirrorUrl("DeskDiveTray.exe");
 
   return `<!DOCTYPE html>
@@ -738,7 +738,7 @@ export default {
         const upstream = await fetch(githubAssetUrl(fileName), {
           method: request.method,
           redirect: "follow",
-          headers: { "User-Agent": "Skydive-Release-Mirror/16.0.0" },
+          headers: { "User-Agent": "Skydive-Release-Mirror/17.0.0" },
           cf: { cacheTtl: 600, cacheEverything: true },
         });
         if (!upstream.ok) {

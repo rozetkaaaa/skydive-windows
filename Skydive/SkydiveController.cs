@@ -467,6 +467,7 @@ namespace DeskDiveTray
             _localAsr = new LocalAsrSidecar(effectiveLocalAsrMode, _settings.LocalPythonPath);
             _engine.AttachLocalAsrSidecar(_localAsr);
             _localAsr.StartBackgroundWarmup();
+            SettingsModalWindow.IsLocalOfflineAsrReady = CheckLocalOfflineAsrReady;
 
             _liveAsr = new LiveStreamingAsr();
             _liveAsr.IsEnabled = (_settings.EnableLiveStreaming && hasGeminiKey);
@@ -497,7 +498,7 @@ namespace DeskDiveTray
 
             DesktopOps.ConfirmHighRiskAction = OnConfirmHighRiskAction;
 
-            TrayLogger.Reset("DeskDive Skydive Engine v16.0.0 (Detached Process + Zero-Truncation HUD + Procedural Skills + Dictation Pause Tolerance)");
+            TrayLogger.Reset("DeskDive Skydive Engine v17.0.0 (Studio Forge v5.2 + 60fps Hardware Chrome + Dictation-to-Vault Account Graph)");
             TrayLogger.Log(string.Format(
                 "INIT HasApiKey={0} HasAnyAiBrain={1} Strategy={2} Tier={3} Model={4} Mode={5} Anchor={6} Compact={7} ExcludeCapture={8} SettingsVer={9} LocalAsr={10} EffectiveLocalAsr={11} DialogTimeoutSec={12} LiveAsr={13} Overlay={14} LiveBrainWs={15} AutoUpdate={16} SpecCap={17} Kb={18}",
                 _client.HasApiKey,
@@ -1035,9 +1036,13 @@ namespace DeskDiveTray
             _statusItem = new WinForms.ToolStripMenuItem(initialStatus) { Enabled = false };
             _apiCallsItem = new WinForms.ToolStripMenuItem("Запросов к ИИ: " + TrayLogger.SessionApiCalls) { Enabled = false };
 
-            var settingsHubItem = new WinForms.ToolStripMenuItem("Настройки AI, ключи и обновления…", null, delegate
+            var settingsHubItem = new WinForms.ToolStripMenuItem("Настройки Skydive…", null, delegate
             {
-                SafeBeginInvoke(OpenSettingsHub);
+                SafeBeginInvoke(delegate { OpenSettingsModal(0); });
+            });
+            var myPcAccountsItem = new WinForms.ToolStripMenuItem("Мой ПК и аккаунты…", null, delegate
+            {
+                SafeBeginInvoke(delegate { OpenSettingsModal(3); });
             });
             _installUpdateItem = new WinForms.ToolStripMenuItem("Установить обновление", null, delegate
             {
@@ -1115,7 +1120,7 @@ namespace DeskDiveTray
             _resetPositionItem = new WinForms.ToolStripMenuItem("Сбросить позицию", null, delegate { SetAnchorPreset(UserSettings.AnchorBottomCenter); });
             _clickThroughItem = new WinForms.ToolStripMenuItem("Пропускать клики в покое", null, delegate { ToggleClickThroughIdle(); });
             _excludeCaptureItem = new WinForms.ToolStripMenuItem("Скрыть с записи экрана", null, delegate { ToggleExcludeFromCapture(); });
-            _screenOverlayItem = new WinForms.ToolStripMenuItem("Экранные подсказки (оверлей)", null, delegate { ToggleScreenOverlay(); });
+            _screenOverlayItem = new WinForms.ToolStripMenuItem("Экранные подсказки", null, delegate { ToggleScreenOverlay(); });
             AddSubMenuItems(layoutMenu, new WinForms.ToolStripItem[]
             {
                 _compactModeItem,
@@ -1205,6 +1210,7 @@ namespace DeskDiveTray
                 _apiCallsItem,
                 new WinForms.ToolStripSeparator(),
                 settingsHubItem,
+                myPcAccountsItem,
                 _installUpdateItem,
                 checkUpdatesItem,
                 new WinForms.ToolStripSeparator(),
@@ -7140,6 +7146,7 @@ namespace DeskDiveTray
 
             // Unhook static & instance events cleanly
             DesktopOps.ConfirmHighRiskAction = null;
+            SettingsModalWindow.IsLocalOfflineAsrReady = null;
             try { NativeMethods.DefaultCaptureDeviceChanged -= OnDefaultCaptureDeviceChanged; } catch { }
             try { NativeMethods.DefaultRenderDeviceChanged -= OnDefaultRenderDeviceChanged; } catch { }
 
@@ -7379,32 +7386,45 @@ namespace DeskDiveTray
         private void OnSettingsHubRequested()
         {
             if (_exiting || _disposed) return;
-            SafeBeginInvoke(OpenSettingsHub);
+            SafeBeginInvoke(delegate { OpenSettingsModal(0); });
         }
 
         private void OpenSettingsHub()
         {
+            OpenSettingsModal(0);
+        }
+
+        internal void OpenSettingsModal(int initialTab = 0)
+        {
             if (_exiting || _disposed) return;
             try
             {
+                SettingsModalWindow.IsLocalOfflineAsrReady = CheckLocalOfflineAsrReady;
+
                 if (_settingsWindow != null)
                 {
                     if (_settingsWindow.WindowState == System.Windows.WindowState.Minimized)
                     {
                         _settingsWindow.WindowState = System.Windows.WindowState.Normal;
                     }
+                    if (initialTab >= 0)
+                    {
+                        _settingsWindow.SelectTabForStartup(initialTab);
+                    }
                     _settingsWindow.Show();
                     _settingsWindow.Activate();
+                    TrayLogger.Log("SETTINGS_MODAL_ACTIVATED tab=" + initialTab);
                     return;
                 }
 
-                // R1 [S4]: SettingsModalWindow Tab 4 runs AutoUpdater.CheckForUpdateSync directly and
+                // SettingsModalWindow Tab 5 runs AutoUpdater.CheckForUpdateSync directly and
                 // renders status in-modal; pass null callback so manual modal check never spawns a
                 // duplicate background HTTP fetch or Capsule toast behind the modal.
                 SettingsModalWindow win = new SettingsModalWindow(CloneSettingsSnapshot(), null);
                 win.SettingsApplied += OnSettingsAppliedFromModal;
                 win.MicPauseRequested += OnSettingsModalMicPauseRequested;
                 win.LocalOfflineTranscriber = TryTranscribeWithLocalSidecarForSettings;
+                win.SelectTabForStartup(initialTab);
                 win.Closed += delegate
                 {
                     try { win.SettingsApplied -= OnSettingsAppliedFromModal; } catch { }
@@ -7422,11 +7442,33 @@ namespace DeskDiveTray
                 _settingsWindow = win;
                 win.Show();
                 win.Activate();
-                TrayLogger.Log("SETTINGS_HUB_OPENED");
+                TrayLogger.Log("SETTINGS_HUB_OPENED tab=" + initialTab);
             }
             catch (Exception ex)
             {
                 TrayLogger.Log("SETTINGS_HUB_OPEN_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+            }
+        }
+
+        private bool CheckLocalOfflineAsrReady()
+        {
+            if (_exiting || _disposed) return false;
+            try
+            {
+                LocalAsrSidecar sidecar;
+                lock (_localAsrSwapLock)
+                {
+                    sidecar = _localAsr;
+                }
+                if (sidecar == null || !sidecar.IsReady || !sidecar.IsVadReady)
+                {
+                    return false;
+                }
+                return string.Equals(sidecar.ActiveMode, "full", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
             }
         }
 

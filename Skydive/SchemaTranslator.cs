@@ -1738,10 +1738,10 @@ namespace DeskDiveTray
                     return string.Empty;
                 }
 
-                // SEC-R3-01 + SEC-R1-03: Reject spoofed [UI_STATE_SIGNALS] injected inside V7 untrusted spans
-                // or any flat untrusted span whose source is not explicitly screen_context / screen_context_signals
-                // (fail-closed even when source= is omitted or empty).
-                if (IsIndexInsideV7UntrustedSpan(text, idx))
+                // SEC-R3-01 + SEC-R1-03 + SEC-R2-MIN-03: Reject spoofed [UI_STATE_SIGNALS] injected inside
+                // V7 or legacy <UNTRUSTED_SCREEN_DATA> spans, or any flat untrusted span whose source is not
+                // explicitly screen_context / screen_context_signals (fail-closed even when source= is omitted or empty).
+                if (IsIndexInsideV7UntrustedSpan(text, idx) || IsIndexInsideLegacyUntrustedSpan(text, idx))
                 {
                     searchEnd = idx - 1;
                     continue;

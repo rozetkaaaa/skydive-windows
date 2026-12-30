@@ -1183,7 +1183,8 @@ namespace DeskDiveTray
 
             if (arg.StartsWith("--test-", StringComparison.OrdinalIgnoreCase) ||
                 arg.StartsWith("--live-eval-", StringComparison.OrdinalIgnoreCase) ||
-                arg.StartsWith("--qa-", StringComparison.OrdinalIgnoreCase))
+                arg.StartsWith("--qa-", StringComparison.OrdinalIgnoreCase) ||
+                arg.StartsWith("--bench-", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -1238,7 +1239,7 @@ namespace DeskDiveTray
             }
         }
 
-        private static bool ContainsSkipOrDetachedToken(string argLine)
+        internal static bool ContainsSkipOrDetachedToken(string argLine)
         {
             if (string.IsNullOrWhiteSpace(argLine))
             {
@@ -1266,8 +1267,18 @@ namespace DeskDiveTray
                     char c = argLine[idx];
                     if (c == '"')
                     {
-                        tokenHadQuotes = true;
-                        inQuotes = !inQuotes;
+                        // SEC-R2-MIN-01: Count preceding backslashes per Windows CommandLineToArgvW rules
+                        // so escaped quotes (\" / \\\") do not toggle quote state while \\" closes quotes.
+                        int backslashes = 0;
+                        for (int k = idx - 1; k >= start && argLine[k] == '\\'; k--)
+                        {
+                            backslashes++;
+                        }
+                        if ((backslashes & 1) == 0)
+                        {
+                            tokenHadQuotes = true;
+                            inQuotes = !inQuotes;
+                        }
                         idx++;
                         continue;
                     }

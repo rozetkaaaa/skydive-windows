@@ -147,6 +147,30 @@ namespace DeskDiveTray
         public static readonly System.Windows.Media.Color BadgeBg = ColorFromHex(0x18, 0xFF, 0xFF, 0xFF);
         public static readonly System.Windows.Media.Color BadgeBorder = ColorFromHex(0x2E, 0xFF, 0xFF, 0xFF);
 
+        // Studio Forge v5.2 v17 AppShell neutral surface, border, ink & role badge tokens (WCAG 2.2 AAA + APCA >= 60)
+        public static readonly System.Windows.Media.Color AppCanvasBg = ColorFromHex(0xFF, 0x0D, 0x10, 0x15);
+        public static readonly System.Windows.Media.Color AppSidebarBg = ColorFromHex(0xFF, 0x11, 0x15, 0x1C);
+        public static readonly System.Windows.Media.Color AppSurfaceBg = ColorFromHex(0xFF, 0x14, 0x18, 0x20);
+        public static readonly System.Windows.Media.Color AppSurfaceHover = ColorFromHex(0xFF, 0x1C, 0x22, 0x2D);
+        public static readonly System.Windows.Media.Color AppSurfaceSubtle = ColorFromHex(0xFF, 0x19, 0x1E, 0x28);
+
+        public static readonly System.Windows.Media.Color AppBorderHairline = ColorFromHex(0x18, 0xFF, 0xFF, 0xFF);
+        public static readonly System.Windows.Media.Color AppBorderControl = ColorFromHex(0xFF, 0x61, 0x6C, 0x7F);
+        public static readonly System.Windows.Media.Color AppBorderControlHover = ColorFromHex(0xFF, 0x76, 0x83, 0x99);
+
+        public static readonly System.Windows.Media.Color AppInkPrimary = ColorFromHex(0xFF, 0xF4, 0xF6, 0xF9);
+        public static readonly System.Windows.Media.Color AppInkSecondary = ColorFromHex(0xFF, 0xB4, 0xBC, 0xC8);
+        public static readonly System.Windows.Media.Color AppInkMuted = ColorFromHex(0xFF, 0xAE, 0xB7, 0xC6);
+
+        public static readonly System.Windows.Media.Color RolePrimarySurface = ColorFromHex(0xFF, 0x14, 0x28, 0x22);
+        public static readonly System.Windows.Media.Color RolePrimaryInk = ColorFromHex(0xFF, 0x5C, 0xE2, 0xA8);
+        public static readonly System.Windows.Media.Color RoleTelegramSurface = ColorFromHex(0xFF, 0x14, 0x25, 0x30);
+        public static readonly System.Windows.Media.Color RoleTelegramInk = ColorFromHex(0xFF, 0x7D, 0xD3, 0xFC);
+        public static readonly System.Windows.Media.Color RoleBackupSurface = ColorFromHex(0xFF, 0x28, 0x16, 0x19);
+        public static readonly System.Windows.Media.Color RoleBackupInk = ColorFromHex(0xFF, 0xFF, 0x98, 0x95);
+        public static readonly System.Windows.Media.Color RoleWorkSurface = ColorFromHex(0xFF, 0x1E, 0x24, 0x30);
+        public static readonly System.Windows.Media.Color RoleWorkInk = ColorFromHex(0xFF, 0xD0, 0xD7, 0xE4);
+
         public static readonly System.Windows.Media.FontFamily UiFont =
             new System.Windows.Media.FontFamily("Segoe UI Variable Text, Segoe UI");
 
@@ -259,6 +283,75 @@ namespace DeskDiveTray
                 "M 7.0 2.25 L 7.0 9.15 " +
                 "M 4.25 6.5 L 7.0 9.35 L 9.75 6.5 " +
                 "M 3.0 11.5 L 11.0 11.5");
+
+        // Studio Forge v5.2 v17 AppShell & Account Graph vector geometries (14x14 stroke-calibrated, frozen)
+        public static readonly System.Windows.Media.Geometry NavAiIconGeometry =
+            FreezeGeometry(
+                "M 6.2 3.0 C 6.5 5.9 7.7 7.1 10.6 7.4 C 7.7 7.7 6.5 8.9 6.2 11.8 C 5.9 8.9 4.7 7.7 1.8 7.4 C 4.7 7.1 5.9 5.9 6.2 3.0 Z " +
+                "M 10.8 1.7 L 10.8 4.3 M 9.5 3.0 L 12.1 3.0");
+
+        public static readonly System.Windows.Media.Geometry NavCliIconGeometry =
+            FreezeGeometry(
+                "M 3.0 2.5 L 11.0 2.5 C 11.69 2.5 12.25 3.06 12.25 3.75 L 12.25 10.25 C 12.25 10.94 11.69 11.5 11.0 11.5 " +
+                "L 3.0 11.5 C 2.31 11.5 1.75 10.94 1.75 10.25 L 1.75 3.75 C 1.75 3.06 2.31 2.5 3.0 2.5 Z " +
+                "M 4.1 5.3 L 6.3 7.0 L 4.1 8.7 " +
+                "M 7.3 8.7 L 9.9 8.7");
+
+        public static readonly System.Windows.Media.Geometry NavVoiceIconGeometry =
+            FreezeGeometry(
+                "M 7.0 1.8 C 5.9 1.8 5.0 2.7 5.0 3.8 L 5.0 6.8 C 5.0 7.9 5.9 8.8 7.0 8.8 C 8.1 8.8 9.0 7.9 9.0 6.8 L 9.0 3.8 C 9.0 2.7 8.1 1.8 7.0 1.8 Z " +
+                "M 3.2 6.6 A 3.8 3.8 0 0 0 10.8 6.6 " +
+                "M 7.0 10.4 L 7.0 12.2 M 5.0 12.2 L 9.0 12.2");
+
+        public static readonly System.Windows.Media.Geometry NavProfileIconGeometry =
+            FreezeGeometry(
+                "M 7.0 2.2 A 2.3 2.3 0 1 0 7.0 6.8 A 2.3 2.3 0 1 0 7.0 2.2 Z " +
+                "M 2.5 12.0 C 2.5 9.6 4.4 8.4 7.0 8.4 C 9.6 8.4 11.5 9.6 11.5 12.0");
+
+        public static readonly System.Windows.Media.Geometry NavUpdateIconGeometry =
+            FreezeGeometry(
+                "M 7.0 2.0 L 7.0 8.8 " +
+                "M 4.4 6.2 L 7.0 8.8 L 9.6 6.2 " +
+                "M 2.4 9.0 L 2.4 10.75 C 2.4 11.44 2.96 12.0 3.65 12.0 L 10.35 12.0 C 11.04 12.0 11.6 11.44 11.6 10.75 L 11.6 9.0");
+
+        public static readonly System.Windows.Media.Geometry StarPrimaryGeometry =
+            FreezeGeometry(
+                "M 7.0 2.1 L 8.32 5.38 L 11.85 5.62 L 9.14 7.90 L 10.00 11.33 L 7.0 9.45 L 4.00 11.33 L 4.86 7.90 L 2.15 5.62 L 5.68 5.38 Z");
+
+        public static readonly System.Windows.Media.Geometry BanBackupGeometry =
+            FreezeGeometry(
+                "M 7.0 2.2 A 4.8 4.8 0 1 0 7.0 11.8 A 4.8 4.8 0 1 0 7.0 2.2 Z " +
+                "M 3.61 3.61 L 10.39 10.39");
+
+        public static readonly System.Windows.Media.Geometry PhoneIconGeometry =
+            FreezeGeometry(
+                "M 11.5 9.4 L 11.5 10.8 C 11.5 11.4 11.0 11.9 10.4 11.9 C 5.8 11.6 2.4 8.2 2.1 3.6 " +
+                "C 2.1 3.0 2.6 2.5 3.2 2.5 L 4.6 2.5 C 5.1 2.5 5.5 2.85 5.6 3.35 L 5.95 4.85 " +
+                "C 6.05 5.25 5.9 5.65 5.6 5.9 L 4.85 6.55 C 5.45 7.75 6.25 8.55 7.45 9.15 " +
+                "L 8.1 8.4 C 8.35 8.1 8.75 7.95 9.15 8.05 L 10.65 8.4 C 11.15 8.5 11.5 8.9 11.5 9.4 Z");
+
+        public static readonly System.Windows.Media.Geometry MailIconGeometry =
+            FreezeGeometry(
+                "M 3.0 3.0 L 11.0 3.0 C 11.66 3.0 12.2 3.54 12.2 4.2 L 12.2 9.8 C 12.2 10.46 11.66 11.0 11.0 11.0 " +
+                "L 3.0 11.0 C 2.34 11.0 1.8 10.46 1.8 9.8 L 1.8 4.2 C 1.8 3.54 2.34 3.0 3.0 3.0 Z " +
+                "M 2.2 4.2 L 7.0 7.6 L 11.8 4.2");
+
+        public static readonly System.Windows.Media.Geometry TrashIconGeometry =
+            FreezeGeometry(
+                "M 2.2 4.0 L 11.8 4.0 " +
+                "M 5.2 4.0 L 5.2 2.9 C 5.2 2.4 5.6 2.0 6.1 2.0 L 7.9 2.0 C 8.4 2.0 8.8 2.4 8.8 2.9 L 8.8 4.0 " +
+                "M 3.3 4.0 L 3.9 11.0 C 3.95 11.55 4.42 12.0 5.0 12.0 L 9.0 12.0 C 9.58 12.0 10.05 11.55 10.1 11.0 L 10.7 4.0 " +
+                "M 5.75 6.3 L 5.75 9.7 M 8.25 6.3 L 8.25 9.7");
+
+        public static readonly System.Windows.Media.Geometry PlusIconGeometry =
+            FreezeGeometry("M 7.0 2.5 L 7.0 11.5 M 2.5 7.0 L 11.5 7.0");
+
+        public static readonly System.Windows.Media.Geometry LockVaultGeometry =
+            FreezeGeometry(
+                "M 4.5 6.2 L 4.5 4.3 A 2.5 2.5 0 0 1 9.5 4.3 L 9.5 6.2 " +
+                "M 3.8 6.2 L 10.2 6.2 C 10.86 6.2 11.4 6.74 11.4 7.4 L 11.4 10.7 C 11.4 11.36 10.86 11.9 10.2 11.9 " +
+                "L 3.8 11.9 C 3.14 11.9 2.6 11.36 2.6 10.7 L 2.6 7.4 C 2.6 6.74 3.14 6.2 3.8 6.2 Z " +
+                "M 7.0 8.5 L 7.0 9.6");
 
         public static System.Windows.Media.Color ColorFromHex(byte a, byte r, byte g, byte b)
         {

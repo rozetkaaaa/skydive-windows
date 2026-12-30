@@ -67,6 +67,10 @@ namespace DeskDiveTray
         public const uint WM_GETOBJECT = 0x003Du;
         public const uint SMTO_ABORTIFHUNG = 0x0002u;
         public const int DWMWA_CLOAKED = 14;
+        internal const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+        internal const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        internal const int DWMWCP_ROUND = 2;
+        internal const int DWMWA_BORDER_COLOR = 34;
 
         // SendInput constants
         public const uint INPUT_MOUSE = 0;
@@ -786,13 +790,21 @@ namespace DeskDiveTray
             uint uTimeout,
             out IntPtr lpdwResult);
 
-        // DWM inspection
+        // DWM inspection & Win11 frame attributes
         [DllImport("dwmapi.dll")]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         public static extern int DwmGetWindowAttribute(
             IntPtr hwnd,
             int dwAttribute,
             out int pvAttribute,
+            int cbAttribute);
+
+        [DllImport("dwmapi.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        internal static extern int DwmSetWindowAttribute(
+            IntPtr hwnd,
+            int dwAttribute,
+            ref int pvAttribute,
             int cbAttribute);
 
         // Shell known folders & OLE PropVariant cleanup
@@ -1598,6 +1610,62 @@ namespace DeskDiveTray
             {
                 return false;
             }
+        }
+
+        internal static bool ApplyWindows11DarkRoundedFrame(IntPtr hwnd, uint borderColorBgr)
+        {
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return false;
+
+            bool appliedAny = false;
+            try
+            {
+                int useDark = 1;
+                int hrDark = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref useDark, sizeof(int));
+                if (hrDark == 0)
+                {
+                    appliedAny = true;
+                }
+                else
+                {
+                    // Fallback for Windows 10 1809-1909 builds where attribute 19 preceded 20
+                    try
+                    {
+                        if (DwmSetWindowAttribute(hwnd, 19, ref useDark, sizeof(int)) == 0)
+                        {
+                            appliedAny = true;
+                        }
+                    }
+                    catch { }
+                }
+
+                // Windows 11 (22000+) native rounded corners; returns E_INVALIDARG gracefully on Win10
+                try
+                {
+                    int cornerPref = DWMWCP_ROUND;
+                    if (DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPref, sizeof(int)) == 0)
+                    {
+                        appliedAny = true;
+                    }
+                }
+                catch { }
+
+                // Windows 11 (22000+) hairline frame border color (COLORREF 0x00BBGGRR); graceful no-op on Win10
+                try
+                {
+                    int borderColor = unchecked((int)borderColorBgr);
+                    if (DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref borderColor, sizeof(int)) == 0)
+                    {
+                        appliedAny = true;
+                    }
+                }
+                catch { }
+            }
+            catch
+            {
+                return false;
+            }
+
+            return appliedAny;
         }
 
         // UIPI elevation helpers (checks TokenElevation (20) AND TokenUIAccess (26))

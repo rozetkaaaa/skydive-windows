@@ -12,18 +12,18 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
+using System.Windows.Shell;
 using System.Windows.Threading;
 
 namespace DeskDiveTray
 {
     internal sealed class SettingsModalWindow : Window
     {
-        private const double WindowWidthDip = 980.0;
-        private const double WindowHeightDip = 716.0;
-        private const int QaWidthPx = 1024;
-        private const int QaHeightPx = 748;
+        private const double WindowWidthDip = 1040.0;
+        private const double WindowHeightDip = 740.0;
+        private const int QaWidthPx = 1080;
+        private const int QaHeightPx = 780;
 
         private const int TabCount = 5;
         private const int TabIdxAi = 0;
@@ -31,6 +31,15 @@ namespace DeskDiveTray
         private const int TabIdxVoice = 2;
         private const int TabIdxKb = 3;
         private const int TabIdxUpdates = 4;
+
+        private static readonly string[] TabTitles = new string[]
+        {
+            "Модели и ключи",
+            "Подписки CLI",
+            "Голос и окно",
+            "Мой ПК и аккаунты",
+            "Обновления"
+        };
 
         private static readonly Regex SafeGitHubSlugRegex = new Regex(
             @"^[A-Za-z0-9_.\-]{1,64}/[A-Za-z0-9_.\-]{1,100}$",
@@ -69,10 +78,11 @@ namespace DeskDiveTray
 
             public KbFilterPillButton(string text)
             {
-                CornerRadius = new CornerRadius(6);
+                CornerRadius = new CornerRadius(7);
                 BorderThickness = new Thickness(1);
-                Padding = new Thickness(9, 4, 9, 4);
-                Margin = new Thickness(0, 0, 5, 0);
+                Padding = new Thickness(10, 5, 10, 5);
+                Margin = new Thickness(0, 0, 6, 0);
+                MinHeight = 28.0;
                 Cursor = Cursors.Hand;
                 Focusable = true;
                 FocusVisualStyle = null;
@@ -82,7 +92,7 @@ namespace DeskDiveTray
                 {
                     Text = text ?? string.Empty,
                     FontFamily = StudioTokens.UiFont,
-                    FontSize = 11.0,
+                    FontSize = 12.0,
                     VerticalAlignment = VerticalAlignment.Center
                 };
                 Child = _label;
@@ -117,26 +127,24 @@ namespace DeskDiveTray
             {
                 if (_active)
                 {
-                    Background = StudioTokens.Brush(StudioTokens.EmeraldSurface);
+                    Background = StudioTokens.Brush(StudioTokens.RolePrimarySurface);
                     BorderBrush = IsKeyboardFocused
                         ? StudioTokens.Brush(StudioTokens.FocusRing)
                         : StudioTokens.Brush(StudioTokens.EmeraldBorder);
-                    BorderThickness = IsKeyboardFocused ? new Thickness(2) : new Thickness(1);
-                    _label.Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright);
+                    _label.Foreground = StudioTokens.Brush(StudioTokens.RolePrimaryInk);
                     _label.FontWeight = FontWeights.SemiBold;
                 }
                 else
                 {
                     Background = IsMouseOver
-                        ? StudioTokens.Brush(StudioTokens.ElevatedHover)
-                        : StudioTokens.Brush(StudioTokens.ConfirmCodeBg);
+                        ? StudioTokens.Brush(StudioTokens.AppSurfaceHover)
+                        : Brushes.Transparent;
                     BorderBrush = IsKeyboardFocused
                         ? StudioTokens.Brush(StudioTokens.FocusRing)
                         : (IsMouseOver
-                            ? StudioTokens.Brush(StudioTokens.BorderTranslucentHover)
-                            : StudioTokens.Brush(StudioTokens.BorderTranslucent));
-                    BorderThickness = IsKeyboardFocused ? new Thickness(2) : new Thickness(1);
-                    _label.Foreground = StudioTokens.Brush(StudioTokens.InkSecondary);
+                            ? StudioTokens.Brush(StudioTokens.AppBorderControlHover)
+                            : StudioTokens.Brush(StudioTokens.AppBorderControl));
+                    _label.Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary);
                     _label.FontWeight = FontWeights.Medium;
                 }
             }
@@ -157,10 +165,10 @@ namespace DeskDiveTray
 
             public SettingsPillButton(string text, bool isPrimary, bool isDanger)
             {
-                CornerRadius = new CornerRadius(7);
+                CornerRadius = new CornerRadius(8);
                 BorderThickness = new Thickness(1);
-                Padding = new Thickness(12, 6, 12, 6);
-                MinHeight = 30.0;
+                Padding = new Thickness(13, 6, 13, 6);
+                MinHeight = 32.0;
                 Cursor = Cursors.Hand;
                 Focusable = true;
                 FocusVisualStyle = null;
@@ -171,42 +179,13 @@ namespace DeskDiveTray
                 {
                     Text = text ?? string.Empty,
                     FontFamily = StudioTokens.UiFont,
-                    FontSize = 12.0,
-                    FontWeight = isPrimary ? FontWeights.SemiBold : FontWeights.Medium,
+                    FontSize = 12.5,
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center
                 };
                 Child = _textBlock;
 
-                if (isPrimary)
-                {
-                    _normalBg = StudioTokens.Brush(StudioTokens.EmeraldFill);
-                    _hoverBg = StudioTokens.Brush(StudioTokens.EmeraldHover);
-                    _pressedBg = StudioTokens.Brush(StudioTokens.EmeraldFill);
-                    _normalBorder = StudioTokens.Brush(StudioTokens.EmeraldBright);
-                    _hoverBorder = StudioTokens.Brush(StudioTokens.EmeraldBright);
-                    _textBlock.Foreground = StudioTokens.Brush(StudioTokens.EmeraldInkDark);
-                }
-                else if (isDanger)
-                {
-                    _normalBg = StudioTokens.Brush(StudioTokens.CoralSurface);
-                    _hoverBg = StudioTokens.Brush(StudioTokens.CoralSurfaceHover);
-                    _pressedBg = StudioTokens.Brush(StudioTokens.CoralSurface);
-                    _normalBorder = StudioTokens.Brush(StudioTokens.CoralBorder);
-                    _hoverBorder = StudioTokens.Brush(StudioTokens.CoralBright);
-                    _textBlock.Foreground = StudioTokens.Brush(StudioTokens.CoralBright);
-                }
-                else
-                {
-                    _normalBg = StudioTokens.Brush(StudioTokens.ElevatedBg);
-                    _hoverBg = StudioTokens.Brush(StudioTokens.ElevatedHover);
-                    _pressedBg = StudioTokens.Brush(StudioTokens.PressedBg);
-                    _normalBorder = StudioTokens.Brush(StudioTokens.BorderTranslucent);
-                    _hoverBorder = StudioTokens.Brush(StudioTokens.BorderTranslucentHover);
-                    _textBlock.Foreground = StudioTokens.Brush(StudioTokens.InkPrimary);
-                }
-
-                ApplyVisual();
+                SetTone(isPrimary, isDanger);
 
                 MouseEnter += delegate { ApplyVisual(); };
                 MouseLeave += delegate
@@ -250,6 +229,39 @@ namespace DeskDiveTray
                 LostKeyboardFocus += delegate { ApplyVisual(); };
             }
 
+            public void SetTone(bool isPrimary, bool isDanger)
+            {
+                _textBlock.FontWeight = isPrimary ? FontWeights.SemiBold : FontWeights.Medium;
+                if (isPrimary)
+                {
+                    _normalBg = StudioTokens.Brush(StudioTokens.EmeraldFill);
+                    _hoverBg = StudioTokens.Brush(StudioTokens.EmeraldHover);
+                    _pressedBg = StudioTokens.Brush(StudioTokens.EmeraldFill);
+                    _normalBorder = StudioTokens.Brush(StudioTokens.EmeraldFill);
+                    _hoverBorder = StudioTokens.Brush(StudioTokens.EmeraldBright);
+                    _textBlock.Foreground = StudioTokens.Brush(StudioTokens.EmeraldInkDark);
+                }
+                else if (isDanger)
+                {
+                    _normalBg = StudioTokens.Brush(StudioTokens.RoleBackupSurface);
+                    _hoverBg = StudioTokens.Brush(StudioTokens.CoralSurfaceHover);
+                    _pressedBg = StudioTokens.Brush(StudioTokens.RoleBackupSurface);
+                    _normalBorder = StudioTokens.Brush(StudioTokens.CoralBorder);
+                    _hoverBorder = StudioTokens.Brush(StudioTokens.RoleBackupInk);
+                    _textBlock.Foreground = StudioTokens.Brush(StudioTokens.RoleBackupInk);
+                }
+                else
+                {
+                    _normalBg = Brushes.Transparent;
+                    _hoverBg = StudioTokens.Brush(StudioTokens.AppSurfaceHover);
+                    _pressedBg = StudioTokens.Brush(StudioTokens.AppSurfaceSubtle);
+                    _normalBorder = StudioTokens.Brush(StudioTokens.AppBorderControl);
+                    _hoverBorder = StudioTokens.Brush(StudioTokens.AppBorderControlHover);
+                    _textBlock.Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary);
+                }
+                ApplyVisual();
+            }
+
             public void SetLabel(string text)
             {
                 _textBlock.Text = text ?? string.Empty;
@@ -273,41 +285,29 @@ namespace DeskDiveTray
                     return;
                 }
 
-                if (_isPressed)
-                {
-                    Background = _pressedBg;
-                }
-                else
-                {
-                    Background = IsMouseOver ? _hoverBg : _normalBg;
-                }
-
-                if (IsKeyboardFocused)
-                {
-                    BorderBrush = StudioTokens.Brush(StudioTokens.FocusRing);
-                }
-                else
-                {
-                    BorderBrush = (IsMouseOver || _isPressed) ? _hoverBorder : _normalBorder;
-                }
+                Background = _isPressed ? _pressedBg : (IsMouseOver ? _hoverBg : _normalBg);
+                BorderBrush = IsKeyboardFocused
+                    ? StudioTokens.Brush(StudioTokens.FocusRing)
+                    : ((IsMouseOver || _isPressed) ? _hoverBorder : _normalBorder);
             }
         }
 
         private sealed class NavTabButton : Border
         {
-            private readonly System.Windows.Shapes.Ellipse _dot;
+            private readonly System.Windows.Shapes.Path _iconPath;
             private readonly TextBlock _titleText;
             private readonly TextBlock _badgeText;
             private bool _active;
 
             public event Action Selected;
 
-            public NavTabButton(string title, string initialBadge)
+            public NavTabButton(string title, Geometry iconGeometry, string initialBadge)
             {
                 CornerRadius = new CornerRadius(8);
                 BorderThickness = new Thickness(1);
-                Padding = new Thickness(12, 9, 10, 9);
-                Margin = new Thickness(0, 0, 0, 5);
+                Padding = new Thickness(11, 9, 10, 9);
+                Margin = new Thickness(0, 0, 0, 4);
+                MinHeight = 38.0;
                 Cursor = Cursors.Hand;
                 Focusable = true;
                 FocusVisualStyle = null;
@@ -318,22 +318,28 @@ namespace DeskDiveTray
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-                _dot = new System.Windows.Shapes.Ellipse
+                _iconPath = new System.Windows.Shapes.Path
                 {
-                    Width = 7.0,
-                    Height = 7.0,
-                    Margin = new Thickness(0, 0, 9, 0),
+                    Data = iconGeometry,
+                    StrokeThickness = 1.5,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round,
+                    StrokeLineJoin = PenLineJoin.Round,
+                    Width = 14.0,
+                    Height = 14.0,
+                    Margin = new Thickness(0, 0, 10, 0),
                     VerticalAlignment = VerticalAlignment.Center
                 };
-                Grid.SetColumn(_dot, 0);
-                row.Children.Add(_dot);
+                Grid.SetColumn(_iconPath, 0);
+                row.Children.Add(_iconPath);
 
                 _titleText = new TextBlock
                 {
                     Text = title ?? string.Empty,
                     FontFamily = StudioTokens.UiFont,
-                    FontSize = 12.5,
-                    VerticalAlignment = VerticalAlignment.Center
+                    FontSize = 13.0,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis
                 };
                 Grid.SetColumn(_titleText, 1);
                 row.Children.Add(_titleText);
@@ -342,7 +348,7 @@ namespace DeskDiveTray
                 {
                     Text = initialBadge ?? string.Empty,
                     FontFamily = StudioTokens.MonoFont,
-                    FontSize = 10.5,
+                    FontSize = 12.0,
                     VerticalAlignment = VerticalAlignment.Center,
                     Margin = new Thickness(6, 0, 0, 0)
                 };
@@ -386,25 +392,25 @@ namespace DeskDiveTray
             {
                 if (_active)
                 {
-                    Background = StudioTokens.Brush(StudioTokens.EmeraldSurface);
+                    Background = StudioTokens.Brush(StudioTokens.RolePrimarySurface);
                     BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder);
-                    _dot.Fill = StudioTokens.Brush(StudioTokens.EmeraldBright);
-                    _titleText.Foreground = StudioTokens.Brush(StudioTokens.InkPrimary);
+                    _iconPath.Stroke = StudioTokens.Brush(StudioTokens.RolePrimaryInk);
+                    _titleText.Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary);
                     _titleText.FontWeight = FontWeights.SemiBold;
-                    _badgeText.Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright);
+                    _badgeText.Foreground = StudioTokens.Brush(StudioTokens.RolePrimaryInk);
                 }
                 else
                 {
                     Background = IsMouseOver
-                        ? StudioTokens.Brush(StudioTokens.ElevatedBg)
+                        ? StudioTokens.Brush(StudioTokens.AppSurfaceHover)
                         : Brushes.Transparent;
-                    BorderBrush = IsMouseOver
-                        ? StudioTokens.Brush(StudioTokens.BorderTranslucent)
-                        : Brushes.Transparent;
-                    _dot.Fill = StudioTokens.Brush(StudioTokens.SlateDotMuted);
-                    _titleText.Foreground = StudioTokens.Brush(StudioTokens.InkSecondary);
+                    BorderBrush = IsKeyboardFocused
+                        ? StudioTokens.Brush(StudioTokens.FocusRing)
+                        : (IsMouseOver ? StudioTokens.Brush(StudioTokens.AppBorderHairline) : Brushes.Transparent);
+                    _iconPath.Stroke = StudioTokens.Brush(StudioTokens.AppInkMuted);
+                    _titleText.Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary);
                     _titleText.FontWeight = FontWeights.Medium;
-                    _badgeText.Foreground = StudioTokens.Brush(StudioTokens.InkMuted);
+                    _badgeText.Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted);
                 }
             }
         }
@@ -413,10 +419,18 @@ namespace DeskDiveTray
         private readonly bool _isQaSnapshotMode;
         private readonly List<ProviderKeyEntry> _entries = new List<ProviderKeyEntry>();
         private CancellationTokenSource _liveOpCts;
+        private bool _hasWindowChrome;
+        private bool _usesCpuRenderFallback;
+        private bool _hasLayerShadow;
         private bool _cliProbedOnce;
         private bool _claudeLoggedIn;
         private bool _codexLoggedIn;
         private bool _isClosed;
+        private bool _entriesMutatedByUser;
+        private bool _autoStartTouchedByUser;
+        private bool _cachedAutoStartEnabled;
+        private int _cachedSkillsCount;
+        private int _activeTabIndex = -1;
         private UpdateManifestInfo _pendingUpdate;
         private string _baselineSmartModel;
         private string _baselineFastModel;
@@ -426,21 +440,24 @@ namespace DeskDiveTray
         private bool _codexModelTouched;
         private string _lastEditedCliBridge;
 
-        // Shared header/rail/footer elements
+        // Shared AppShell elements
         private readonly NavTabButton[] _navButtons = new NavTabButton[TabCount];
         private readonly UIElement[] _tabPages = new UIElement[TabCount];
+        private Grid _tabsHost;
+        private TextBlock _headerTitleText;
         private Border _activeBrainPill;
         private System.Windows.Shapes.Ellipse _activeBrainDot;
         private TextBlock _activeBrainBadgeText;
         private Border _failoverBanner;
         private TextBlock _failoverBannerText;
         private TextBlock _footerStatusText;
+        private SettingsPillButton _footerSaveBtn;
         private System.Windows.Shapes.Ellipse _railClaudeDot;
         private TextBlock _railClaudeState;
         private System.Windows.Shapes.Ellipse _railCodexDot;
         private TextBlock _railCodexState;
 
-        // Tab 1: AI & Keys
+        // Tab 1: Модели и ключи
         private ComboBox _strategyCombo;
         private ListView _keyListView;
         private Border _probeBanner;
@@ -453,7 +470,7 @@ namespace DeskDiveTray
         private TextBox _addModelOverrideBox;
         private CheckBox _addAllowLoopbackCheck;
 
-        // Tab 2: CLI Subscriptions
+        // Tab 2: Подписки CLI
         private Border _claudeBadge;
         private TextBlock _claudeBadgeText;
         private TextBlock _claudeMetaText;
@@ -465,20 +482,23 @@ namespace DeskDiveTray
         private SettingsPillButton _probeCodexBtn;
         private SettingsPillButton _resetCodexCbBtn;
 
-        // Tab 3: Voice & Screen
+        // Tab 3: Голос и окно
         private ComboBox _listeningModeCombo;
         private Slider _dialogTimeoutSlider;
         private TextBlock _dialogTimeoutValueText;
         private CheckBox _windowsAutoStartCheck;
         private bool _suppressAutoStartToggle;
 
-        // Tab 4 (index 3): Profile & Personal Knowledge Base
-        private PersonalKbDocument _kbCachedDoc;
+        // Tab 4: Мой ПК и аккаунты
+        private PersonalKbDocument _kbCachedDoc = new PersonalKbDocument();
         private string _kbActiveCategoryFilter = "all";
         private readonly Dictionary<string, KbFilterPillButton> _kbFilterButtons =
             new Dictionary<string, KbFilterPillButton>(StringComparer.OrdinalIgnoreCase);
+        private Border _kbAsrModePill;
+        private TextBlock _kbAsrModeText;
         private TextBox _kbPromptBox;
         private TextBox _kbSearchBox;
+        private DispatcherTimer _kbSearchDebounceTimer;
         private SettingsPillButton _kbCompileBtn;
         private SettingsPillButton _kbDictateBtn;
         private SettingsPillButton _kbScanPcBtn;
@@ -489,8 +509,11 @@ namespace DeskDiveTray
         private DispatcherTimer _kbWipeResetTimer;
         private Border _kbStatusBanner;
         private TextBlock _kbStatusBannerText;
+        private TextBlock _kbDictationSubtitleText;
+        private ComboBox _kbAccRoleCombo;
         private TextBox _kbAccAliasBox;
         private TextBox _kbAccServicesBox;
+        private TextBox _kbAccPhoneBox;
         private TextBox _kbAccLoginBox;
         private PasswordBox _kbAccPasswordBox;
         private SettingsPillButton _kbSaveAccountBtn;
@@ -501,6 +524,8 @@ namespace DeskDiveTray
         private SettingsPillButton _clearSkillsBtn;
         private WaveInRecorder _kbDictationRecorder;
         private bool _kbDictationActive;
+        private Stopwatch _kbDictationWatch;
+        private DispatcherTimer _kbDictationTimer;
         private int _kbMicPausedFlag;
         private readonly object _kbDictationQueueLock = new object();
         private readonly Queue<byte[]> _kbDictationPendingWavs = new Queue<byte[]>();
@@ -510,7 +535,7 @@ namespace DeskDiveTray
         private bool _kbDictationUsedCloud;
         private bool _kbDictationUsedLocal;
 
-        // Tab 5 (index 4): Updates
+        // Tab 5: Обновления
         private TextBox _manifestUrlBox;
         private Border _updateStatusCard;
         private TextBlock _updateStatusTitle;
@@ -520,9 +545,16 @@ namespace DeskDiveTray
         private SettingsPillButton _checkUpdateBtn;
         private SettingsPillButton _installUpdateBtn;
 
+        public static Func<bool> IsLocalOfflineAsrReady { get; set; }
+
         public event Action<UserSettings> SettingsApplied;
         public event Action<bool> MicPauseRequested;
         public Func<byte[], CancellationToken, string> LocalOfflineTranscriber;
+
+        internal bool UsesHardwareAcceleratedChrome
+        {
+            get { return !AllowsTransparency && _hasWindowChrome && !_usesCpuRenderFallback && !_hasLayerShadow; }
+        }
 
         public SettingsModalWindow(UserSettings currentSettings, Action checkUpdatesNowCallback)
             : this(currentSettings, checkUpdatesNowCallback, false)
@@ -532,7 +564,7 @@ namespace DeskDiveTray
         private SettingsModalWindow(UserSettings currentSettings, Action checkUpdatesNowCallback, bool isQaSnapshotMode)
         {
             _isQaSnapshotMode = isQaSnapshotMode;
-            if (checkUpdatesNowCallback == null) { } // Retained in ctor signature for contract compatibility; modal runs update checks directly without duplicate Capsule toasts.
+            if (checkUpdatesNowCallback == null) { }
             _workingSettings = CloneSettings(currentSettings);
             _baselineSmartModel = (_workingSettings.PreferredSmartModel ?? string.Empty).Trim();
             _baselineFastModel = (_workingSettings.PreferredFastModel ?? string.Empty).Trim();
@@ -546,34 +578,44 @@ namespace DeskDiveTray
             _lastEditedCliBridge = string.Empty;
             _liveOpCts = new CancellationTokenSource();
 
-            Title = "Skydive v16.0.0 · Настройки и AI Hub";
+            Title = "Skydive v17.0.0 · Настройки";
             Width = WindowWidthDip;
             Height = WindowHeightDip;
-            MinWidth = 860.0;
-            MinHeight = 620.0;
+            MinWidth = 880.0;
+            MinHeight = 600.0;
             WindowStyle = WindowStyle.None;
-            AllowsTransparency = true;
-            Background = Brushes.Transparent;
-            ResizeMode = ResizeMode.NoResize;
+            AllowsTransparency = false;
+            Background = StudioTokens.Brush(StudioTokens.AppCanvasBg);
+            ResizeMode = ResizeMode.CanResize;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             ShowInTaskbar = true;
             Topmost = true;
             SnapsToDevicePixels = true;
             UseLayoutRounding = true;
 
+            WindowChrome.SetWindowChrome(this, new WindowChrome
+            {
+                CaptionHeight = 52.0,
+                CornerRadius = new CornerRadius(0),
+                GlassFrameThickness = new Thickness(0),
+                ResizeBorderThickness = new Thickness(6),
+                UseAeroCaptionButtons = false
+            });
+            _hasWindowChrome = true;
+            _usesCpuRenderFallback = false;
+            _hasLayerShadow = false;
+
             TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
             TextOptions.SetTextRenderingMode(this, TextRenderingMode.Grayscale);
             RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality);
 
-            AutomationProperties.SetName(this, "Skydive v16.0.0 · Настройки и AI Hub");
+            AutomationProperties.SetName(this, "Skydive v17.0.0 · Настройки");
 
             if (!_isQaSnapshotMode)
             {
-                LoadEntriesFromVault();
-                LoadKbDocumentSafe();
                 Content = BuildWindowRootVisual(false);
                 SelectTab(TabIdxAi);
-                RefreshActiveBrainBadge();
+                StartAsyncInitialStateLoad();
             }
 
             SourceInitialized += OnWindowSourceInitialized;
@@ -588,6 +630,12 @@ namespace DeskDiveTray
             };
         }
 
+        internal void SelectTabForStartup(int tabIndex)
+        {
+            int target = ClampInt(tabIndex, 0, TabCount - 1);
+            SelectTab(target);
+        }
+
         public static void RenderQaSamplePng(string outputPngPath)
         {
             RenderTabQaSamplePng(outputPngPath, TabIdxAi, "SETTINGS_RENDER_QA_OK", "RenderQaSamplePng");
@@ -596,6 +644,208 @@ namespace DeskDiveTray
         public static void RenderKbTabQaSamplePng(string outputPngPath)
         {
             RenderTabQaSamplePng(outputPngPath, TabIdxKb, "SETTINGS_KB_RENDER_QA_OK", "RenderKbTabQaSamplePng");
+        }
+
+        public static void RenderSettingsQaPng(string outputPath, int tabIndex)
+        {
+            int clamped = ClampInt(tabIndex, 0, TabCount - 1);
+            RenderTabQaSamplePng(outputPath, clamped, "SETTINGS_TAB_RENDER_QA_OK", "RenderSettingsQaPng");
+        }
+
+        internal static bool RenderSettingsV17MultiViewQaPng(string outputPath, out string diag)
+        {
+            diag = string.Empty;
+            if (string.IsNullOrWhiteSpace(outputPath))
+            {
+                diag = "error:empty_output_path";
+                return false;
+            }
+
+            if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+            {
+                return RenderSettingsV17MultiViewQaPngOnSta(outputPath, out diag);
+            }
+
+            bool ok = false;
+            string capturedDiag = string.Empty;
+            var thread = new Thread((ThreadStart)delegate
+            {
+                string d;
+                ok = RenderSettingsV17MultiViewQaPngOnSta(outputPath, out d);
+                capturedDiag = d;
+            });
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.IsBackground = true;
+            thread.Start();
+            thread.Join();
+
+            diag = capturedDiag;
+            return ok;
+        }
+
+        private static bool RenderSettingsV17MultiViewQaPngOnSta(string outputPath, out string diag)
+        {
+            diag = string.Empty;
+            try
+            {
+                if (Application.Current == null)
+                {
+                    new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+                }
+
+                string fullPath = Path.GetFullPath(outputPath);
+                string parentDir = Path.GetDirectoryName(fullPath);
+                if (!string.IsNullOrEmpty(parentDir) && !Directory.Exists(parentDir))
+                {
+                    Directory.CreateDirectory(parentDir);
+                }
+
+                // Render 3 core v17 views at 2x HiDPI (192 DPI) into crisp bitmaps, then assemble a Studio Forge sheet
+                BitmapSource bmpKb = RenderSingleViewToBitmap2x(TabIdxKb);
+                BitmapSource bmpAi = RenderSingleViewToBitmap2x(TabIdxAi);
+                BitmapSource bmpVoice = RenderSingleViewToBitmap2x(TabIdxVoice);
+                BitmapSource bmpCli = RenderSingleViewToBitmap2x(TabIdxCli);
+
+                const int pad = 28;
+                const int headerH = 36;
+                const int tileW = 1040;
+                const int tileH = 740;
+                int sheetW = (tileW * 2) + (pad * 3);
+                int sheetH = ((tileH + headerH) * 2) + (pad * 3);
+
+                var dv = new DrawingVisual();
+                using (DrawingContext dc = dv.RenderOpen())
+                {
+                    dc.DrawRectangle(
+                        StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x08, 0x0A, 0x0E)),
+                        null,
+                        new Rect(0, 0, sheetW, sheetH));
+
+                    DrawQaCompositeTile(dc, bmpKb, "01 · Мой ПК и аккаунты (Диктовка и сейф)", pad, pad, tileW, tileH, headerH);
+                    DrawQaCompositeTile(dc, bmpAi, "02 · Модели и ключи (Studio Forge v5.2)", pad * 2 + tileW, pad, tileW, tileH, headerH);
+                    DrawQaCompositeTile(dc, bmpVoice, "03 · Голос и окно (Микрофон и автозапуск)", pad, pad * 2 + tileH + headerH, tileW, tileH, headerH);
+                    DrawQaCompositeTile(dc, bmpCli, "04 · Подписки CLI (Claude Code и OpenAI Codex)", pad * 2 + tileW, pad * 2 + tileH + headerH, tileW, tileH, headerH);
+                }
+
+                var rtb = new RenderTargetBitmap(sheetW, sheetH, 96.0, 96.0, PixelFormats.Pbgra32);
+                rtb.Render(dv);
+
+                var encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(rtb));
+                using (var fs = new FileStream(fullPath, FileMode.Create, FileAccess.Write))
+                {
+                    encoder.Save(fs);
+                }
+
+                long bytes = new FileInfo(fullPath).Length;
+                diag = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "ok path={0} px={1}x{2} tile_src_px={3}x{4} bytes={5}",
+                    fullPath, sheetW, sheetH, bmpKb.PixelWidth, bmpKb.PixelHeight, bytes);
+                TrayLogger.Log("SETTINGS_V17_MULTIVIEW_QA_OK " + diag);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                diag = "error:" + ex.GetType().Name + ":" + ex.Message;
+                return false;
+            }
+        }
+
+        private static void DrawQaCompositeTile(
+            DrawingContext dc,
+            BitmapSource bmp,
+            string caption,
+            int x,
+            int y,
+            int tileW,
+            int tileH,
+            int headerH)
+        {
+            var ft = new FormattedText(
+                caption,
+                CultureInfo.InvariantCulture,
+                FlowDirection.LeftToRight,
+                new Typeface(StudioTokens.UiFont, FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal),
+                15.0,
+                StudioTokens.Brush(StudioTokens.AppInkPrimary),
+                1.0);
+            dc.DrawText(ft, new Point(x + 4, y + 8));
+
+            var tileRect = new Rect(x, y + headerH, tileW, tileH);
+            dc.DrawImage(bmp, tileRect);
+            dc.DrawRectangle(null, StudioTokens.FrozenPen(StudioTokens.AppBorderControl, 1.0), tileRect);
+        }
+
+        private static BitmapSource RenderSingleViewToBitmap2x(int targetTabIndex)
+        {
+            const double renderDpi = 192.0;
+            const double dipW = WindowWidthDip;
+            const double dipH = WindowHeightDip;
+            int pxW = (int)Math.Round(dipW * (renderDpi / 96.0));
+            int pxH = (int)Math.Round(dipH * (renderDpi / 96.0));
+
+            var sampleSettings = BuildQaSampleSettings(targetTabIndex);
+            var helper = new SettingsModalWindow(sampleSettings, null, true);
+            helper.PopulateQaSampleState();
+
+            UIElement modalVisual = helper.BuildWindowRootVisual(true);
+            var root = new Border
+            {
+                Width = dipW,
+                Height = dipH,
+                Background = StudioTokens.Brush(StudioTokens.AppCanvasBg),
+                SnapsToDevicePixels = true,
+                UseLayoutRounding = true,
+                Child = modalVisual
+            };
+            TextOptions.SetTextFormattingMode(root, TextFormattingMode.Ideal);
+            TextOptions.SetTextRenderingMode(root, TextRenderingMode.Grayscale);
+            RenderOptions.SetBitmapScalingMode(root, BitmapScalingMode.HighQuality);
+
+            helper.SelectTab(targetTabIndex);
+            helper.ApplyQaOverlayPolish(targetTabIndex);
+
+            var hp = new HwndSourceParameters("SkydiveV17QaTileHost");
+            hp.Width = (int)dipW;
+            hp.Height = (int)dipH;
+            hp.WindowStyle = 0;
+
+            RenderTargetBitmap rtb;
+            using (var src = new HwndSource(hp))
+            {
+                src.RootVisual = root;
+                root.Measure(new Size(dipW, dipH));
+                root.Arrange(new Rect(0, 0, dipW, dipH));
+                root.UpdateLayout();
+                Dispatcher.CurrentDispatcher.Invoke(DispatcherPriority.Render, new Action(delegate { }));
+
+                rtb = new RenderTargetBitmap(pxW, pxH, renderDpi, renderDpi, PixelFormats.Pbgra32);
+                rtb.Render(root);
+                src.RootVisual = null;
+            }
+
+            helper.DisposeInternal();
+            rtb.Freeze();
+            return rtb;
+        }
+
+        private static UserSettings BuildQaSampleSettings(int targetTabIndex)
+        {
+            var sampleSettings = new UserSettings();
+            sampleSettings.ActiveProviderStrategy = (targetTabIndex == TabIdxKb)
+                ? ProviderRouter.StrategyHybridFastDeep
+                : "auto";
+            sampleSettings.EnableClaudeCliBridge = true;
+            sampleSettings.EnableCodexCliBridge = true;
+            sampleSettings.EnableAutoUpdateCheck = true;
+            sampleSettings.EnablePersonalKnowledgeBase = true;
+            sampleSettings.DialogTimeoutSec = 30;
+            sampleSettings.EnableScreenOverlay = true;
+            sampleSettings.EnableLiveStreaming = true;
+            sampleSettings.EnableLiveBrainWs = false;
+            sampleSettings.ListeningMode = UserSettings.ModeSmartHandsFree;
+            return sampleSettings;
         }
 
         private static void RenderTabQaSamplePng(
@@ -644,10 +894,7 @@ namespace DeskDiveTray
 
             if (Application.Current == null)
             {
-                new Application
-                {
-                    ShutdownMode = ShutdownMode.OnExplicitShutdown
-                };
+                new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             }
 
             string fullPath = Path.GetFullPath(outputPngPath);
@@ -657,20 +904,7 @@ namespace DeskDiveTray
                 Directory.CreateDirectory(parentDir);
             }
 
-            // Build isolated synthetic sample settings & key pool (zero disk/network/secret touch)
-            var sampleSettings = new UserSettings();
-            sampleSettings.ActiveProviderStrategy = (targetTabIndex == TabIdxKb)
-                ? ProviderRouter.StrategyHybridFastDeep
-                : "auto";
-            sampleSettings.EnableClaudeCliBridge = true;
-            sampleSettings.EnableCodexCliBridge = true;
-            sampleSettings.EnableAutoUpdateCheck = true;
-            sampleSettings.EnablePersonalKnowledgeBase = true;
-            sampleSettings.DialogTimeoutSec = 30;
-            sampleSettings.EnableScreenOverlay = true;
-            sampleSettings.EnableLiveStreaming = true;
-            sampleSettings.EnableLiveBrainWs = false;
-
+            var sampleSettings = BuildQaSampleSettings(targetTabIndex);
             var helper = new SettingsModalWindow(sampleSettings, null, true);
             helper.PopulateQaSampleState();
 
@@ -678,6 +912,7 @@ namespace DeskDiveTray
             {
                 Width = QaWidthPx,
                 Height = QaHeightPx,
+                Background = StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x09, 0x0C, 0x10)),
                 SnapsToDevicePixels = true,
                 UseLayoutRounding = true
             };
@@ -685,21 +920,15 @@ namespace DeskDiveTray
             TextOptions.SetTextRenderingMode(canvasRoot, TextRenderingMode.Grayscale);
             RenderOptions.SetBitmapScalingMode(canvasRoot, BitmapScalingMode.HighQuality);
 
-            var studioBg = new LinearGradientBrush();
-            studioBg.StartPoint = new Point(0.0, 0.0);
-            studioBg.EndPoint = new Point(1.0, 1.0);
-            studioBg.GradientStops.Add(new GradientStop(StudioTokens.ColorFromHex(0xFF, 0x0B, 0x0E, 0x14), 0.0));
-            studioBg.GradientStops.Add(new GradientStop(StudioTokens.ColorFromHex(0xFF, 0x11, 0x16, 0x20), 1.0));
-            studioBg.Freeze();
-            canvasRoot.Background = studioBg;
-
             UIElement modalVisual = helper.BuildWindowRootVisual(true);
             var modalHost = new Border
             {
-                Width = 996.0,
-                Height = 724.0,
+                Width = WindowWidthDip,
+                Height = WindowHeightDip,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderControl),
+                BorderThickness = new Thickness(1),
                 Child = modalVisual
             };
             canvasRoot.Children.Add(modalHost);
@@ -745,7 +974,6 @@ namespace DeskDiveTray
         private void PopulateQaSampleState()
         {
             _entries.Clear();
-            // Synthetic masked-safe QA fixtures (concatenated prefixes, never real secrets)
             _entries.Add(new ProviderKeyEntry
             {
                 Id = "qa_k1",
@@ -786,14 +1014,15 @@ namespace DeskDiveTray
                 AllowLocalLoopback = false
             });
 
-            // Anonymized synthetic Personal KB sample (ZERO real user data, ZERO secrets)
             _kbCachedDoc = BuildQaSampleKbDocument();
+            _cachedSkillsCount = 3;
+            _cachedAutoStartEnabled = true;
         }
 
         private static PersonalKbDocument BuildQaSampleKbDocument()
         {
             var doc = new PersonalKbDocument();
-            doc.SchemaVersion = 1;
+            doc.SchemaVersion = 2;
             doc.UpdatedUtc = "2026-01-15T10:00:00Z";
             doc.Profile = new KbProfileSummary
             {
@@ -801,32 +1030,74 @@ namespace DeskDiveTray
                 Role = "Разработчик",
                 WorkStyle = "Быстрые голосовые команды",
                 Languages = "RU, EN",
-                Notes = "Предпочитает краткие ответы без лишних шагов"
+                Notes = "Предпочитает краткие ответы по делу"
+            };
+            doc.Accounts = new List<KbAccountEntry>
+            {
+                new KbAccountEntry
+                {
+                    Id = "qa_acc_primary",
+                    Alias = "Основной Google",
+                    Services = new List<string> { "gmail", "google", "youtube" },
+                    Login = "alex.main@example.com",
+                    PhoneNumber = string.Empty,
+                    AccountRole = KbAccountEntry.RolePrimary,
+                    Priority = 100,
+                    DoNotUseByDefault = false,
+                    Notes = "Вход по умолчанию",
+                    HasPassword = true
+                },
+                new KbAccountEntry
+                {
+                    Id = "qa_acc_tg",
+                    Alias = "Telegram (2 аккаунта)",
+                    Services = new List<string> { "telegram" },
+                    Login = "@alex_demo",
+                    PhoneNumber = "+7 999 123-45-67",
+                    AccountRole = KbAccountEntry.RoleTelegram,
+                    Priority = 70,
+                    DoNotUseByDefault = false,
+                    Notes = "Личный и рабочий чаты",
+                    HasPassword = false
+                },
+                new KbAccountEntry
+                {
+                    Id = "qa_acc_backup",
+                    Alias = "Старая почта",
+                    Services = new List<string> { "mail" },
+                    Login = "old.backup@example.com",
+                    PhoneNumber = string.Empty,
+                    AccountRole = KbAccountEntry.RoleBackupDoNotUse,
+                    Priority = 10,
+                    DoNotUseByDefault = true,
+                    Notes = "Только по прямому запросу",
+                    HasPassword = true
+                },
+                new KbAccountEntry
+                {
+                    Id = "qa_acc_work",
+                    Alias = "Рабочий GitHub",
+                    Services = new List<string> { "github", "mail" },
+                    Login = "alex.work@corp.example",
+                    PhoneNumber = string.Empty,
+                    AccountRole = KbAccountEntry.RoleWork,
+                    Priority = 60,
+                    DoNotUseByDefault = false,
+                    Notes = "Корпоративные репозитории",
+                    HasPassword = true
+                }
             };
             doc.Apps = new List<KbAppEntry>
             {
                 new KbAppEntry
                 {
                     Id = "qa_app_1",
-                    Name = "WorkTG (клон Telegram)",
-                    Aliases = new List<string> { "рабочий телеграм", "worktg" },
-                    Kind = "clone",
-                    TargetPath = "%LOCALAPPDATA%\\WorkTG\\Telegram.exe",
-                    WindowTitleHint = "WorkTG",
-                    Notes = "Рабочий мессенджер"
-                }
-            };
-            doc.Plugins = new List<KbPluginScriptEntry>
-            {
-                new KbPluginScriptEntry
-                {
-                    Id = "qa_plg_1",
-                    Name = "Synapse Swarm",
-                    Aliases = new List<string> { "синапс", "сварм" },
-                    HarnessOrTool = "Antigravity CLI",
-                    HowToOpen = "Команда /swarm",
-                    PathOrCommand = "/swarm",
-                    Purpose = "Параллельная оркестрация агентов"
+                    Name = "Opera GX",
+                    Aliases = new List<string> { "браузер", "опера" },
+                    Kind = "browser",
+                    TargetPath = "%LOCALAPPDATA%\\Programs\\Opera GX\\opera.exe",
+                    WindowTitleHint = "Opera GX",
+                    Notes = "Основной браузер"
                 }
             };
             doc.Contacts = new List<KbContactEntry>
@@ -837,21 +1108,9 @@ namespace DeskDiveTray
                     Name = "Иван (тимлид)",
                     Aliases = new List<string> { "ваня", "тимлид" },
                     Messenger = "Telegram",
-                    AccountHint = "WorkTG",
+                    AccountHint = "Рабочий",
                     HandleOrChatName = "@ivan_dev_demo",
-                    Notes = "Писать в рабочий клон"
-                }
-            };
-            doc.Accounts = new List<KbAccountEntry>
-            {
-                new KbAccountEntry
-                {
-                    Id = "qa_acc_1",
-                    Alias = "Рабочая почта",
-                    Services = new List<string> { "mail", "calendar", "git" },
-                    Login = "alex.dev@example.com",
-                    Notes = "Корпоративный вход",
-                    HasPassword = true
+                    Notes = "Писать в рабочий чат"
                 }
             };
             doc.Facts = new List<KbFactEntry>
@@ -879,64 +1138,143 @@ namespace DeskDiveTray
 
             if (targetTabIndex == TabIdxKb)
             {
-                if (_navButtons[TabIdxCli] != null) _navButtons[TabIdxCli].SetBadge("1 CLI");
-                UpdateRailCliVisual(_railClaudeDot, _railClaudeState, "Пауза", StudioTokens.AmberBright);
-                UpdateRailCliVisual(_railCodexDot, _railCodexState, "Активен", StudioTokens.EmeraldBright);
-
-                if (_activeBrainBadgeText != null)
-                {
-                    _activeBrainBadgeText.Text = "Гибрид · Flash + Codex";
-                }
+                if (_navButtons[TabIdxCli] != null) _navButtons[TabIdxCli].SetBadge("2");
+                UpdateRailCliVisual(_railClaudeDot, _railClaudeState, "Активен", StudioTokens.RolePrimaryInk);
+                UpdateRailCliVisual(_railCodexDot, _railCodexState, "Готов", StudioTokens.RoleTelegramInk);
+                if (_activeBrainBadgeText != null) _activeBrainBadgeText.Text = "Гибрид · Flash + Codex";
+                UpdateKbAsrModePillVisual(true);
                 if (_kbPromptBox != null)
                 {
                     _kbPromptBox.Text =
-                        "Мой основной браузер — Opera GX, рабочий клон Telegram называется WorkTG. " +
-                        "Контакт Иван (тимлид) в WorkTG: @ivan_dev_demo. " +
-                        "Плагин Synapse Swarm открывается командой /swarm. Отвечай коротко и по делу.";
+                        "Моя основная почта\u00A0— alex.main@example.com, Telegram привязан к +7 999 123-45-67. " +
+                        "Старую почту old.backup@example.com держи в резерве и по умолчанию не используй.";
                 }
-                ShowKbStatusBanner(
-                    true,
-                    "База обновлена · Приложений: 1, плагинов: 1, контактов: 1, аккаунтов: 1 (в сейфе: 1), фактов: 1");
+                ShowKbStatusBanner(true, "Разобрано и сохранено · Аккаунтов: 4 (в сейфе: 3), приложений: 1, контактов: 1");
                 RenderKbListItems();
                 RefreshProceduralSkillsCountUi();
-                if (_kbListView != null && _kbListView.Items.Count > 3)
-                {
-                    _kbListView.SelectedIndex = 3;
-                }
                 if (_footerStatusText != null)
                 {
-                    _footerStatusText.Text = "Персональная база хранится локально · пароли защищены локальным сейфом Windows";
+                    _footerStatusText.Text = "Все данные хранятся на этом ПК · пароли зашифрованы в сейфе Windows";
                 }
                 return;
             }
 
-            if (_navButtons[TabIdxCli] != null) _navButtons[TabIdxCli].SetBadge("2 CLI");
-            UpdateRailCliVisual(_railClaudeDot, _railClaudeState, "Активен", StudioTokens.EmeraldBright);
-            UpdateRailCliVisual(_railCodexDot, _railCodexState, "Готов", StudioTokens.SkyBright);
+            if (targetTabIndex == TabIdxCli)
+            {
+                if (_navButtons[TabIdxCli] != null) _navButtons[TabIdxCli].SetBadge("2");
+                UpdateRailCliVisual(_railClaudeDot, _railClaudeState, "Активен", StudioTokens.RolePrimaryInk);
+                UpdateRailCliVisual(_railCodexDot, _railCodexState, "Готов", StudioTokens.RoleTelegramInk);
+                SetCliCardStatus(_claudeBadge, _claudeBadgeText, _claudeMetaText, true, true, false, "Подписка активна", "Claude Code CLI готов к работе в постоянном режиме.");
+                SetCliCardStatus(_codexBadge, _codexBadgeText, _codexMetaText, true, true, false, "Подписка активна", "OpenAI Codex CLI готов к сложным задачам и анализу экрана.");
+                if (_activeBrainBadgeText != null) _activeBrainBadgeText.Text = "Claude + Codex";
+                return;
+            }
 
-            if (_activeBrainBadgeText != null)
+            if (targetTabIndex == TabIdxVoice)
             {
-                _activeBrainBadgeText.Text = "Gemini 3 Flash · Авто";
+                if (_navButtons[TabIdxCli] != null) _navButtons[TabIdxCli].SetBadge("2");
+                UpdateRailCliVisual(_railClaudeDot, _railClaudeState, "Активен", StudioTokens.RolePrimaryInk);
+                UpdateRailCliVisual(_railCodexDot, _railCodexState, "Готов", StudioTokens.RoleTelegramInk);
+                if (_activeBrainBadgeText != null) _activeBrainBadgeText.Text = "Gemini 3 Flash · Авто";
+                if (_windowsAutoStartCheck != null)
+                {
+                    _suppressAutoStartToggle = true;
+                    try { _windowsAutoStartCheck.IsChecked = true; }
+                    finally { _suppressAutoStartToggle = false; }
+                }
+                return;
             }
-            if (_keyListView != null && _keyListView.Items.Count > 0)
-            {
-                _keyListView.SelectedIndex = 0;
-            }
+
+            if (_navButtons[TabIdxCli] != null) _navButtons[TabIdxCli].SetBadge("2");
+            UpdateRailCliVisual(_railClaudeDot, _railClaudeState, "Активен", StudioTokens.RolePrimaryInk);
+            UpdateRailCliVisual(_railCodexDot, _railCodexState, "Готов", StudioTokens.RoleTelegramInk);
+            if (_activeBrainBadgeText != null) _activeBrainBadgeText.Text = "Gemini 3 Flash · Авто";
+            if (_keyListView != null && _keyListView.Items.Count > 0) _keyListView.SelectedIndex = 0;
             ShowProbeBanner(true, "Ключ активен · Gemini 3 Flash · gemini-3-flash-preview · 380 мс");
             if (_footerStatusText != null)
             {
-                _footerStatusText.Text = "Защищённое хранилище Windows активно · ключи не записываются в настройки";
+                _footerStatusText.Text = "Ключи защищены сейфом Windows и не попадают в открытые файлы";
             }
+        }
+
+        private void StartAsyncInitialStateLoad()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<ProviderKeyEntry> loadedKeys = new List<ProviderKeyEntry>();
+                try
+                {
+                    List<ProviderKeyEntry> raw = ProviderVault.LoadEntries();
+                    if (raw != null)
+                    {
+                        raw.Sort(delegate(ProviderKeyEntry a, ProviderKeyEntry b) { return a.Priority.CompareTo(b.Priority); });
+                        loadedKeys.AddRange(raw);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    TrayLogger.Log("SETTINGS_VAULT_LOAD_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+                }
+
+                PersonalKbDocument loadedKb = new PersonalKbDocument();
+                try
+                {
+                    PersonalKbDocument doc = PersonalKnowledgeBase.Load();
+                    if (doc != null) loadedKb = doc;
+                }
+                catch (Exception ex)
+                {
+                    TrayLogger.Log("SETTINGS_KB_LOAD_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+                }
+
+                int skillsCount = 0;
+                try { skillsCount = ProceduralSkillMemory.GetCount(); } catch { skillsCount = 0; }
+
+                bool autoStart = false;
+                try { autoStart = ProcessDetacher.IsWindowsAutoStartEnabled(); } catch { autoStart = false; }
+
+                if (_isClosed) return;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_isClosed) return;
+                    if (!_entriesMutatedByUser)
+                    {
+                        _entries.Clear();
+                        _entries.AddRange(loadedKeys);
+                        RefreshKeyPoolUi();
+                    }
+                    _kbCachedDoc = loadedKb;
+                    _cachedSkillsCount = skillsCount;
+                    _cachedAutoStartEnabled = autoStart;
+
+                    if (_navButtons[TabIdxKb] != null)
+                    {
+                        _navButtons[TabIdxKb].SetBadge(CountKbEntries(_kbCachedDoc).ToString(CultureInfo.InvariantCulture));
+                    }
+                    if (_tabPages[TabIdxKb] != null)
+                    {
+                        RenderKbListItems();
+                        ApplyCachedProceduralSkillsCountUi();
+                    }
+                    if (!_autoStartTouchedByUser && _windowsAutoStartCheck != null)
+                    {
+                        _suppressAutoStartToggle = true;
+                        try { _windowsAutoStartCheck.IsChecked = autoStart; }
+                        finally { _suppressAutoStartToggle = false; }
+                    }
+                    RefreshActiveBrainBadge();
+                }));
+            });
         }
 
         private void OnWindowSourceInitialized(object sender, EventArgs e)
         {
             try
             {
-                var source = PresentationSource.FromVisual(this) as HwndSource;
-                if (source != null && source.CompositionTarget != null)
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                if (hwnd != IntPtr.Zero)
                 {
-                    source.CompositionTarget.RenderMode = RenderMode.SoftwareOnly;
+                    NativeMethods.ApplyWindows11DarkRoundedFrame(hwnd, 0x002B241E);
                 }
             }
             catch { }
@@ -959,24 +1297,15 @@ namespace DeskDiveTray
         private void DisposeInternal()
         {
             _isClosed = true;
-            try
-            {
-                if (_addKeyPasswordBox != null)
-                {
-                    _addKeyPasswordBox.Clear();
-                }
-            }
-            catch { }
+            try { if (_addKeyPasswordBox != null) _addKeyPasswordBox.Clear(); } catch { }
+            try { if (_kbAccPasswordBox != null) _kbAccPasswordBox.Clear(); } catch { }
 
-            try
+            if (_kbSearchDebounceTimer != null)
             {
-                if (_kbAccPasswordBox != null)
-                {
-                    _kbAccPasswordBox.Clear();
-                }
+                try { _kbSearchDebounceTimer.Stop(); } catch { }
+                _kbSearchDebounceTimer = null;
             }
-            catch { }
-
+            StopKbDictationElapsedTimer();
             DisarmKbWipeConfirm();
             StopAndCleanupKbDictationOnClose();
 
@@ -1009,212 +1338,97 @@ namespace DeskDiveTray
 
         private UIElement BuildWindowRootVisual(bool forQaRender)
         {
-            var outerHost = new Grid
+            var mainShell = new Grid
             {
-                Margin = forQaRender ? new Thickness(4) : new Thickness(12),
+                Background = StudioTokens.Brush(StudioTokens.AppCanvasBg),
                 SnapsToDevicePixels = true,
                 UseLayoutRounding = true
             };
-            outerHost.Resources.Add(typeof(ScrollBar), BuildDarkScrollBarStyle());
-
-            // Sibling shadow backdrop so ALL Cyrillic text stays razor-sharp under SoftwareOnly
-            var shadowBackdrop = new Border
-            {
-                CornerRadius = new CornerRadius(14),
-                Background = StudioTokens.Brush(StudioTokens.ObsidianBg),
-                IsHitTestVisible = false,
-                Effect = new DropShadowEffect
-                {
-                    Color = Colors.Black,
-                    BlurRadius = 26.0,
-                    ShadowDepth = 6.0,
-                    Direction = 270.0,
-                    Opacity = 0.58
-                }
-            };
-            outerHost.Children.Add(shadowBackdrop);
-
-            var mainShell = new Border
-            {
-                CornerRadius = new CornerRadius(14),
-                Background = StudioTokens.Brush(StudioTokens.ObsidianBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
-                BorderThickness = new Thickness(1),
-                ClipToBounds = true,
-                SnapsToDevicePixels = true
-            };
-
-            var shellGrid = new Grid();
-            shellGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1.0) }); // specular rim
-            shellGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(50.0) }); // header
-            shellGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1.0, GridUnitType.Star) }); // body
-            shellGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(48.0) }); // footer
-
-            // Top specular hairline
-            var specularLine = new Border
-            {
-                Height = 1.0,
-                Background = StudioTokens.TopSpecularBrush,
-                IsHitTestVisible = false
-            };
-            Grid.SetRow(specularLine, 0);
-            shellGrid.Children.Add(specularLine);
-
-            // Header bar
-            UIElement header = BuildHeaderBar();
-            Grid.SetRow(header, 1);
-            shellGrid.Children.Add(header);
-
-            // Body: Left nav rail + Right tab host
-            var bodyGrid = new Grid();
-            bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(206.0) });
-            bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            mainShell.Resources.Add(typeof(ScrollBar), BuildDarkScrollBarStyle());
+            mainShell.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(228.0) });
+            mainShell.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
 
             UIElement leftRail = BuildLeftNavRail(forQaRender);
             Grid.SetColumn(leftRail, 0);
-            bodyGrid.Children.Add(leftRail);
+            mainShell.Children.Add(leftRail);
 
-            var contentHost = new Grid
+            var rightShell = new Grid
             {
-                Background = StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x16, 0x19, 0x20))
+                Background = StudioTokens.Brush(StudioTokens.AppCanvasBg)
             };
-            contentHost.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            contentHost.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1.0, GridUnitType.Star) });
+            rightShell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(52.0) }); // minimal top bar
+            rightShell.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // failover banner
+            rightShell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1.0, GridUnitType.Star) }); // lazy tab host
+            rightShell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(54.0) }); // footer bar
+
+            UIElement header = BuildHeaderBar();
+            Grid.SetRow(header, 0);
+            rightShell.Children.Add(header);
 
             _failoverBanner = BuildFailoverBanner();
-            Grid.SetRow(_failoverBanner, 0);
-            contentHost.Children.Add(_failoverBanner);
+            Grid.SetRow(_failoverBanner, 1);
+            rightShell.Children.Add(_failoverBanner);
 
-            var tabsHost = new Grid();
-            _tabPages[TabIdxAi] = BuildTab1AiAndKeys();
-            _tabPages[TabIdxCli] = BuildTab2CliSubscriptions();
-            _tabPages[TabIdxVoice] = BuildTab3VoiceAndScreen();
-            _tabPages[TabIdxKb] = BuildTab4ProfileAndKb();
-            _tabPages[TabIdxUpdates] = BuildTab5Updates();
+            _tabsHost = new Grid();
+            Grid.SetRow(_tabsHost, 2);
+            rightShell.Children.Add(_tabsHost);
 
-            for (int i = 0; i < _tabPages.Length; i++)
-            {
-                _tabPages[i].Visibility = i == 0 ? Visibility.Visible : Visibility.Collapsed;
-                tabsHost.Children.Add(_tabPages[i]);
-            }
-
-            Grid.SetRow(tabsHost, 1);
-            contentHost.Children.Add(tabsHost);
-
-            Grid.SetColumn(contentHost, 1);
-            bodyGrid.Children.Add(contentHost);
-
-            Grid.SetRow(bodyGrid, 2);
-            shellGrid.Children.Add(bodyGrid);
-
-            // Footer bar
             UIElement footer = BuildFooterBar();
             Grid.SetRow(footer, 3);
-            shellGrid.Children.Add(footer);
+            rightShell.Children.Add(footer);
 
-            mainShell.Child = shellGrid;
-            outerHost.Children.Add(mainShell);
+            Grid.SetColumn(rightShell, 1);
+            mainShell.Children.Add(rightShell);
 
-            RefreshKeyPoolUi();
-            RenderKbListItems();
-            return outerHost;
+            return mainShell;
         }
 
         private UIElement BuildHeaderBar()
         {
             var header = new Border
             {
-                Background = StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x14, 0x17, 0x1E)),
-                BorderBrush = StudioTokens.Brush(StudioTokens.DividerHairline),
+                Background = StudioTokens.Brush(StudioTokens.AppCanvasBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderHairline),
                 BorderThickness = new Thickness(0, 0, 0, 1),
-                Padding = new Thickness(18, 0, 14, 0)
+                Padding = new Thickness(24, 0, 16, 0)
             };
-
-            if (!_isQaSnapshotMode)
-            {
-                header.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
-                {
-                    if (e.ButtonState == MouseButtonState.Pressed)
-                    {
-                        try { DragMove(); } catch { }
-                    }
-                };
-            }
 
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            // Title cluster
-            var titleStack = new StackPanel
+            _headerTitleText = new TextBlock
             {
-                Orientation = Orientation.Horizontal,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-
-            var iconCircle = new Border
-            {
-                Width = 28.0,
-                Height = 28.0,
-                CornerRadius = new CornerRadius(8),
-                Background = StudioTokens.Brush(StudioTokens.EmeraldSurface),
-                BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder),
-                BorderThickness = new Thickness(1),
-                Margin = new Thickness(0, 0, 11, 0),
-                Child = new System.Windows.Shapes.Path
-                {
-                    Data = StudioTokens.SettingsIconGeometry,
-                    Stroke = StudioTokens.Brush(StudioTokens.EmeraldBright),
-                    StrokeThickness = 1.4,
-                    StrokeStartLineCap = PenLineCap.Round,
-                    StrokeEndLineCap = PenLineCap.Round,
-                    Width = 14.0,
-                    Height = 14.0,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
-                }
-            };
-            titleStack.Children.Add(iconCircle);
-
-            var titleTextStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            titleTextStack.Children.Add(new TextBlock
-            {
-                Text = "Skydive v16.0.0 · Настройки и AI Hub",
+                Text = TabTitles[TabIdxAi],
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 14.0,
+                FontSize = 19.0,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary)
-            });
-            titleTextStack.Children.Add(new TextBlock
-            {
-                Text = "Гибрид, пул ключей, CLI-подписки, персональная база знаний и обновления",
-                FontFamily = StudioTokens.UiFont,
-                FontSize = 11.0,
-                Foreground = StudioTokens.Brush(StudioTokens.InkMuted)
-            });
-            titleStack.Children.Add(titleTextStack);
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            Grid.SetColumn(_headerTitleText, 0);
+            grid.Children.Add(_headerTitleText);
 
-            Grid.SetColumn(titleStack, 0);
-            grid.Children.Add(titleStack);
-
-            // Live Active Brain Pill
             _activeBrainPill = new Border
             {
                 CornerRadius = new CornerRadius(12),
-                Background = StudioTokens.Brush(StudioTokens.EmeraldSurface),
+                Background = StudioTokens.Brush(StudioTokens.RolePrimarySurface),
                 BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(10, 4, 10, 4),
+                Padding = new Thickness(10, 3, 10, 3),
                 Margin = new Thickness(0, 0, 12, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
+            WindowChrome.SetIsHitTestVisibleInChrome(_activeBrainPill, true);
+
             var brainRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             _activeBrainDot = new System.Windows.Shapes.Ellipse
             {
                 Width = 7.0,
                 Height = 7.0,
-                Fill = StudioTokens.Brush(StudioTokens.EmeraldBright),
+                Fill = StudioTokens.Brush(StudioTokens.RolePrimaryInk),
                 Margin = new Thickness(0, 0, 7, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -1223,9 +1437,9 @@ namespace DeskDiveTray
             {
                 Text = "Авто",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
+                FontSize = 12.0,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright),
+                Foreground = StudioTokens.Brush(StudioTokens.RolePrimaryInk),
                 VerticalAlignment = VerticalAlignment.Center
             };
             brainRow.Children.Add(_activeBrainBadgeText);
@@ -1233,12 +1447,11 @@ namespace DeskDiveTray
             Grid.SetColumn(_activeBrainPill, 1);
             grid.Children.Add(_activeBrainPill);
 
-            // Close button
             var closeBtn = new Border
             {
-                Width = 28.0,
-                Height = 28.0,
-                CornerRadius = new CornerRadius(7),
+                Width = 32.0,
+                Height = 32.0,
+                CornerRadius = new CornerRadius(8),
                 Background = Brushes.Transparent,
                 BorderBrush = Brushes.Transparent,
                 BorderThickness = new Thickness(1),
@@ -1248,8 +1461,8 @@ namespace DeskDiveTray
                 Child = new System.Windows.Shapes.Path
                 {
                     Data = StudioTokens.CloseIconGeometry,
-                    Stroke = StudioTokens.Brush(StudioTokens.InkSecondary),
-                    StrokeThickness = 1.5,
+                    Stroke = StudioTokens.Brush(StudioTokens.AppInkSecondary),
+                    StrokeThickness = 1.6,
                     StrokeStartLineCap = PenLineCap.Round,
                     StrokeEndLineCap = PenLineCap.Round,
                     Width = 12.0,
@@ -1258,10 +1471,11 @@ namespace DeskDiveTray
                     VerticalAlignment = VerticalAlignment.Center
                 }
             };
+            WindowChrome.SetIsHitTestVisibleInChrome(closeBtn, true);
             closeBtn.MouseEnter += delegate
             {
-                closeBtn.Background = StudioTokens.Brush(StudioTokens.ElevatedHover);
-                closeBtn.BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent);
+                closeBtn.Background = StudioTokens.Brush(StudioTokens.AppSurfaceHover);
+                closeBtn.BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderHairline);
             };
             closeBtn.MouseLeave += delegate
             {
@@ -1284,10 +1498,10 @@ namespace DeskDiveTray
         {
             var rail = new Border
             {
-                Background = StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x13, 0x16, 0x1D)),
-                BorderBrush = StudioTokens.Brush(StudioTokens.DividerHairline),
+                Background = StudioTokens.Brush(StudioTokens.AppSidebarBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderHairline),
                 BorderThickness = new Thickness(0, 0, 1, 0),
-                Padding = new Thickness(12, 14, 12, 12)
+                Padding = new Thickness(14, 14, 14, 14)
             };
 
             var railGrid = new Grid();
@@ -1295,40 +1509,83 @@ namespace DeskDiveTray
             railGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1.0, GridUnitType.Star) });
             railGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            var sectionHeader = new TextBlock
+            // Brand header (draggable caption zone aligned with 52px top bar)
+            var brandRow = new Grid { Margin = new Thickness(6, 2, 4, 18) };
+            brandRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            brandRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            brandRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var brandMark = new Border
             {
-                Text = "РАЗДЕЛЫ",
-                FontFamily = StudioTokens.UiFont,
-                FontSize = 10.0,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
-                Margin = new Thickness(10, 0, 0, 10)
+                Width = 26.0,
+                Height = 26.0,
+                CornerRadius = new CornerRadius(7),
+                Background = StudioTokens.Brush(StudioTokens.RolePrimarySurface),
+                BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder),
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(0, 0, 9, 0),
+                Child = new System.Windows.Shapes.Path
+                {
+                    Data = StudioTokens.SettingsIconGeometry,
+                    Stroke = StudioTokens.Brush(StudioTokens.RolePrimaryInk),
+                    StrokeThickness = 1.5,
+                    Width = 13.0,
+                    Height = 13.0,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                }
             };
-            Grid.SetRow(sectionHeader, 0);
-            railGrid.Children.Add(sectionHeader);
+            Grid.SetColumn(brandMark, 0);
+            brandRow.Children.Add(brandMark);
+
+            var brandTitle = new TextBlock
+            {
+                Text = "Skydive",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 15.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(brandTitle, 1);
+            brandRow.Children.Add(brandTitle);
+
+            var verText = new TextBlock
+            {
+                Text = "v" + AutoUpdater.CurrentVersion,
+                FontFamily = StudioTokens.MonoFont,
+                FontSize = 12.0,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(verText, 2);
+            brandRow.Children.Add(verText);
+
+            Grid.SetRow(brandRow, 0);
+            railGrid.Children.Add(brandRow);
 
             var navStack = new StackPanel { Orientation = Orientation.Vertical };
-            string[] tabTitles = new string[]
+            Geometry[] tabIcons = new Geometry[]
             {
-                "ИИ и ключи",
-                "CLI-подписки",
-                "Голос и экран",
-                "Профиль и База",
-                "Обновления"
+                StudioTokens.NavAiIconGeometry,
+                StudioTokens.NavCliIconGeometry,
+                StudioTokens.NavVoiceIconGeometry,
+                StudioTokens.NavProfileIconGeometry,
+                StudioTokens.NavUpdateIconGeometry
             };
             string[] tabBadges = new string[]
             {
                 _entries.Count.ToString(CultureInfo.InvariantCulture),
-                "CLI",
+                string.Empty,
                 string.Empty,
                 CountKbEntries(_kbCachedDoc).ToString(CultureInfo.InvariantCulture),
-                "v" + AutoUpdater.CurrentVersion
+                string.Empty
             };
 
             for (int i = 0; i < TabCount; i++)
             {
                 int idx = i;
-                var btn = new NavTabButton(tabTitles[i], tabBadges[i]);
+                var btn = new NavTabButton(TabTitles[i], tabIcons[i], tabBadges[i]);
                 btn.Selected += delegate { SelectTab(idx); };
                 _navButtons[i] = btn;
                 navStack.Children.Add(btn);
@@ -1337,75 +1594,64 @@ namespace DeskDiveTray
             Grid.SetRow(navStack, 1);
             railGrid.Children.Add(navStack);
 
-            // Bottom summary & Windows protected storage card (live in both interactive & QA modes)
-            var bottomStack = new StackPanel { Orientation = Orientation.Vertical };
-
-            var cliMiniCard = new Border
+            // Quiet hairline bottom status block (no nested cards)
+            var bottomBlock = new Border
             {
-                CornerRadius = new CornerRadius(8),
-                Background = StudioTokens.Brush(StudioTokens.ElevatedBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.DividerHairline),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(10, 8, 10, 8),
-                Margin = new Thickness(0, 0, 0, 8)
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderHairline),
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(6, 12, 6, 2)
             };
-            var cliMiniStack = new StackPanel();
-            cliMiniStack.Children.Add(new TextBlock
-            {
-                Text = "CLI-ПОДПИСКИ",
-                FontFamily = StudioTokens.UiFont,
-                FontSize = 9.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
-                Margin = new Thickness(0, 0, 0, 5)
-            });
-            cliMiniStack.Children.Add(BuildMiniStatusRow(
+            var bottomStack = new StackPanel();
+            bottomStack.Children.Add(BuildMiniStatusRow(
                 "Claude Code",
                 forQaRender ? "Активен" : "Проверка…",
-                forQaRender ? StudioTokens.EmeraldBright : StudioTokens.InkMuted,
+                forQaRender ? StudioTokens.RolePrimaryInk : StudioTokens.AppInkMuted,
                 out _railClaudeDot,
                 out _railClaudeState));
-            cliMiniStack.Children.Add(BuildMiniStatusRow(
+            bottomStack.Children.Add(BuildMiniStatusRow(
                 "Codex CLI",
                 forQaRender ? "Готов" : "Проверка…",
-                forQaRender ? StudioTokens.SkyBright : StudioTokens.InkMuted,
+                forQaRender ? StudioTokens.RoleTelegramInk : StudioTokens.AppInkMuted,
                 out _railCodexDot,
                 out _railCodexState));
-            cliMiniCard.Child = cliMiniStack;
-            bottomStack.Children.Add(cliMiniCard);
 
-            var secCard = new Border
+            var vaultRow = new Grid
             {
-                CornerRadius = new CornerRadius(8),
-                Background = StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x17, 0x1D, 0x26)),
-                BorderBrush = StudioTokens.Brush(StudioTokens.DividerHairline),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(10, 8, 10, 8)
+                Margin = new Thickness(0, 10, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center
             };
-            var secRow = new StackPanel { Orientation = Orientation.Horizontal };
-            secRow.Children.Add(new System.Windows.Shapes.Path
-            {
-                Data = StudioTokens.ShieldAlertGeometry,
-                Stroke = StudioTokens.Brush(StudioTokens.EmeraldBright),
-                StrokeThickness = 1.3,
-                Width = 14.0,
-                Height = 14.0,
-                Margin = new Thickness(0, 1, 8, 0),
-                VerticalAlignment = VerticalAlignment.Top
-            });
-            secRow.Children.Add(new TextBlock
-            {
-                Text = "Защищённое хранилище\nWindows · Ноль телеметрии",
-                FontFamily = StudioTokens.UiFont,
-                FontSize = 10.5,
-                LineHeight = 15.0,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary)
-            });
-            secCard.Child = secRow;
-            bottomStack.Children.Add(secCard);
+            vaultRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            vaultRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
 
-            Grid.SetRow(bottomStack, 2);
-            railGrid.Children.Add(bottomStack);
+            var vaultIcon = new System.Windows.Shapes.Path
+            {
+                Data = StudioTokens.LockVaultGeometry,
+                Stroke = StudioTokens.Brush(StudioTokens.RolePrimaryInk),
+                StrokeThickness = 1.4,
+                Width = 13.0,
+                Height = 13.0,
+                Margin = new Thickness(0, 0, 7, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(vaultIcon, 0);
+            vaultRow.Children.Add(vaultIcon);
+
+            var vaultLabel = new TextBlock
+            {
+                Text = "Сейф Windows · Локально",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 12.0,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(vaultLabel, 1);
+            vaultRow.Children.Add(vaultLabel);
+            bottomStack.Children.Add(vaultRow);
+
+            bottomBlock.Child = bottomStack;
+            Grid.SetRow(bottomBlock, 2);
+            railGrid.Children.Add(bottomBlock);
 
             rail.Child = railGrid;
             return rail;
@@ -1418,17 +1664,17 @@ namespace DeskDiveTray
             out System.Windows.Shapes.Ellipse dotOut,
             out TextBlock stateTextOut)
         {
-            var g = new Grid { Margin = new Thickness(0, 2, 0, 2) };
+            var g = new Grid { Margin = new Thickness(0, 3, 0, 3) };
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             dotOut = new System.Windows.Shapes.Ellipse
             {
-                Width = 6.0,
-                Height = 6.0,
+                Width = 7.0,
+                Height = 7.0,
                 Fill = StudioTokens.Brush(dotColor),
-                Margin = new Thickness(0, 0, 6, 0),
+                Margin = new Thickness(0, 0, 7, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
             Grid.SetColumn(dotOut, 0);
@@ -1438,8 +1684,8 @@ namespace DeskDiveTray
             {
                 Text = name,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.0,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                FontSize = 12.0,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 VerticalAlignment = VerticalAlignment.Center
             };
             Grid.SetColumn(label, 1);
@@ -1449,7 +1695,7 @@ namespace DeskDiveTray
             {
                 Text = state,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 10.5,
+                FontSize = 12.0,
                 FontWeight = FontWeights.Medium,
                 Foreground = StudioTokens.Brush(dotColor),
                 VerticalAlignment = VerticalAlignment.Center
@@ -1473,33 +1719,121 @@ namespace DeskDiveTray
             }
         }
 
+        private void EnsureTabMaterialized(int index)
+        {
+            if (index < 0 || index >= TabCount || _tabsHost == null) return;
+            if (_tabPages[index] != null) return;
+
+            UIElement page = null;
+            if (index == TabIdxAi)
+            {
+                page = BuildTab1AiAndKeys();
+            }
+            else if (index == TabIdxCli)
+            {
+                page = BuildTab2CliSubscriptions();
+            }
+            else if (index == TabIdxVoice)
+            {
+                page = BuildTab3VoiceAndScreen();
+            }
+            else if (index == TabIdxKb)
+            {
+                page = BuildTab4ProfileAndKb();
+            }
+            else if (index == TabIdxUpdates)
+            {
+                page = BuildTab5Updates();
+            }
+
+            if (page != null)
+            {
+                page.Visibility = Visibility.Collapsed;
+                _tabPages[index] = page;
+                _tabsHost.Children.Add(page);
+
+                if (index == TabIdxAi) RefreshKeyPoolUi();
+                else if (index == TabIdxKb)
+                {
+                    RenderKbListItems();
+                    ApplyCachedProceduralSkillsCountUi();
+                    UpdateKbAsrModePillVisual(CheckLocalAsrAvailableSafe());
+                }
+            }
+        }
+
+        private void SelectTab(int index)
+        {
+            int target = ClampInt(index, 0, TabCount - 1);
+            EnsureTabMaterialized(target);
+            _activeTabIndex = target;
+
+            if (_headerTitleText != null)
+            {
+                _headerTitleText.Text = TabTitles[target];
+            }
+
+            for (int i = 0; i < TabCount; i++)
+            {
+                if (_navButtons[i] != null) _navButtons[i].SetActive(i == target);
+                if (_tabPages[i] != null)
+                {
+                    _tabPages[i].Visibility = (i == target) ? Visibility.Visible : Visibility.Collapsed;
+                }
+            }
+
+            // Strictly ONE filled emerald CTA per view: tabs 0, 3, 4 have their own view hero CTA; tabs 1, 2 use Footer Save as primary
+            if (_footerSaveBtn != null)
+            {
+                bool footerIsPrimary = (target == TabIdxCli || target == TabIdxVoice);
+                _footerSaveBtn.SetTone(footerIsPrimary, false);
+            }
+
+            if (target != TabIdxKb)
+            {
+                DisarmKbWipeConfirm();
+            }
+
+            if (target == TabIdxCli && !_cliProbedOnce && !_isQaSnapshotMode)
+            {
+                _cliProbedOnce = true;
+                ProbeClaudeAsync(true);
+                ProbeCodexAsync(true);
+            }
+            else if (target == TabIdxKb && !_isQaSnapshotMode)
+            {
+                UpdateKbAsrModePillVisual(CheckLocalAsrAvailableSafe());
+                RefreshKbListFromDiskAsync();
+            }
+        }
+
         private UIElement BuildTab1AiAndKeys()
         {
             var scroll = new ScrollViewer
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                Padding = new Thickness(16, 10, 16, 10)
+                Padding = new Thickness(24, 16, 24, 16)
             };
 
             var stack = new StackPanel { Orientation = Orientation.Vertical };
 
-            // Card 1: Active provider strategy
-            var stratCard = CreateSectionCard("Стратегия выбора провайдера", 7);
+            // Section 1: Strategy
+            var stratCard = CreateSectionCard("Выбор модели по умолчанию", 12);
             var stratGrid = new Grid();
-            stratGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(292.0) });
+            stratGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(300.0) });
             stratGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
 
             _strategyCombo = CreateDarkComboBox();
-            _strategyCombo.Items.Add(new OptionItem(ProviderRouter.StrategyHybridFastDeep, "Гибрид: Быстро + Умно (рекомендуется)"));
-            _strategyCombo.Items.Add(new OptionItem("auto", "Авто (Gemini 3 Flash / CLI)"));
-            _strategyCombo.Items.Add(new OptionItem("gemini", "Gemini 3 Flash (gemini-3-flash-preview)"));
+            _strategyCombo.Items.Add(new OptionItem(ProviderRouter.StrategyHybridFastDeep, "Гибрид: быстро и умно (рекомендуется)"));
+            _strategyCombo.Items.Add(new OptionItem("auto", "Авто (Gemini 3 Flash / подписки CLI)"));
+            _strategyCombo.Items.Add(new OptionItem("gemini", "Gemini 3 Flash"));
             _strategyCombo.Items.Add(new OptionItem("openai", "OpenAI"));
             _strategyCombo.Items.Add(new OptionItem("anthropic", "Anthropic Claude"));
             _strategyCombo.Items.Add(new OptionItem("openrouter", "OpenRouter"));
-            _strategyCombo.Items.Add(new OptionItem("custom", "Custom / Ollama"));
+            _strategyCombo.Items.Add(new OptionItem("custom", "Свой сервер / Ollama"));
             _strategyCombo.Items.Add(new OptionItem("claude_cli", "Claude Code CLI"));
-            _strategyCombo.Items.Add(new OptionItem("codex_cli", "OpenAI Codex (GPT-6.3 Astra / GPT-6.2 Astra)"));
+            _strategyCombo.Items.Add(new OptionItem("codex_cli", "OpenAI Codex CLI"));
             SelectComboByValue(_strategyCombo, _workingSettings.ActiveProviderStrategy);
             _strategyCombo.SelectionChanged += delegate
             {
@@ -1516,13 +1850,14 @@ namespace DeskDiveTray
 
             var stratHint = new TextBlock
             {
-                Text = "Гибрид: быстрые команды идут через Gemini 3 Flash (~1.5с), а сложное зрение и планирование — через Codex/Claude CLI. При лимите 429 резерв включается за 0 мс.",
+                Text = "Быстрые команды выполняются мгновенно через Gemini, а сложные сценарии\u00A0— через Codex или Claude. При лимите запасной ключ подхватывает задачу автоматически.",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                FontSize = 12.5,
+                LineHeight = 18.0,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 TextWrapping = TextWrapping.Wrap,
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(14, 0, 0, 0)
+                Margin = new Thickness(16, 0, 0, 0)
             };
             Grid.SetColumn(stratHint, 1);
             stratGrid.Children.Add(stratHint);
@@ -1530,33 +1865,32 @@ namespace DeskDiveTray
             ((StackPanel)stratCard.Child).Children.Add(stratGrid);
             stack.Children.Add(stratCard);
 
-            // Card 2: Multi-key pool ListView + controls
-            var poolCard = CreateSectionCard("Пул ваших ключей", 7);
+            // Section 2: Key Pool
+            var poolCard = CreateSectionCard("Подключённые ключи", 12);
             var poolBody = (StackPanel)poolCard.Child;
 
             _keyListView = CreateDarkKeyListView();
-            _keyListView.Height = 126.0;
-            _keyListView.Margin = new Thickness(0, 0, 0, 7);
+            _keyListView.Height = 148.0;
+            _keyListView.Margin = new Thickness(0, 0, 0, 10);
             poolBody.Children.Add(_keyListView);
 
-            // Action toolbar
             var actionRow = new Grid { Margin = new Thickness(0, 0, 0, 6) };
             actionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             actionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
             actionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var leftActions = new StackPanel { Orientation = Orientation.Horizontal };
-            _testKeyBtn = new SettingsPillButton("Проверить", true, false);
+            _testKeyBtn = new SettingsPillButton("Проверить", false, false);
             _testKeyBtn.Margin = new Thickness(0, 0, 8, 0);
             _testKeyBtn.Clicked += OnTestSelectedKeyClicked;
             leftActions.Children.Add(_testKeyBtn);
 
-            var upBtn = new SettingsPillButton("Вверх", false, false);
+            var upBtn = new SettingsPillButton("Выше", false, false);
             upBtn.Margin = new Thickness(0, 0, 6, 0);
             upBtn.Clicked += delegate { MoveSelectedKeyPriority(-1); };
             leftActions.Children.Add(upBtn);
 
-            var downBtn = new SettingsPillButton("Вниз", false, false);
+            var downBtn = new SettingsPillButton("Ниже", false, false);
             downBtn.Margin = new Thickness(0, 0, 6, 0);
             downBtn.Clicked += delegate { MoveSelectedKeyPriority(1); };
             leftActions.Children.Add(downBtn);
@@ -1572,101 +1906,102 @@ namespace DeskDiveTray
             delBtn.Clicked += OnDeleteSelectedKeyClicked;
             Grid.SetColumn(delBtn, 2);
             actionRow.Children.Add(delBtn);
-
             poolBody.Children.Add(actionRow);
 
-            // Live probe banner
             _probeBannerText = new TextBlock
             {
                 Text = string.Empty,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
+                FontSize = 12.5,
                 FontWeight = FontWeights.Medium,
                 TextWrapping = TextWrapping.Wrap
             };
             _probeBanner = new Border
             {
-                CornerRadius = new CornerRadius(7),
+                CornerRadius = new CornerRadius(8),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(10, 6, 10, 6),
+                Padding = new Thickness(12, 7, 12, 7),
+                Margin = new Thickness(0, 4, 0, 0),
                 Visibility = Visibility.Collapsed,
                 Child = _probeBannerText
             };
             poolBody.Children.Add(_probeBanner);
-
             stack.Children.Add(poolCard);
 
-            // Card 3: Add Key panel (compact 2-row grid)
-            var addCard = CreateSectionCard("Добавить ключ в пул", 0);
+            // Section 3: Add Key (ONLY primary emerald CTA on Tab 1)
+            var addCard = CreateSectionCard("Добавить новый ключ", 0);
             var addBody = (StackPanel)addCard.Child;
 
-            var row1 = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            var row1 = new Grid { Margin = new Thickness(0) };
             row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(165.0) });
             row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10.0) });
-            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(175.0) });
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(155.0) });
             row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10.0) });
             row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10.0) });
+            row1.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             _addProviderCombo = CreateDarkComboBox();
             _addProviderCombo.Items.Add(new OptionItem(ProviderVault.ProviderGemini, "Gemini 3 Flash"));
             _addProviderCombo.Items.Add(new OptionItem(ProviderVault.ProviderOpenAi, "OpenAI"));
             _addProviderCombo.Items.Add(new OptionItem(ProviderVault.ProviderAnthropic, "Anthropic Claude"));
             _addProviderCombo.Items.Add(new OptionItem(ProviderVault.ProviderOpenRouter, "OpenRouter"));
-            _addProviderCombo.Items.Add(new OptionItem(ProviderVault.ProviderCustom, "Custom / Ollama"));
+            _addProviderCombo.Items.Add(new OptionItem(ProviderVault.ProviderCustom, "Свой сервер / Ollama"));
             _addProviderCombo.SelectedIndex = 0;
 
-            UIElement provField = WrapField("Провайдер", _addProviderCombo);
+            UIElement provField = WrapField("Сервис", _addProviderCombo);
             Grid.SetColumn(provField, 0);
             row1.Children.Add(provField);
 
-            _addLabelBox = CreateDarkTextBox("Например: Gemini 3 Flash");
-            UIElement labelField = WrapField("Метка", WrapTextBoxWithWatermark(_addLabelBox, "Например: Gemini 3 Flash"));
+            _addLabelBox = CreateDarkTextBox("Название ключа для списка");
+            UIElement labelField = WrapField("Название", WrapTextBoxWithWatermark(_addLabelBox, "Например: Основной"));
             Grid.SetColumn(labelField, 2);
             row1.Children.Add(labelField);
 
             _addKeyPasswordBox = CreateDarkPasswordBox();
-            UIElement keyField = WrapField(
-                "API-ключ (защищённое хранилище Windows)",
-                WrapPasswordBoxWithWatermark(_addKeyPasswordBox, "Вставьте секретный ключ API"));
+            UIElement keyField = WrapField("Секретный ключ (сейф Windows)", WrapPasswordBoxWithWatermark(_addKeyPasswordBox, "Вставьте ключ API"));
             Grid.SetColumn(keyField, 4);
             row1.Children.Add(keyField);
-            addBody.Children.Add(row1);
-
-            var row2 = new Grid();
-            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
-            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10.0) });
-            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(170.0) });
-            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10.0) });
-            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            _addBaseUrlBox = CreateDarkTextBox("https://api.deepseek.com/v1 или http://127.0.0.1:11434/v1");
-            UIElement urlField = WrapField(
-                "Свой адрес сервера (опционально)",
-                WrapTextBoxWithWatermark(_addBaseUrlBox, "https://api.deepseek.com/v1 или http://127.0.0.1:11434/v1"));
-            Grid.SetColumn(urlField, 0);
-            row2.Children.Add(urlField);
-
-            _addModelOverrideBox = CreateDarkTextBox("По умолчанию для Gemini: gemini-3-flash-preview");
-            UIElement modelField = WrapField(
-                "Модель (опц.)",
-                WrapTextBoxWithWatermark(_addModelOverrideBox, "Авто (gemini-3-flash-preview)"));
-            Grid.SetColumn(modelField, 2);
-            row2.Children.Add(modelField);
 
             var addBtn = new SettingsPillButton("Добавить ключ", true, false);
             addBtn.VerticalAlignment = VerticalAlignment.Bottom;
-            addBtn.Height = 31.0;
+            addBtn.Height = 34.0;
             addBtn.Clicked += OnAddKeyClicked;
-            Grid.SetColumn(addBtn, 4);
-            row2.Children.Add(addBtn);
+            Grid.SetColumn(addBtn, 6);
+            row1.Children.Add(addBtn);
+            addBody.Children.Add(row1);
+
+            var row2 = new Grid { Visibility = Visibility.Collapsed };
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10.0) });
+            row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(210.0) });
+
+            _addBaseUrlBox = CreateDarkTextBox("Адрес сервера, если используете свой или локальный");
+            UIElement urlField = WrapField("Адрес сервера (необязательно)", WrapTextBoxWithWatermark(_addBaseUrlBox, "https://api.example.com/v1"));
+            Grid.SetColumn(urlField, 0);
+            row2.Children.Add(urlField);
+
+            _addModelOverrideBox = CreateDarkTextBox("Конкретная модель, если нужна не по умолчанию");
+            UIElement modelField = WrapField("Модель (необязательно)", WrapTextBoxWithWatermark(_addModelOverrideBox, "Авто"));
+            Grid.SetColumn(modelField, 2);
+            row2.Children.Add(modelField);
             addBody.Children.Add(row2);
 
-            _addAllowLoopbackCheck = CreateDarkCheckBox("Разрешить локальный адрес (Ollama / LM Studio на 127.0.0.1)", false);
-            _addAllowLoopbackCheck.Margin = new Thickness(0, 8, 0, 0);
+            _addAllowLoopbackCheck = CreateDarkCheckBox("Разрешить локальный сервер на этом ПК (Ollama / LM Studio)", false);
+            _addAllowLoopbackCheck.Margin = new Thickness(0, 10, 0, 0);
+            _addAllowLoopbackCheck.Visibility = Visibility.Collapsed;
             addBody.Children.Add(_addAllowLoopbackCheck);
 
-            stack.Children.Add(addCard);
+            _addProviderCombo.SelectionChanged += delegate
+            {
+                var opt = _addProviderCombo.SelectedItem as OptionItem;
+                bool isCustom = opt != null && string.Equals(opt.Value, ProviderVault.ProviderCustom, StringComparison.OrdinalIgnoreCase);
+                row1.Margin = isCustom ? new Thickness(0, 0, 0, 10) : new Thickness(0);
+                row2.Visibility = isCustom ? Visibility.Visible : Visibility.Collapsed;
+                _addAllowLoopbackCheck.Visibility = isCustom ? Visibility.Visible : Visibility.Collapsed;
+            };
 
+            stack.Children.Add(addCard);
             scroll.Content = stack;
             return scroll;
         }
@@ -1677,35 +2012,32 @@ namespace DeskDiveTray
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                Padding = new Thickness(18, 14, 18, 14)
+                Padding = new Thickness(24, 16, 24, 16)
             };
 
             var stack = new StackPanel { Orientation = Orientation.Vertical };
 
-            var intro = new TextBlock
+            stack.Children.Add(new TextBlock
             {
-                Text = "Подключайте официальные подписки Claude Code и OpenAI Codex без ключей API. " +
-                       "Skydive запускает установленные программы напрямую и никогда не читает файлы токенов.",
+                Text = "Подключайте официальные подписки Claude Code и OpenAI Codex без ключей API. Skydive запускает установленные программы напрямую и не читает ваши файлы входа.",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 12.0,
-                LineHeight = 18.0,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                FontSize = 13.0,
+                LineHeight = 19.0,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(2, 0, 2, 12)
-            };
-            stack.Children.Add(intro);
+                Margin = new Thickness(0, 0, 0, 14)
+            });
 
-            // Card 1: Claude Code CLI
             var claudeCard = BuildCliCard(
                 "Claude Code CLI",
-                "Официальный клиент Anthropic для подписки Claude Pro / Max (тёплый постоянный поток)",
+                "Официальное приложение Anthropic для подписки Claude Pro и Max",
                 _workingSettings.EnableClaudeCliBridge,
                 delegate(bool val)
                 {
                     _workingSettings.EnableClaudeCliBridge = val;
                     RefreshActiveBrainBadge();
                 },
-                delegate { ProbeClaudeAsync(); },
+                delegate { ProbeClaudeAsync(false); },
                 delegate { OnResetCliCircuitBreakerClicked(CliBridgeProvider.BridgeClaude); },
                 delegate { LaunchCliLoginTerminal("claude", "auth login --claudeai"); },
                 out _claudeBadge,
@@ -1714,13 +2046,12 @@ namespace DeskDiveTray
                 out _probeClaudeBtn,
                 out _resetClaudeCbBtn);
 
-            // Model selector for Claude Code CLI subscription (isolated from Codex combo)
             var claudeBody = claudeCard.Child as StackPanel;
             if (claudeBody != null)
             {
                 var claudeModelCombo = CreateDarkComboBox();
-                claudeModelCombo.Items.Add(new OptionItem("claude-sonnet-5-6", "Claude Sonnet 5.6 (умный и быстрый, рекомендуется)"));
-                claudeModelCombo.Items.Add(new OptionItem("claude-haiku-5-5", "Claude Haiku 5.5 (экономия лимита Pro)"));
+                claudeModelCombo.Items.Add(new OptionItem("claude-sonnet-5-6", "Claude Sonnet 5.6 (сбалансированная, рекомендуется)"));
+                claudeModelCombo.Items.Add(new OptionItem("claude-haiku-5-5", "Claude Haiku 5.5 (быстрая и экономная)"));
                 claudeModelCombo.Items.Add(new OptionItem("claude-opus-5-5", "Claude Opus 5.5 (максимальная глубина)"));
                 SelectComboByValue(claudeModelCombo, _selectedClaudeModel);
                 claudeModelCombo.SelectionChanged += delegate
@@ -1733,30 +2064,26 @@ namespace DeskDiveTray
                         _lastEditedCliBridge = CliBridgeProvider.BridgeClaude;
                         SyncEffectivePreferredModelsToWorkingSettings();
                         RefreshActiveBrainBadge();
-                        string strat = (_workingSettings.ActiveProviderStrategy ?? string.Empty).Trim().ToLowerInvariant();
-                        if (strat == CliBridgeProvider.BridgeCodex)
-                        {
-                            SetFooterStatus("Модель Claude сохранена для режима Claude Code CLI (активная модель Codex не изменена).");
-                        }
                     }
                 };
-                UIElement modelWrap = WrapField("Модель Claude для подписки", claudeModelCombo);
-                var modelHolder = new Border { Margin = new Thickness(0, 12, 0, 0), Child = modelWrap };
-                claudeBody.Children.Add(modelHolder);
+                claudeBody.Children.Add(new Border
+                {
+                    Margin = new Thickness(0, 12, 0, 0),
+                    Child = WrapField("Модель Claude для подписки", claudeModelCombo)
+                });
             }
             stack.Children.Add(claudeCard);
 
-            // Card 2: OpenAI Codex CLI (GPT-6.3 Astra / GPT-6.2 Astra)
             var codexCard = BuildCliCard(
                 "OpenAI Codex CLI",
-                "Официальный клиент OpenAI (GPT-6.3 Astra / GPT-6.2 Astra) для подписки ChatGPT Plus / Pro (тёплый app-server)",
+                "Официальное приложение OpenAI для подписки ChatGPT Plus и Pro",
                 _workingSettings.EnableCodexCliBridge,
                 delegate(bool val)
                 {
                     _workingSettings.EnableCodexCliBridge = val;
                     RefreshActiveBrainBadge();
                 },
-                delegate { ProbeCodexAsync(); },
+                delegate { ProbeCodexAsync(false); },
                 delegate { OnResetCliCircuitBreakerClicked(CliBridgeProvider.BridgeCodex); },
                 delegate { LaunchCliLoginTerminal("codex", "login"); },
                 out _codexBadge,
@@ -1765,14 +2092,13 @@ namespace DeskDiveTray
                 out _probeCodexBtn,
                 out _resetCodexCbBtn);
 
-            // Model selector for OpenAI Codex CLI subscription (isolated from Claude combo)
             var codexBody = codexCard.Child as StackPanel;
             if (codexBody != null)
             {
                 var codexModelCombo = CreateDarkComboBox();
                 codexModelCombo.Items.Add(new OptionItem("auto", "Авто (GPT-6.3 Astra / GPT-6.2 Astra, рекомендуется)"));
-                codexModelCombo.Items.Add(new OptionItem("gpt-6.3-astra", "GPT-6.3 Astra (глубокое зрение и сложные задачи)"));
-                codexModelCombo.Items.Add(new OptionItem("gpt-6.2-astra", "GPT-6.2 Astra (быстрые голосовые команды)"));
+                codexModelCombo.Items.Add(new OptionItem("gpt-6.3-astra", "GPT-6.3 Astra (сложные задачи и экран)"));
+                codexModelCombo.Items.Add(new OptionItem("gpt-6.2-astra", "GPT-6.2 Astra (быстрые команды)"));
                 SelectComboByValue(codexModelCombo, _selectedCodexModel);
                 codexModelCombo.SelectionChanged += delegate
                 {
@@ -1784,16 +2110,13 @@ namespace DeskDiveTray
                         _lastEditedCliBridge = CliBridgeProvider.BridgeCodex;
                         SyncEffectivePreferredModelsToWorkingSettings();
                         RefreshActiveBrainBadge();
-                        string strat = (_workingSettings.ActiveProviderStrategy ?? string.Empty).Trim().ToLowerInvariant();
-                        if (strat == CliBridgeProvider.BridgeClaude)
-                        {
-                            SetFooterStatus("Модель OpenAI Codex сохранена для режима Codex CLI (активная модель Claude не изменена).");
-                        }
                     }
                 };
-                UIElement codexModelWrap = WrapField("Модель OpenAI Codex для подписки", codexModelCombo);
-                var codexModelHolder = new Border { Margin = new Thickness(0, 12, 0, 0), Child = codexModelWrap };
-                codexBody.Children.Add(codexModelHolder);
+                codexBody.Children.Add(new Border
+                {
+                    Margin = new Thickness(0, 12, 0, 0),
+                    Child = WrapField("Модель Codex для подписки", codexModelCombo)
+                });
             }
             stack.Children.Add(codexCard);
 
@@ -1817,17 +2140,17 @@ namespace DeskDiveTray
         {
             var card = new Border
             {
-                CornerRadius = new CornerRadius(10),
-                Background = StudioTokens.Brush(StudioTokens.ElevatedBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
+                CornerRadius = new CornerRadius(12),
+                Background = StudioTokens.Brush(StudioTokens.AppSurfaceBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderHairline),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(16, 14, 16, 14),
-                Margin = new Thickness(0, 0, 0, 12)
+                Padding = new Thickness(18, 16, 18, 16),
+                Margin = new Thickness(0, 0, 0, 14)
             };
 
             var body = new StackPanel { Orientation = Orientation.Vertical };
 
-            var headerGrid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            var headerGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
             headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
             headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
@@ -1836,17 +2159,17 @@ namespace DeskDiveTray
             {
                 Text = title,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 14.0,
+                FontSize = 15.0,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary)
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary)
             });
             titleStack.Children.Add(new TextBlock
             {
                 Text = subtitle,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
-                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
-                Margin = new Thickness(0, 2, 0, 0)
+                FontSize = 12.5,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted),
+                Margin = new Thickness(0, 3, 0, 0)
             });
             Grid.SetColumn(titleStack, 0);
             headerGrid.Children.Add(titleStack);
@@ -1855,17 +2178,17 @@ namespace DeskDiveTray
             {
                 Text = "Проверка…",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.0,
+                FontSize = 12.0,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary)
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary)
             };
             statusBadge = new Border
             {
-                CornerRadius = new CornerRadius(10),
-                Background = StudioTokens.Brush(StudioTokens.BadgeBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BadgeBorder),
+                CornerRadius = new CornerRadius(12),
+                Background = StudioTokens.Brush(StudioTokens.AppSurfaceSubtle),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderHairline),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(10, 4, 10, 4),
+                Padding = new Thickness(10, 3, 10, 3),
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = statusBadgeText
             };
@@ -1875,16 +2198,16 @@ namespace DeskDiveTray
 
             metaText = new TextBlock
             {
-                Text = "Нажмите «Проверить», чтобы обнаружить установленный CLI и состояние входа.",
+                Text = "Нажмите «Проверить», чтобы убедиться, что приложение установлено и вход выполнен.",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                FontSize = 12.5,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 10)
+                Margin = new Thickness(0, 0, 0, 12)
             };
             body.Children.Add(metaText);
 
-            CheckBox enableCheck = CreateDarkCheckBox("Использовать этот CLI в маршрутизации Skydive", initialEnabled);
+            CheckBox enableCheck = CreateDarkCheckBox("Использовать эту подписку при работе Skydive", initialEnabled);
             enableCheck.Margin = new Thickness(0, 0, 0, 12);
             enableCheck.Checked += delegate { onToggleChanged(true); };
             enableCheck.Unchecked += delegate { onToggleChanged(false); };
@@ -1896,14 +2219,14 @@ namespace DeskDiveTray
             probeBtn.Clicked += onProbeClicked;
             btnRow.Children.Add(probeBtn);
 
-            resetBreakerBtn = new SettingsPillButton("Сбросить блокировку", false, true);
+            resetBreakerBtn = new SettingsPillButton("Сбросить паузу", false, true);
             resetBreakerBtn.Margin = new Thickness(0, 0, 8, 0);
             resetBreakerBtn.Visibility = Visibility.Collapsed;
-            resetBreakerBtn.ToolTip = "Сбросить временную блокировку (circuit breaker) и выполнить повторную проверку";
+            resetBreakerBtn.ToolTip = "Снять защитную паузу после сбоя и повторить проверку";
             resetBreakerBtn.Clicked += onResetBreakerClicked;
             btnRow.Children.Add(resetBreakerBtn);
 
-            var loginBtn = new SettingsPillButton("Войти в терминале", true, false);
+            var loginBtn = new SettingsPillButton("Войти в терминале", false, false);
             loginBtn.Clicked += onLoginClicked;
             btnRow.Children.Add(loginBtn);
             body.Children.Add(btnRow);
@@ -1918,17 +2241,17 @@ namespace DeskDiveTray
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                Padding = new Thickness(18, 14, 18, 14)
+                Padding = new Thickness(24, 16, 24, 16)
             };
 
             var stack = new StackPanel { Orientation = Orientation.Vertical };
 
-            // Card 1: Listening mode & Dialog timeout
-            var voiceCard = CreateSectionCard("Режим прослушивания и диалог", 12);
+            // Section 1: Microphone & Dialog
+            var voiceCard = CreateSectionCard("Микрофон и диалог", 14);
             var voiceBody = (StackPanel)voiceCard.Child;
 
             _listeningModeCombo = CreateDarkComboBox();
-            _listeningModeCombo.Width = 280.0;
+            _listeningModeCombo.Width = 300.0;
             _listeningModeCombo.HorizontalAlignment = HorizontalAlignment.Left;
             _listeningModeCombo.Items.Add(new OptionItem(UserSettings.ModeSmartHandsFree, "Свободные руки"));
             _listeningModeCombo.Items.Add(new OptionItem(UserSettings.ModeWakeWord, "По слову «Скайдайв»"));
@@ -1939,38 +2262,37 @@ namespace DeskDiveTray
                 var opt = _listeningModeCombo.SelectedItem as OptionItem;
                 if (opt != null) _workingSettings.ListeningMode = opt.Value;
             };
-            voiceBody.Children.Add(WrapField("Режим микрофона", _listeningModeCombo));
+            voiceBody.Children.Add(WrapField("Режим прослушивания", _listeningModeCombo));
 
-            // Dialog timeout slider (10..60s)
-            var timeoutHeader = new Grid { Margin = new Thickness(0, 14, 0, 6) };
+            var timeoutHeader = new Grid { Margin = new Thickness(0, 16, 0, 8) };
             timeoutHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
             timeoutHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             timeoutHeader.Children.Add(new TextBlock
             {
-                Text = "Окно продолжения диалога без повторного «Скайдайв» (10–60 сек)",
+                Text = "Пауза ожидания продолжения диалога без повтора «Скайдайв»",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 12.0,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                FontSize = 13.0,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
                 VerticalAlignment = VerticalAlignment.Center
             });
 
             _dialogTimeoutValueText = new TextBlock
             {
-                Text = _workingSettings.DialogTimeoutSec.ToString(CultureInfo.InvariantCulture) + " с",
+                Text = _workingSettings.DialogTimeoutSec.ToString(CultureInfo.InvariantCulture) + " сек",
                 FontFamily = StudioTokens.MonoFont,
-                FontSize = 12.0,
+                FontSize = 12.5,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright),
+                Foreground = StudioTokens.Brush(StudioTokens.RolePrimaryInk),
                 VerticalAlignment = VerticalAlignment.Center
             };
             var timeoutPill = new Border
             {
-                CornerRadius = new CornerRadius(6),
-                Background = StudioTokens.Brush(StudioTokens.EmeraldSurface),
+                CornerRadius = new CornerRadius(7),
+                Background = StudioTokens.Brush(StudioTokens.RolePrimarySurface),
                 BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(8, 2, 8, 2),
+                Padding = new Thickness(9, 3, 9, 3),
                 Child = _dialogTimeoutValueText
             };
             Grid.SetColumn(timeoutPill, 1);
@@ -1994,43 +2316,42 @@ namespace DeskDiveTray
                 _workingSettings.DialogTimeoutSec = sec;
                 if (_dialogTimeoutValueText != null)
                 {
-                    _dialogTimeoutValueText.Text = sec.ToString(CultureInfo.InvariantCulture) + " с";
+                    _dialogTimeoutValueText.Text = sec.ToString(CultureInfo.InvariantCulture) + " сек";
                 }
             };
             voiceBody.Children.Add(_dialogTimeoutSlider);
-
             stack.Children.Add(voiceCard);
 
-            // Card 2: Screen Overlay & Live Streaming toggles
-            var screenCard = CreateSectionCard("Экранный оверлей и потоковый движок", 12);
+            // Section 2: Screen & Speech Options
+            var screenCard = CreateSectionCard("Экранные подсказки и скорость речи", 14);
             var screenBody = (StackPanel)screenCard.Child;
 
             CheckBox enableOverlayCheck = CreateDarkCheckBox(
-                "Прозрачный экранный оверлей (подсветка целей, кружки и подсказки поверх окон)",
+                "Показывать экранные подсказки и подсветку кнопок поверх окон",
                 _workingSettings.EnableScreenOverlay);
-            enableOverlayCheck.Margin = new Thickness(0, 2, 0, 10);
+            enableOverlayCheck.Margin = new Thickness(0, 2, 0, 12);
             enableOverlayCheck.Checked += delegate { _workingSettings.EnableScreenOverlay = true; };
             enableOverlayCheck.Unchecked += delegate { _workingSettings.EnableScreenOverlay = false; };
             screenBody.Children.Add(enableOverlayCheck);
 
             CheckBox enableLiveStreamingCheck = CreateDarkCheckBox(
-                "Потоковое распознавание речи в реальном времени (минимальная задержка)",
+                "Ускоренное распознавание речи в реальном времени",
                 _workingSettings.EnableLiveStreaming);
-            enableLiveStreamingCheck.Margin = new Thickness(0, 0, 0, 10);
+            enableLiveStreamingCheck.Margin = new Thickness(0, 0, 0, 12);
             enableLiveStreamingCheck.Checked += delegate { _workingSettings.EnableLiveStreaming = true; };
             enableLiveStreamingCheck.Unchecked += delegate { _workingSettings.EnableLiveStreaming = false; };
             screenBody.Children.Add(enableLiveStreamingCheck);
 
             CheckBox enableLiveBrainWsCheck = CreateDarkCheckBox(
-                "Экспериментальный Live WebSocket с мозгом (по умолчанию выкл. — REST Gemini 3 Flash быстрее и точнее)",
+                "Экспериментальный голосовой канал напрямую с моделью (обычно быстрее оставить выключенным)",
                 _workingSettings.EnableLiveBrainWs);
-            enableLiveBrainWsCheck.Margin = new Thickness(0, 0, 0, 10);
+            enableLiveBrainWsCheck.Margin = new Thickness(0, 0, 0, 12);
             enableLiveBrainWsCheck.Checked += delegate { _workingSettings.EnableLiveBrainWs = true; };
             enableLiveBrainWsCheck.Unchecked += delegate { _workingSettings.EnableLiveBrainWs = false; };
             screenBody.Children.Add(enableLiveBrainWsCheck);
 
             CheckBox excludeFromCaptureCheck = CreateDarkCheckBox(
-                "Скрывать панель Skydive и окно настроек от захвата экрана и скриншотов",
+                "Скрывать панель Skydive и окно настроек на скриншотах и записи экрана",
                 _workingSettings.ExcludeFromCapture);
             excludeFromCaptureCheck.Checked += delegate
             {
@@ -2043,39 +2364,32 @@ namespace DeskDiveTray
                 ApplyDisplayAffinity(false);
             };
             screenBody.Children.Add(excludeFromCaptureCheck);
-
             stack.Children.Add(screenCard);
 
-            // Card 3: Independent Windows Auto-Start
-            var startupCard = CreateSectionCard("Система и независимый автозапуск", 0);
+            // Section 3: Windows Auto-Start (populated asynchronously, zero blocking on UI thread)
+            var startupCard = CreateSectionCard("Запуск вместе с Windows", 0);
             var startupBody = (StackPanel)startupCard.Child;
 
-            bool initialAutoStart = false;
-            if (!_isQaSnapshotMode)
-            {
-                try { initialAutoStart = ProcessDetacher.IsWindowsAutoStartEnabled(); } catch { initialAutoStart = false; }
-            }
-
             _windowsAutoStartCheck = CreateDarkCheckBox(
-                "Автозапуск с Windows (независимо от AntiGravity/IDE)",
-                initialAutoStart);
-            _windowsAutoStartCheck.Margin = new Thickness(0, 2, 0, 6);
+                "Запускать Skydive автоматически при входе в Windows",
+                _cachedAutoStartEnabled);
+            _windowsAutoStartCheck.Margin = new Thickness(0, 2, 0, 8);
             _windowsAutoStartCheck.Checked += delegate { OnWindowsAutoStartToggled(true); };
             _windowsAutoStartCheck.Unchecked += delegate { OnWindowsAutoStartToggled(false); };
             startupBody.Children.Add(_windowsAutoStartCheck);
 
             startupBody.Children.Add(new TextBlock
             {
-                Text = "Запускает Skydive отдельно от IDE и терминала при входе в Windows (HKCU\\...\\Run с флагом --detached).",
+                Text = "Skydive запускается самостоятельно и продолжает работать в фоне, даже если вы закроете редактор или терминал.",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.0,
-                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                FontSize = 12.5,
+                LineHeight = 18.0,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted),
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(24, 0, 0, 0)
             });
 
             stack.Children.Add(startupCard);
-
             scroll.Content = stack;
             return scroll;
         }
@@ -2086,251 +2400,289 @@ namespace DeskDiveTray
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                Padding = new Thickness(16, 8, 16, 8)
+                Padding = new Thickness(20, 8, 20, 8)
             };
 
             var stack = new StackPanel { Orientation = Orientation.Vertical };
 
-            // Card 1: Обучение из текста / голосом
-            var teachCard = new Border
-            {
-                CornerRadius = new CornerRadius(10),
-                Background = StudioTokens.Brush(StudioTokens.ElevatedBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(12, 8, 12, 8),
-                Margin = new Thickness(0, 0, 0, 7)
-            };
-            var teachBody = new StackPanel { Orientation = Orientation.Vertical };
+            // Section 1: Hero Natural Dictation-to-Vault Studio
+            var teachCard = CreateSectionCard(string.Empty, 6);
+            teachCard.Padding = new Thickness(14, 8, 14, 8);
+            var teachBody = (StackPanel)teachCard.Child;
 
             var teachHeader = new Grid { Margin = new Thickness(0, 0, 0, 3) };
             teachHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
             teachHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            teachHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var teachTitle = new TextBlock
             {
-                Text = "Обучение из текста / голосом",
+                Text = "Расскажите о своём ПК и аккаунтах",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 12.5,
+                FontSize = 15.0,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
                 VerticalAlignment = VerticalAlignment.Center
             };
             Grid.SetColumn(teachTitle, 0);
             teachHeader.Children.Add(teachTitle);
 
-            CheckBox enableKbCheck = CreateDarkCheckBox("База знаний активна", _workingSettings.EnablePersonalKnowledgeBase);
-            enableKbCheck.FontSize = 11.0;
+            _kbAsrModeText = new TextBlock
+            {
+                Text = "Локально на ПК",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 12.0,
+                FontWeight = FontWeights.Medium,
+                Foreground = StudioTokens.Brush(StudioTokens.RolePrimaryInk)
+            };
+            _kbAsrModePill = new Border
+            {
+                CornerRadius = new CornerRadius(11),
+                Background = StudioTokens.Brush(StudioTokens.RolePrimarySurface),
+                BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 3, 10, 3),
+                Margin = new Thickness(0, 0, 12, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = _kbAsrModeText
+            };
+            Grid.SetColumn(_kbAsrModePill, 1);
+            teachHeader.Children.Add(_kbAsrModePill);
+
+            CheckBox enableKbCheck = CreateDarkCheckBox("База активна", _workingSettings.EnablePersonalKnowledgeBase);
             enableKbCheck.Checked += delegate { _workingSettings.EnablePersonalKnowledgeBase = true; };
             enableKbCheck.Unchecked += delegate { _workingSettings.EnablePersonalKnowledgeBase = false; };
-            Grid.SetColumn(enableKbCheck, 1);
+            Grid.SetColumn(enableKbCheck, 2);
             teachHeader.Children.Add(enableKbCheck);
             teachBody.Children.Add(teachHeader);
 
-            teachBody.Children.Add(new TextBlock
+            _kbDictationSubtitleText = new TextBlock
             {
-                Text = "Опишите себя, клоны приложений, плагины, редакторы и инструменты, контакты и аккаунты — ИИ соберёт структурированную базу. Пароли вводите текстом или в блок ниже — не диктуйте их вслух.",
+                Text = "Надиктуйте простым языком про ваши программы и аккаунты с телефонами\u00A0— пароли сразу перехватываются и шифруются в локальный сейф Windows.",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.0,
-                LineHeight = 14.5,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                FontSize = 12.5,
+                LineHeight = 17.0,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 5)
-            });
+                Margin = new Thickness(0, 0, 0, 4)
+            };
+            teachBody.Children.Add(_kbDictationSubtitleText);
 
             _kbPromptBox = CreateDarkMultilineTextBox(
-                92.0,
-                "Опишите приложения, клоны, плагины, контакты, предпочтения и аккаунты");
+                56.0,
+                "Опишите голосом или текстом свои аккаунты, роли (основной / резерв), телефоны и рабочие программы");
             UIElement promptWrapped = WrapMultilineTextBoxWithWatermark(
                 _kbPromptBox,
-                "Например: «Мой браузер — Opera GX, рабочий клон Telegram — WorkTG. Плагин Synapse открывается через /swarm. Контакт Иван в WorkTG @ivan_dev.» Пароли вводите текстом или в блок ниже — не диктуйте их вслух.");
+                "Например: «Основная почта alex.main@example.com, два Telegram на +7 999 123-45-67, старую почту держи в резерве и по умолчанию не используй…»");
             teachBody.Children.Add(promptWrapped);
 
-            var kbBtnRow = new Grid { Margin = new Thickness(0, 6, 0, 0) };
+            var kbBtnRow = new Grid { Margin = new Thickness(0, 5, 0, 0) };
             kbBtnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             kbBtnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
             kbBtnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var kbLeftBtns = new StackPanel { Orientation = Orientation.Horizontal };
-            _kbCompileBtn = new SettingsPillButton("Собрать базу ИИ", true, false);
-            _kbCompileBtn.Padding = new Thickness(10, 5, 10, 5);
-            _kbCompileBtn.Margin = new Thickness(0, 0, 5, 0);
-            _kbCompileBtn.Clicked += OnKbCompileClicked;
-            kbLeftBtns.Children.Add(_kbCompileBtn);
 
-            _kbDictateBtn = new SettingsPillButton("Надиктовать", false, false);
-            _kbDictateBtn.Padding = new Thickness(10, 5, 10, 5);
-            _kbDictateBtn.Margin = new Thickness(0, 0, 5, 0);
-            _kbDictateBtn.ToolTip = "Непрерывная диктовка до нажатия «Стоп запись» (сначала локальный ASR; не диктуйте пароли вслух)";
+            // STRICTLY ONE filled emerald primary CTA on Tab 4
+            _kbDictateBtn = new SettingsPillButton("Надиктовать всё", true, false);
+            _kbDictateBtn.Margin = new Thickness(0, 0, 8, 0);
+            _kbDictateBtn.ToolTip = "Свободная запись голоса до нажатия «Остановить запись»";
             _kbDictateBtn.Clicked += OnKbDictateClicked;
             kbLeftBtns.Children.Add(_kbDictateBtn);
 
+            _kbCompileBtn = new SettingsPillButton("Разобрать и сохранить", false, false);
+            _kbCompileBtn.Margin = new Thickness(0, 0, 8, 0);
+            _kbCompileBtn.Clicked += OnKbCompileClicked;
+            kbLeftBtns.Children.Add(_kbCompileBtn);
+
             _kbScanPcBtn = new SettingsPillButton("Сканировать ПК", false, false);
-            _kbScanPcBtn.Padding = new Thickness(10, 5, 10, 5);
-            _kbScanPcBtn.Margin = new Thickness(0, 0, 5, 0);
             _kbScanPcBtn.Clicked += OnKbScanPcClicked;
             kbLeftBtns.Children.Add(_kbScanPcBtn);
-
-            _kbImportBtn = new SettingsPillButton("Импорт", false, false);
-            _kbImportBtn.Padding = new Thickness(10, 5, 10, 5);
-            _kbImportBtn.Margin = new Thickness(0, 0, 5, 0);
-            _kbImportBtn.ToolTip = "Импортировать базу знаний из JSON-файла с объединением записей";
-            _kbImportBtn.Clicked += OnKbImportSafeClicked;
-            kbLeftBtns.Children.Add(_kbImportBtn);
-
-            _kbExportBtn = new SettingsPillButton("Экспорт без паролей", false, false);
-            _kbExportBtn.Padding = new Thickness(10, 5, 10, 5);
-            _kbExportBtn.Clicked += OnKbExportSafeClicked;
-            kbLeftBtns.Children.Add(_kbExportBtn);
 
             Grid.SetColumn(kbLeftBtns, 0);
             kbBtnRow.Children.Add(kbLeftBtns);
 
+            var kbRightBtns = new StackPanel { Orientation = Orientation.Horizontal };
+            _kbImportBtn = new SettingsPillButton("Импорт", false, false);
+            _kbImportBtn.Margin = new Thickness(0, 0, 6, 0);
+            _kbImportBtn.ToolTip = "Загрузить сохранённую копию базы из файла";
+            _kbImportBtn.Clicked += OnKbImportSafeClicked;
+            kbRightBtns.Children.Add(_kbImportBtn);
+
+            _kbExportBtn = new SettingsPillButton("Экспорт", false, false);
+            _kbExportBtn.Margin = new Thickness(0, 0, 6, 0);
+            _kbExportBtn.ToolTip = "Сохранить копию базы без паролей в файл";
+            _kbExportBtn.Clicked += OnKbExportSafeClicked;
+            kbRightBtns.Children.Add(_kbExportBtn);
+
             _kbWipeBtn = new SettingsPillButton("Очистить", false, true);
-            _kbWipeBtn.Padding = new Thickness(10, 5, 10, 5);
-            _kbWipeBtn.ToolTip = "Двойное нажатие удалит всю персональную базу и сохранённые пароли";
+            _kbWipeBtn.ToolTip = "Двойное нажатие удалит всю базу и сохранённые пароли";
             _kbWipeBtn.Clicked += OnKbWipeAllClicked;
-            Grid.SetColumn(_kbWipeBtn, 2);
-            kbBtnRow.Children.Add(_kbWipeBtn);
+            kbRightBtns.Children.Add(_kbWipeBtn);
+
+            Grid.SetColumn(kbRightBtns, 2);
+            kbBtnRow.Children.Add(kbRightBtns);
             teachBody.Children.Add(kbBtnRow);
 
             _kbStatusBannerText = new TextBlock
             {
                 Text = string.Empty,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.0,
+                FontSize = 12.5,
                 FontWeight = FontWeights.Medium,
                 TextWrapping = TextWrapping.Wrap
             };
             _kbStatusBanner = new Border
             {
-                CornerRadius = new CornerRadius(7),
+                CornerRadius = new CornerRadius(8),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(10, 4, 10, 4),
-                Margin = new Thickness(0, 5, 0, 0),
+                Margin = new Thickness(0, 6, 0, 0),
                 Visibility = Visibility.Collapsed,
                 Child = _kbStatusBannerText
             };
             teachBody.Children.Add(_kbStatusBanner);
-
-            teachCard.Child = teachBody;
             stack.Children.Add(teachCard);
 
-            // Card 2: Быстрое добавление аккаунта (локальный сейф Windows)
-            var accCard = new Border
-            {
-                CornerRadius = new CornerRadius(10),
-                Background = StudioTokens.Brush(StudioTokens.ElevatedBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(12, 8, 12, 8),
-                Margin = new Thickness(0, 0, 0, 7)
-            };
-            var accBody = new StackPanel { Orientation = Orientation.Vertical };
+            // Section 2: Quick Account Add with Role & Phone
+            var accCard = CreateSectionCard(string.Empty, 6);
+            accCard.Padding = new Thickness(14, 7, 14, 7);
+            var accBody = (StackPanel)accCard.Child;
 
-            var accHeader = new Grid { Margin = new Thickness(0, 0, 0, 5) };
+            var accHeader = new Grid { Margin = new Thickness(0, 0, 0, 4) };
             accHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
             accHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             accHeader.Children.Add(new TextBlock
             {
-                Text = "Добавить аккаунт (локальный сейф)",
+                Text = "Быстрое добавление аккаунта",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 12.5,
+                FontSize = 14.5,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
                 VerticalAlignment = VerticalAlignment.Center
             });
 
+            var vaultBadgeRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            vaultBadgeRow.Children.Add(new System.Windows.Shapes.Path
+            {
+                Data = StudioTokens.LockVaultGeometry,
+                Stroke = StudioTokens.Brush(StudioTokens.RolePrimaryInk),
+                StrokeThickness = 1.4,
+                Width = 12.0,
+                Height = 12.0,
+                Margin = new Thickness(0, 0, 6, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            vaultBadgeRow.Children.Add(new TextBlock
+            {
+                Text = "Сейф Windows",
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 12.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(StudioTokens.RolePrimaryInk)
+            });
             var vaultChip = new Border
             {
-                CornerRadius = new CornerRadius(5),
-                Background = StudioTokens.Brush(StudioTokens.EmeraldSurface),
+                CornerRadius = new CornerRadius(11),
+                Background = StudioTokens.Brush(StudioTokens.RolePrimarySurface),
                 BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(7, 2, 7, 2),
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = new TextBlock
-                {
-                    Text = "Локальный сейф Windows",
-                    FontFamily = StudioTokens.UiFont,
-                    FontSize = 10.0,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright)
-                }
+                Padding = new Thickness(10, 3, 10, 3),
+                Child = vaultBadgeRow
             };
             Grid.SetColumn(vaultChip, 1);
             accHeader.Children.Add(vaultChip);
             accBody.Children.Add(accHeader);
 
-            var accRow = new Grid();
-            accRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(116.0) });
-            accRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8.0) });
-            accRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(132.0) });
-            accRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8.0) });
-            accRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150.0) });
-            accRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8.0) });
-            accRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
-            accRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8.0) });
-            accRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var accRow1 = new Grid { Margin = new Thickness(0, 0, 0, 4) };
+            accRow1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(200.0) });
+            accRow1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8.0) });
+            accRow1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            accRow1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8.0) });
+            accRow1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
 
-            _kbAccAliasBox = CreateDarkTextBox("Название аккаунта, например: Рабочая почта");
-            UIElement aliasField = WrapField("Название", WrapTextBoxWithWatermark(_kbAccAliasBox, "Рабочая почта"));
-            Grid.SetColumn(aliasField, 0);
-            accRow.Children.Add(aliasField);
+            _kbAccRoleCombo = CreateDarkComboBox();
+            _kbAccRoleCombo.Height = 30.0;
+            _kbAccRoleCombo.Items.Add(new OptionItem(KbAccountEntry.RolePrimary, "Основной"));
+            _kbAccRoleCombo.Items.Add(new OptionItem(KbAccountEntry.RoleWork, "Рабочий"));
+            _kbAccRoleCombo.Items.Add(new OptionItem(KbAccountEntry.RoleTelegram, "Telegram"));
+            _kbAccRoleCombo.Items.Add(new OptionItem(KbAccountEntry.RoleSecondary, "Обычный"));
+            _kbAccRoleCombo.Items.Add(new OptionItem(KbAccountEntry.RoleBackupDoNotUse, "Резерв\u00A0— не использовать"));
+            _kbAccRoleCombo.SelectedIndex = 0;
+            UIElement roleField = WrapField("Роль", _kbAccRoleCombo);
+            Grid.SetColumn(roleField, 0);
+            accRow1.Children.Add(roleField);
 
-            _kbAccServicesBox = CreateDarkTextBox("Сервисы через запятую: mail, github, telegram");
-            UIElement servicesField = WrapField("Сервисы", WrapTextBoxWithWatermark(_kbAccServicesBox, "mail, github"));
-            Grid.SetColumn(servicesField, 2);
-            accRow.Children.Add(servicesField);
+            _kbAccAliasBox = CreateDarkTextBox("Понятное название аккаунта");
+            _kbAccAliasBox.Height = 30.0;
+            UIElement aliasField = WrapField("Название", WrapTextBoxWithWatermark(_kbAccAliasBox, "Например: Основной Google"));
+            Grid.SetColumn(aliasField, 2);
+            accRow1.Children.Add(aliasField);
 
-            _kbAccLoginBox = CreateDarkTextBox("Логин или email");
+            _kbAccServicesBox = CreateDarkTextBox("Сайты или приложения через запятую");
+            _kbAccServicesBox.Height = 30.0;
+            UIElement servicesField = WrapField("Сервисы", WrapTextBoxWithWatermark(_kbAccServicesBox, "gmail, telegram, github"));
+            Grid.SetColumn(servicesField, 4);
+            accRow1.Children.Add(servicesField);
+            accBody.Children.Add(accRow1);
+
+            var accRow2 = new Grid();
+            accRow2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(168.0) });
+            accRow2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8.0) });
+            accRow2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            accRow2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8.0) });
+            accRow2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            accRow2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8.0) });
+            accRow2.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _kbAccPhoneBox = CreateDarkTextBox("Номер телефона, если привязан к аккаунту");
+            _kbAccPhoneBox.Height = 30.0;
+            UIElement phoneField = WrapField("Телефон", WrapTextBoxWithWatermark(_kbAccPhoneBox, "+7 999 123-45-67"));
+            Grid.SetColumn(phoneField, 0);
+            accRow2.Children.Add(phoneField);
+
+            _kbAccLoginBox = CreateDarkTextBox("Почта, логин или @username");
+            _kbAccLoginBox.Height = 30.0;
             UIElement loginField = WrapField("Логин / Email", WrapTextBoxWithWatermark(_kbAccLoginBox, "user@example.com"));
-            Grid.SetColumn(loginField, 4);
-            accRow.Children.Add(loginField);
+            Grid.SetColumn(loginField, 2);
+            accRow2.Children.Add(loginField);
 
             _kbAccPasswordBox = CreateDarkPasswordBox();
-            _kbAccPasswordBox.ToolTip = "Пароль шифруется локально сейфом Windows и никогда не отправляется в ИИ";
+            _kbAccPasswordBox.Height = 30.0;
+            _kbAccPasswordBox.ToolTip = "Шифруется локально в сейфе Windows и никогда не отправляется в сеть";
             UIElement passField = WrapField("Пароль (сейф)", WrapPasswordBoxWithWatermark(_kbAccPasswordBox, "••••••"));
-            Grid.SetColumn(passField, 6);
-            accRow.Children.Add(passField);
+            Grid.SetColumn(passField, 4);
+            accRow2.Children.Add(passField);
 
-            _kbSaveAccountBtn = new SettingsPillButton("Сохранить в сейф", true, false);
+            _kbSaveAccountBtn = new SettingsPillButton("Добавить", false, false);
             _kbSaveAccountBtn.VerticalAlignment = VerticalAlignment.Bottom;
-            _kbSaveAccountBtn.Height = 31.0;
+            _kbSaveAccountBtn.MinHeight = 30.0;
+            _kbSaveAccountBtn.Height = 30.0;
             _kbSaveAccountBtn.Clicked += OnKbSaveAccountClicked;
-            Grid.SetColumn(_kbSaveAccountBtn, 8);
-            accRow.Children.Add(_kbSaveAccountBtn);
-
-            accBody.Children.Add(accRow);
-            accCard.Child = accBody;
+            Grid.SetColumn(_kbSaveAccountBtn, 6);
+            accRow2.Children.Add(_kbSaveAccountBtn);
+            accBody.Children.Add(accRow2);
             stack.Children.Add(accCard);
 
-            // Card 3: Сохранённые знания
-            var listCard = new Border
-            {
-                CornerRadius = new CornerRadius(10),
-                Background = StudioTokens.Brush(StudioTokens.ElevatedBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(12, 8, 12, 8),
-                Margin = new Thickness(0, 0, 0, 0)
-            };
-            var listBody = new StackPanel { Orientation = Orientation.Vertical };
+            // Section 3: Scannable Single-Line Account & Knowledge List (Virtualized Recycling + 120ms Debounced Search)
+            var listCard = CreateSectionCard(string.Empty, 6);
+            listCard.Padding = new Thickness(14, 7, 14, 7);
+            var listBody = (StackPanel)listCard.Child;
 
-            var listHeader = new Grid { Margin = new Thickness(0, 0, 0, 5) };
+            var listHeader = new Grid { Margin = new Thickness(0, 0, 0, 4) };
             listHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             listHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
-            listHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(224.0) });
+            listHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(240.0) });
 
             var listTitleStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             listTitleStack.Children.Add(new TextBlock
             {
-                Text = "Сохранённые знания",
+                Text = "Сохранённые аккаунты и знания",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 12.5,
+                FontSize = 14.5,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
                 VerticalAlignment = VerticalAlignment.Center
             });
 
@@ -2338,18 +2690,18 @@ namespace DeskDiveTray
             {
                 Text = "Пусто",
                 FontFamily = StudioTokens.MonoFont,
-                FontSize = 10.5,
+                FontSize = 12.0,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary)
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary)
             };
             var countPill = new Border
             {
-                CornerRadius = new CornerRadius(5),
-                Background = StudioTokens.Brush(StudioTokens.BadgeBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BadgeBorder),
+                CornerRadius = new CornerRadius(11),
+                Background = StudioTokens.Brush(StudioTokens.AppSurfaceSubtle),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderHairline),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(7, 1, 7, 1),
-                Margin = new Thickness(8, 0, 0, 0),
+                Padding = new Thickness(10, 3, 10, 3),
+                Margin = new Thickness(10, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = _kbCountBadgeText
             };
@@ -2357,17 +2709,15 @@ namespace DeskDiveTray
             Grid.SetColumn(listTitleStack, 0);
             listHeader.Children.Add(listTitleStack);
 
-            _kbSearchBox = CreateDarkTextBox("Поиск по названию, логину, пути или тегам");
-            _kbSearchBox.Height = 26.0;
-            _kbSearchBox.FontSize = 11.5;
-            _kbSearchBox.TextChanged += delegate { RenderKbListItems(); };
+            _kbSearchBox = CreateDarkTextBox("Поиск по названию, логину, телефону или приложению");
+            _kbSearchBox.Height = 30.0;
+            _kbSearchBox.TextChanged += OnKbSearchTextChanged;
             UIElement searchWrapped = WrapTextBoxWithWatermark(_kbSearchBox, "Поиск по базе…");
             Grid.SetColumn(searchWrapped, 2);
             listHeader.Children.Add(searchWrapped);
             listBody.Children.Add(listHeader);
 
-            // Category filter pills + Delete Selected toolbar
-            var filterToolbar = new Grid { Margin = new Thickness(0, 0, 0, 5) };
+            var filterToolbar = new Grid { Margin = new Thickness(0, 0, 0, 4) };
             filterToolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
             filterToolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
@@ -2376,10 +2726,10 @@ namespace DeskDiveTray
             string[,] filterSpecs = new string[,]
             {
                 { "all", "Все" },
+                { "account", "Аккаунты" },
                 { "app", "Приложения" },
                 { "plugin", "Плагины" },
                 { "contact", "Контакты" },
-                { "account", "Аккаунты" },
                 { "fact", "Факты" }
             };
             for (int i = 0; i < filterSpecs.GetLength(0); i++)
@@ -2396,48 +2746,34 @@ namespace DeskDiveTray
             filterToolbar.Children.Add(pillsRow);
 
             _kbDeleteSelectedBtn = new SettingsPillButton("Удалить выбранное", false, true);
-            _kbDeleteSelectedBtn.MinHeight = 25.0;
-            _kbDeleteSelectedBtn.Padding = new Thickness(10, 3, 10, 3);
+            _kbDeleteSelectedBtn.MinHeight = 28.0;
+            _kbDeleteSelectedBtn.Padding = new Thickness(11, 4, 11, 4);
             _kbDeleteSelectedBtn.Clicked += OnKbDeleteSelectedClicked;
             Grid.SetColumn(_kbDeleteSelectedBtn, 1);
             filterToolbar.Children.Add(_kbDeleteSelectedBtn);
             listBody.Children.Add(filterToolbar);
 
             _kbListView = CreateDarkKbListView();
-            _kbListView.Height = 134.0;
+            _kbListView.Height = 188.0;
             listBody.Children.Add(_kbListView);
-
-            listCard.Child = listBody;
             stack.Children.Add(listCard);
 
-            // Card 4: Выученные алгоритмы (ProceduralSkillMemory)
-            var skillsCard = new Border
-            {
-                CornerRadius = new CornerRadius(10),
-                Background = StudioTokens.Brush(StudioTokens.ElevatedBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(12, 6, 12, 6),
-                Margin = new Thickness(0, 7, 0, 0)
-            };
+            // Section 4: Выученные алгоритмы (SOTA-R2-MIN-02: wrapped >=12px hint linked to «База активна»)
+            var skillsCard = CreateSectionCard(string.Empty, 0);
+            skillsCard.Padding = new Thickness(14, 9, 14, 9);
+            var skillsGrid = new Grid();
+            skillsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            skillsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var skillsRow = new Grid();
-            skillsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            skillsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
-            skillsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var skillsTitleStack = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            skillsTitleStack.Children.Add(new TextBlock
+            var skillsLeft = new StackPanel { Orientation = Orientation.Vertical, Margin = new Thickness(0, 0, 14, 0) };
+            var skillsTitleRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            skillsTitleRow.Children.Add(new TextBlock
             {
                 Text = "Выученные алгоритмы",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 12.0,
+                FontSize = 14.0,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
                 VerticalAlignment = VerticalAlignment.Center
             });
 
@@ -2447,48 +2783,43 @@ namespace DeskDiveTray
                 FontFamily = StudioTokens.MonoFont,
                 FontSize = 12.0,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright)
+                Foreground = StudioTokens.Brush(StudioTokens.RolePrimaryInk)
             };
-            var skillsCountPill = new Border
+            skillsTitleRow.Children.Add(new Border
             {
-                CornerRadius = new CornerRadius(5),
-                Background = StudioTokens.Brush(StudioTokens.EmeraldSurface),
+                CornerRadius = new CornerRadius(11),
+                Background = StudioTokens.Brush(StudioTokens.RolePrimarySurface),
                 BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(7, 1, 7, 1),
-                Margin = new Thickness(8, 0, 0, 0),
+                Padding = new Thickness(10, 3, 10, 3),
+                Margin = new Thickness(10, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = _skillsCountBadgeText
-            };
-            skillsTitleStack.Children.Add(skillsCountPill);
-            Grid.SetColumn(skillsTitleStack, 0);
-            skillsRow.Children.Add(skillsTitleStack);
+            });
+            skillsLeft.Children.Add(skillsTitleRow);
 
-            var skillsHint = new TextBlock
+            skillsLeft.Children.Add(new TextBlock
             {
-                Text = "Локальная память успешных многошаговых сценариев (без паролей)",
+                Text = "Локальная память успешных многошаговых действий (без паролей). Управляется переключателем «База активна» выше.",
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 12.0,
-                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
-                VerticalAlignment = VerticalAlignment.Center,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                Margin = new Thickness(10, 0, 10, 0)
-            };
-            Grid.SetColumn(skillsHint, 1);
-            skillsRow.Children.Add(skillsHint);
+                LineHeight = 17.0,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 5, 0, 0)
+            });
+            Grid.SetColumn(skillsLeft, 0);
+            skillsGrid.Children.Add(skillsLeft);
 
             _clearSkillsBtn = new SettingsPillButton("Очистить алгоритмы", false, true);
-            _clearSkillsBtn.MinHeight = 25.0;
-            _clearSkillsBtn.Padding = new Thickness(10, 3, 10, 3);
+            _clearSkillsBtn.VerticalAlignment = VerticalAlignment.Center;
             _clearSkillsBtn.ToolTip = "Удалить все сохранённые выученные алгоритмы";
             _clearSkillsBtn.Clicked += OnClearProceduralSkillsClicked;
-            Grid.SetColumn(_clearSkillsBtn, 2);
-            skillsRow.Children.Add(_clearSkillsBtn);
+            Grid.SetColumn(_clearSkillsBtn, 1);
+            skillsGrid.Children.Add(_clearSkillsBtn);
 
-            skillsCard.Child = skillsRow;
+            ((StackPanel)skillsCard.Child).Children.Add(skillsGrid);
             stack.Children.Add(skillsCard);
-
-            RefreshProceduralSkillsCountUi();
 
             scroll.Content = stack;
             return scroll;
@@ -2500,13 +2831,12 @@ namespace DeskDiveTray
             {
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-                Padding = new Thickness(18, 14, 18, 14)
+                Padding = new Thickness(24, 16, 24, 16)
             };
 
             var stack = new StackPanel { Orientation = Orientation.Vertical };
 
-            // Card 1: Current version & live update controls
-            var verCard = CreateSectionCard("Версия и установка обновлений", 12);
+            var verCard = CreateSectionCard("Версия и обновления", 14);
             var verBody = (StackPanel)verCard.Child;
 
             var verHeader = new Grid { Margin = new Thickness(0, 0, 0, 12) };
@@ -2520,34 +2850,34 @@ namespace DeskDiveTray
                 FontFamily = StudioTokens.UiFont,
                 FontSize = 18.0,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary)
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary)
             });
             verInfo.Children.Add(new TextBlock
             {
-                Text = "Windows x64 · Проверка целостности SHA-256 перед заменой файла",
+                Text = "Windows 64-bit · Проверка подлинности файла перед установкой",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
-                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
-                Margin = new Thickness(0, 2, 0, 0)
+                FontSize = 12.5,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted),
+                Margin = new Thickness(0, 3, 0, 0)
             });
             Grid.SetColumn(verInfo, 0);
             verHeader.Children.Add(verInfo);
 
             var verPill = new Border
             {
-                CornerRadius = new CornerRadius(10),
-                Background = StudioTokens.Brush(StudioTokens.SkySurface),
+                CornerRadius = new CornerRadius(12),
+                Background = StudioTokens.Brush(StudioTokens.RoleTelegramSurface),
                 BorderBrush = StudioTokens.Brush(StudioTokens.SkyBorder),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(10, 4, 10, 4),
+                Padding = new Thickness(10, 3, 10, 3),
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = new TextBlock
                 {
                     Text = "v" + AutoUpdater.CurrentVersion,
                     FontFamily = StudioTokens.MonoFont,
-                    FontSize = 11.5,
+                    FontSize = 12.0,
                     FontWeight = FontWeights.SemiBold,
-                    Foreground = StudioTokens.Brush(StudioTokens.SkyBright)
+                    Foreground = StudioTokens.Brush(StudioTokens.RoleTelegramInk)
                 }
             };
             Grid.SetColumn(verPill, 1);
@@ -2556,19 +2886,19 @@ namespace DeskDiveTray
 
             _updateStatusTitle = new TextBlock
             {
-                Text = "Обновления проверяются без телеметрии и идентификаторов устройства.",
+                Text = "Обновления проверяются анонимно\u00A0— без телеметрии и идентификаторов ПК.",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 12.0,
+                FontSize = 13.0,
                 FontWeight = FontWeights.Medium,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
                 TextWrapping = TextWrapping.Wrap
             };
             _updateStatusDetail = new TextBlock
             {
-                Text = "Нажмите «Проверить обновления», чтобы сверить манифест с сервером релизов.",
+                Text = "Нажмите «Проверить обновления», чтобы узнать о выходе новой версии.",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                FontSize = 12.5,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 4, 0, 0)
             };
@@ -2589,7 +2919,7 @@ namespace DeskDiveTray
             {
                 Height = 5.0,
                 CornerRadius = new CornerRadius(2.5),
-                Background = StudioTokens.Brush(StudioTokens.ConfirmCodeBg),
+                Background = StudioTokens.Brush(StudioTokens.AppCanvasBg),
                 Margin = new Thickness(0, 10, 0, 0),
                 Visibility = Visibility.Collapsed,
                 Child = _updateProgressFill
@@ -2599,11 +2929,11 @@ namespace DeskDiveTray
             _updateStatusCard = new Border
             {
                 CornerRadius = new CornerRadius(8),
-                Background = StudioTokens.Brush(StudioTokens.ConfirmCodeBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.ConfirmCodeBorder),
+                Background = StudioTokens.Brush(StudioTokens.AppSurfaceSubtle),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderHairline),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(12, 10, 12, 10),
-                Margin = new Thickness(0, 0, 0, 12),
+                Padding = new Thickness(14, 10, 14, 10),
+                Margin = new Thickness(0, 0, 0, 14),
                 Child = statusStack
             };
             verBody.Children.Add(_updateStatusCard);
@@ -2619,17 +2949,15 @@ namespace DeskDiveTray
             _installUpdateBtn.Clicked += OnInstallUpdateClicked;
             updateBtns.Children.Add(_installUpdateBtn);
             verBody.Children.Add(updateBtns);
-
             stack.Children.Add(verCard);
 
-            // Card 2: Channel & Repository links
-            var cfgCard = CreateSectionCard("Канал обновлений и репозиторий", 0);
+            var cfgCard = CreateSectionCard("Параметры проверки и страница проекта", 0);
             var cfgBody = (StackPanel)cfgCard.Child;
 
             CheckBox enableAutoUpdateCheck = CreateDarkCheckBox(
                 "Автоматически проверять обновления каждые 6 часов в фоне",
                 _workingSettings.EnableAutoUpdateCheck);
-            enableAutoUpdateCheck.Margin = new Thickness(0, 0, 0, 12);
+            enableAutoUpdateCheck.Margin = new Thickness(0, 0, 0, 14);
             enableAutoUpdateCheck.Checked += delegate { _workingSettings.EnableAutoUpdateCheck = true; };
             enableAutoUpdateCheck.Unchecked += delegate { _workingSettings.EnableAutoUpdateCheck = false; };
             cfgBody.Children.Add(enableAutoUpdateCheck);
@@ -2638,33 +2966,32 @@ namespace DeskDiveTray
             _manifestUrlBox.Text = string.IsNullOrWhiteSpace(_workingSettings.UpdateManifestUrl)
                 ? AutoUpdater.DefaultManifestUrl
                 : _workingSettings.UpdateManifestUrl;
-            UIElement manifestField = WrapField("URL манифеста обновлений (только доверенный HTTPS)", _manifestUrlBox);
-            cfgBody.Children.Add(manifestField);
+            cfgBody.Children.Add(WrapField("Адрес проверки обновлений (только защищённый HTTPS)", _manifestUrlBox));
 
             var repoRow = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
-                Margin = new Thickness(0, 12, 0, 0),
+                Margin = new Thickness(0, 14, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
             repoRow.Children.Add(new TextBlock
             {
-                Text = "Репозиторий GitHub: ",
+                Text = "Страница релизов: ",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 12.0,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                FontSize = 12.5,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 VerticalAlignment = VerticalAlignment.Center
             });
 
             string slugDisplay = string.IsNullOrWhiteSpace(_workingSettings.GitHubRepoSlug)
-                ? "не задан"
+                ? "не указана"
                 : ("https://github.com/" + _workingSettings.GitHubRepoSlug.Trim());
             var repoLinkText = new TextBlock
             {
                 Text = slugDisplay,
                 FontFamily = StudioTokens.MonoFont,
-                FontSize = 11.5,
-                Foreground = StudioTokens.Brush(StudioTokens.SkyBright),
+                FontSize = 12.5,
+                Foreground = StudioTokens.Brush(StudioTokens.RoleTelegramInk),
                 TextDecorations = TextDecorations.Underline,
                 Cursor = Cursors.Hand,
                 VerticalAlignment = VerticalAlignment.Center
@@ -2674,7 +3001,6 @@ namespace DeskDiveTray
             cfgBody.Children.Add(repoRow);
 
             stack.Children.Add(cfgCard);
-
             scroll.Content = stack;
             return scroll;
         }
@@ -2683,10 +3009,10 @@ namespace DeskDiveTray
         {
             var footer = new Border
             {
-                Background = StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x14, 0x17, 0x1E)),
-                BorderBrush = StudioTokens.Brush(StudioTokens.DividerHairline),
+                Background = StudioTokens.Brush(StudioTokens.AppCanvasBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderHairline),
                 BorderThickness = new Thickness(0, 1, 0, 0),
-                Padding = new Thickness(18, 0, 16, 0)
+                Padding = new Thickness(24, 0, 20, 0)
             };
 
             var grid = new Grid();
@@ -2695,10 +3021,10 @@ namespace DeskDiveTray
 
             _footerStatusText = new TextBlock
             {
-                Text = "Изменения ключей сохраняются мгновенно в защищённом хранилище Windows.",
+                Text = "Ключи и пароли сохраняются в локальном сейфе Windows.",
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
-                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                FontSize = 12.0,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted),
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis
             };
@@ -2709,10 +3035,10 @@ namespace DeskDiveTray
             {
                 Orientation = Orientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(12, 0, 0, 0)
+                Margin = new Thickness(14, 0, 0, 0)
             };
 
-            var cancelBtn = new SettingsPillButton("Отмена", false, false);
+            var cancelBtn = new SettingsPillButton("Закрыть", false, false);
             cancelBtn.Margin = new Thickness(0, 0, 8, 0);
             cancelBtn.Clicked += delegate
             {
@@ -2720,9 +3046,9 @@ namespace DeskDiveTray
             };
             btns.Children.Add(cancelBtn);
 
-            var saveBtn = new SettingsPillButton("Сохранить и применить", true, false);
-            saveBtn.Clicked += OnSaveAndApplyClicked;
-            btns.Children.Add(saveBtn);
+            _footerSaveBtn = new SettingsPillButton("Сохранить и применить", false, false);
+            _footerSaveBtn.Clicked += OnSaveAndApplyClicked;
+            btns.Children.Add(_footerSaveBtn);
 
             Grid.SetColumn(btns, 1);
             grid.Children.Add(btns);
@@ -2731,35 +3057,9 @@ namespace DeskDiveTray
             return footer;
         }
 
-        private void SelectTab(int index)
+        internal int ActiveTabIndex
         {
-            for (int i = 0; i < TabCount; i++)
-            {
-                if (_navButtons[i] != null)
-                {
-                    _navButtons[i].SetActive(i == index);
-                }
-                if (_tabPages[i] != null)
-                {
-                    _tabPages[i].Visibility = (i == index) ? Visibility.Visible : Visibility.Collapsed;
-                }
-            }
-
-            if (index != TabIdxKb)
-            {
-                DisarmKbWipeConfirm();
-            }
-
-            if (index == TabIdxCli && !_cliProbedOnce && !_isQaSnapshotMode)
-            {
-                _cliProbedOnce = true;
-                ProbeClaudeAsync(true);
-                ProbeCodexAsync(true);
-            }
-            else if (index == TabIdxKb && !_isQaSnapshotMode)
-            {
-                RefreshKbListFromDisk();
-            }
+            get { return _activeTabIndex; }
         }
 
         private void LoadEntriesFromVault()
@@ -2770,44 +3070,48 @@ namespace DeskDiveTray
                 List<ProviderKeyEntry> loaded = ProviderVault.LoadEntries();
                 if (loaded != null)
                 {
-                    loaded.Sort(delegate(ProviderKeyEntry a, ProviderKeyEntry b)
-                    {
-                        return a.Priority.CompareTo(b.Priority);
-                    });
+                    loaded.Sort(delegate(ProviderKeyEntry a, ProviderKeyEntry b) { return a.Priority.CompareTo(b.Priority); });
                     _entries.AddRange(loaded);
                 }
             }
             catch (Exception ex)
             {
-                TrayLogger.Log("SETTINGS_VAULT_LOAD_ERR: " + ex.Message);
+                TrayLogger.Log("SETTINGS_VAULT_LOAD_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
             }
         }
 
         private void RefreshKeyPoolUi()
         {
-            if (_keyListView == null) return;
+            if (_navButtons[TabIdxAi] != null)
+            {
+                _navButtons[TabIdxAi].SetBadge(_entries.Count.ToString(CultureInfo.InvariantCulture));
+            }
+            if (_keyListView == null)
+            {
+                RefreshActiveBrainBadge();
+                return;
+            }
 
             int prevIndex = _keyListView.SelectedIndex;
             _keyListView.Items.Clear();
 
             if (_entries.Count == 0)
             {
-                var emptyItem = new ListViewItem
+                _keyListView.Items.Add(new ListViewItem
                 {
                     Focusable = false,
                     IsHitTestVisible = false,
                     Content = new TextBlock
                     {
-                        Text = "Пул ключей пуст. Добавьте API-ключ ниже или подключите CLI-подписку на вкладке «CLI-подписки».",
+                        Text = "Ключей пока нет. Добавьте API-ключ ниже или подключите подписку в разделе «Подписки CLI».",
                         FontFamily = StudioTokens.UiFont,
-                        FontSize = 12.0,
-                        Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                        FontSize = 12.5,
+                        Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted),
                         TextWrapping = TextWrapping.Wrap,
                         HorizontalAlignment = HorizontalAlignment.Center,
-                        Margin = new Thickness(8, 12, 8, 12)
+                        Margin = new Thickness(10, 18, 10, 18)
                     }
-                };
-                _keyListView.Items.Add(emptyItem);
+                });
             }
             else
             {
@@ -2816,61 +3120,48 @@ namespace DeskDiveTray
                     _keyListView.Items.Add(BuildKeyPoolRowItem(_entries[i], i + 1));
                 }
 
-                if (prevIndex >= 0 && prevIndex < _entries.Count)
-                {
-                    _keyListView.SelectedIndex = prevIndex;
-                }
-                else
-                {
-                    _keyListView.SelectedIndex = 0;
-                }
+                _keyListView.SelectedIndex = (prevIndex >= 0 && prevIndex < _entries.Count) ? prevIndex : 0;
             }
 
-            if (_navButtons[0] != null)
-            {
-                _navButtons[0].SetBadge(_entries.Count.ToString(CultureInfo.InvariantCulture));
-            }
             RefreshActiveBrainBadge();
         }
 
         private ListViewItem BuildKeyPoolRowItem(ProviderKeyEntry entry, int orderIndex)
         {
-            var grid = new Grid { Margin = new Thickness(2, 1, 2, 1) };
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(30.0) });  // priority
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(82.0) });  // provider badge
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) }); // label
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(132.0) }); // masked key
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60.0) });  // tier
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(92.0) });  // status
+            var grid = new Grid { MinHeight = 36.0, Margin = new Thickness(2, 2, 2, 2) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34.0) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(92.0) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(142.0) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68.0) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(98.0) });
 
-            // Priority #
             var prioText = new TextBlock
             {
                 Text = "#" + orderIndex.ToString(CultureInfo.InvariantCulture),
                 FontFamily = StudioTokens.MonoFont,
-                FontSize = 11.0,
-                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                FontSize = 12.0,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted),
                 VerticalAlignment = VerticalAlignment.Center
             };
             Grid.SetColumn(prioText, 0);
             grid.Children.Add(prioText);
 
-            // Provider pill
             Color provColor = ResolveProviderAccent(entry.Provider);
             var provPill = new Border
             {
-                CornerRadius = new CornerRadius(5),
+                CornerRadius = new CornerRadius(6),
                 Background = StudioTokens.Brush(StudioTokens.ColorFromHex(0x28, provColor.R, provColor.G, provColor.B)),
                 BorderBrush = StudioTokens.Brush(StudioTokens.ColorFromHex(0x66, provColor.R, provColor.G, provColor.B)),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(6, 2, 6, 2),
+                Padding = new Thickness(7, 2, 7, 2),
                 HorizontalAlignment = HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = new TextBlock
                 {
                     Text = FormatProviderShortName(entry.Provider),
                     FontFamily = StudioTokens.UiFont,
-                    FontSize = 10.5,
+                    FontSize = 12.0,
                     FontWeight = FontWeights.SemiBold,
                     Foreground = StudioTokens.Brush(provColor)
                 }
@@ -2878,7 +3169,6 @@ namespace DeskDiveTray
             Grid.SetColumn(provPill, 1);
             grid.Children.Add(provPill);
 
-            // Label + optional model
             string displayLabel = string.IsNullOrWhiteSpace(entry.Label)
                 ? FormatProviderShortName(entry.Provider)
                 : entry.Label.Trim();
@@ -2890,17 +3180,16 @@ namespace DeskDiveTray
             {
                 Text = displayLabel,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 12.0,
+                FontSize = 13.0,
                 FontWeight = FontWeights.Medium,
-                Foreground = StudioTokens.Brush(entry.Enabled ? StudioTokens.InkPrimary : StudioTokens.InkMuted),
+                Foreground = StudioTokens.Brush(entry.Enabled ? StudioTokens.AppInkPrimary : StudioTokens.AppInkMuted),
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                Margin = new Thickness(0, 0, 8, 0)
+                Margin = new Thickness(0, 0, 10, 0)
             };
             Grid.SetColumn(labelText, 2);
             grid.Children.Add(labelText);
 
-            // Masked key via ProviderVault.MaskKeyForUi
             string masked = _isQaSnapshotMode
                 ? MaskKeyFallback(entry.ApiKey)
                 : ProviderVault.MaskKeyForUi(entry.ApiKey);
@@ -2908,31 +3197,30 @@ namespace DeskDiveTray
             {
                 Text = string.IsNullOrEmpty(masked) ? "(локально)" : masked,
                 FontFamily = StudioTokens.MonoFont,
-                FontSize = 11.0,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                FontSize = 12.0,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 VerticalAlignment = VerticalAlignment.Center
             };
             Grid.SetColumn(maskText, 3);
             grid.Children.Add(maskText);
 
-            // Tier badge
             string tier = (entry.DetectedTier ?? "unknown").Trim().ToLowerInvariant();
-            string tierLabel = tier == "paid" ? "Paid" : (tier == "free" ? "Free" : "Авто");
-            Color tierColor = tier == "paid" ? StudioTokens.EmeraldBright : (tier == "free" ? StudioTokens.SkyBright : StudioTokens.InkMuted);
+            string tierLabel = tier == "paid" ? "Платн." : (tier == "free" ? "Беспл." : "Авто");
+            Color tierColor = tier == "paid" ? StudioTokens.RolePrimaryInk : (tier == "free" ? StudioTokens.RoleTelegramInk : StudioTokens.AppInkMuted);
             var tierBadge = new Border
             {
-                CornerRadius = new CornerRadius(5),
-                Background = StudioTokens.Brush(StudioTokens.BadgeBg),
+                CornerRadius = new CornerRadius(6),
+                Background = StudioTokens.Brush(StudioTokens.AppSurfaceSubtle),
                 BorderBrush = StudioTokens.Brush(StudioTokens.ColorFromHex(0x55, tierColor.R, tierColor.G, tierColor.B)),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(6, 1, 6, 1),
+                Padding = new Thickness(7, 2, 7, 2),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = new TextBlock
                 {
                     Text = tierLabel,
                     FontFamily = StudioTokens.UiFont,
-                    FontSize = 10.5,
+                    FontSize = 12.0,
                     FontWeight = FontWeights.SemiBold,
                     Foreground = StudioTokens.Brush(tierColor)
                 }
@@ -2940,14 +3228,13 @@ namespace DeskDiveTray
             Grid.SetColumn(tierBadge, 4);
             grid.Children.Add(tierBadge);
 
-            // Cooldown / Enabled status
             long cooldownSec = GetEntryCooldownSec(entry);
             string statusText;
             Color statusColor;
             if (!entry.Enabled)
             {
                 statusText = "Выкл";
-                statusColor = StudioTokens.InkMuted;
+                statusColor = StudioTokens.AppInkMuted;
             }
             else if (cooldownSec > 0L)
             {
@@ -2957,7 +3244,7 @@ namespace DeskDiveTray
             else
             {
                 statusText = "Готов";
-                statusColor = StudioTokens.EmeraldBright;
+                statusColor = StudioTokens.RolePrimaryInk;
             }
 
             var statusStack = new StackPanel
@@ -2968,17 +3255,17 @@ namespace DeskDiveTray
             };
             statusStack.Children.Add(new System.Windows.Shapes.Ellipse
             {
-                Width = 6.0,
-                Height = 6.0,
+                Width = 7.0,
+                Height = 7.0,
                 Fill = StudioTokens.Brush(statusColor),
-                Margin = new Thickness(0, 0, 5, 0),
+                Margin = new Thickness(0, 0, 6, 0),
                 VerticalAlignment = VerticalAlignment.Center
             });
             statusStack.Children.Add(new TextBlock
             {
                 Text = statusText,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.0,
+                FontSize = 12.0,
                 FontWeight = FontWeights.Medium,
                 Foreground = StudioTokens.Brush(statusColor),
                 VerticalAlignment = VerticalAlignment.Center
@@ -3055,7 +3342,7 @@ namespace DeskDiveTray
 
             if (string.IsNullOrEmpty(rawKey) && !isCustomLocal)
             {
-                ShowProbeBanner(false, "Введите API-ключ (для локального Ollama включите разрешение локального адреса).");
+                ShowProbeBanner(false, "Вставьте секретный ключ API (или включите разрешение локального сервера для Ollama).");
                 return;
             }
 
@@ -3065,7 +3352,7 @@ namespace DeskDiveTray
                 if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out parsedBase) ||
                     !SecurityPolicy.IsAllowedAiEndpointUri(parsedBase, allowLoopback))
                 {
-                    ShowProbeBanner(false, "Недопустимый адрес сервера. Нужен HTTPS (или 127.0.0.1 при включённой галочке локального адреса).");
+                    ShowProbeBanner(false, "Неподходящий адрес сервера. Нужен защищённый HTTPS (или локальный адрес при включённой галочке).");
                     return;
                 }
             }
@@ -3091,18 +3378,18 @@ namespace DeskDiveTray
 
             try
             {
+                _entriesMutatedByUser = true;
                 ProviderVault.AddOrUpdateEntry(newEntry);
                 ProviderVault.RegisterAllSecretsForScrubbing();
                 LoadEntriesFromVault();
             }
             catch (Exception ex)
             {
-                TrayLogger.Log("SETTINGS_ADD_KEY_ERR: " + ex.Message);
-                ShowProbeBanner(false, "Не удалось сохранить ключ в защищённом хранилище Windows.");
+                TrayLogger.Log("SETTINGS_ADD_KEY_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+                ShowProbeBanner(false, "Не удалось сохранить ключ в сейфе Windows.");
                 return;
             }
 
-            // Immediately wipe plaintext secret from PasswordBox
             if (_addKeyPasswordBox != null) _addKeyPasswordBox.Clear();
             if (_addLabelBox != null) _addLabelBox.Text = string.Empty;
             if (_addBaseUrlBox != null) _addBaseUrlBox.Text = string.Empty;
@@ -3110,11 +3397,8 @@ namespace DeskDiveTray
             if (_addAllowLoopbackCheck != null) _addAllowLoopbackCheck.IsChecked = false;
 
             RefreshKeyPoolUi();
-            if (_entries.Count > 0 && _keyListView != null)
-            {
-                _keyListView.SelectedIndex = _entries.Count - 1;
-            }
-            ShowProbeBanner(true, "Ключ «" + label + "» сохранён в защищённом хранилище Windows и добавлен в пул.");
+            if (_entries.Count > 0 && _keyListView != null) _keyListView.SelectedIndex = _entries.Count - 1;
+            ShowProbeBanner(true, "Ключ «" + label + "» сохранён в сейфе Windows.");
         }
 
         private void OnDeleteSelectedKeyClicked()
@@ -3124,10 +3408,11 @@ namespace DeskDiveTray
 
             try
             {
+                _entriesMutatedByUser = true;
                 ProviderVault.RemoveEntry(selected.Id);
                 LoadEntriesFromVault();
                 RefreshKeyPoolUi();
-                ShowProbeBanner(true, "Ключ удалён из защищённого пула.");
+                ShowProbeBanner(true, "Ключ удалён из списка.");
             }
             catch
             {
@@ -3140,6 +3425,7 @@ namespace DeskDiveTray
             ProviderKeyEntry selected = GetSelectedEntry();
             if (selected == null) return;
 
+            _entriesMutatedByUser = true;
             selected.Enabled = !selected.Enabled;
             PersistEntriesOrder();
             RefreshKeyPoolUi();
@@ -3154,6 +3440,7 @@ namespace DeskDiveTray
             int targetIdx = idx + delta;
             if (targetIdx < 0 || targetIdx >= _entries.Count) return;
 
+            _entriesMutatedByUser = true;
             ProviderKeyEntry moved = _entries[idx];
             _entries.RemoveAt(idx);
             _entries.Insert(targetIdx, moved);
@@ -3174,7 +3461,7 @@ namespace DeskDiveTray
             }
             catch (Exception ex)
             {
-                TrayLogger.Log("SETTINGS_SAVE_VAULT_ERR: " + ex.Message);
+                TrayLogger.Log("SETTINGS_SAVE_VAULT_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
             }
         }
 
@@ -3246,7 +3533,7 @@ namespace DeskDiveTray
                     {
                         string errMsg = (result != null && !string.IsNullOrWhiteSpace(result.MessageRu))
                             ? result.MessageRu
-                            : "Ключ не прошёл проверку. Проверьте токен и доступ к сети.";
+                            : "Ключ не прошёл проверку. Проверьте его и подключение к сети.";
                         ShowProbeBanner(false, errMsg);
                     }
                 }));
@@ -3261,25 +3548,27 @@ namespace DeskDiveTray
 
             if (ok)
             {
-                _probeBanner.Background = StudioTokens.Brush(StudioTokens.EmeraldSurface);
+                _probeBanner.Background = StudioTokens.Brush(StudioTokens.RolePrimarySurface);
                 _probeBanner.BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder);
-                _probeBannerText.Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright);
+                _probeBannerText.Foreground = StudioTokens.Brush(StudioTokens.RolePrimaryInk);
             }
             else
             {
-                _probeBanner.Background = StudioTokens.Brush(StudioTokens.CoralSurface);
+                _probeBanner.Background = StudioTokens.Brush(StudioTokens.RoleBackupSurface);
                 _probeBanner.BorderBrush = StudioTokens.Brush(StudioTokens.CoralBorder);
-                _probeBannerText.Foreground = StudioTokens.Brush(StudioTokens.CoralBright);
+                _probeBannerText.Foreground = StudioTokens.Brush(StudioTokens.RoleBackupInk);
             }
         }
 
-        private void ProbeClaudeAsync(bool useCacheIfFresh = false)
+        // ---- Tab 2: CLI Subscriptions Logic ----
+
+        private void ProbeClaudeAsync(bool useCacheIfFresh)
         {
             if (!useCacheIfFresh)
             {
                 try { CliBridgeProvider.ResetBridgeCircuitBreaker(CliBridgeProvider.BridgeClaude); } catch { }
                 RefreshActiveBrainBadge();
-                SetFooterStatus("Блокировка Claude Code CLI сброшена — выполняю живую проверку…");
+                SetFooterStatus("Проверяю Claude Code CLI…");
             }
             if (_probeClaudeBtn != null) _probeClaudeBtn.SetDisabled(true);
             SetCliCardStatus(_claudeBadge, _claudeBadgeText, _claudeMetaText, false, false, false, "Проверка…", "Проверяю Claude Code CLI…");
@@ -3323,13 +3612,13 @@ namespace DeskDiveTray
             });
         }
 
-        private void ProbeCodexAsync(bool useCacheIfFresh = false)
+        private void ProbeCodexAsync(bool useCacheIfFresh)
         {
             if (!useCacheIfFresh)
             {
                 try { CliBridgeProvider.ResetBridgeCircuitBreaker(CliBridgeProvider.BridgeCodex); } catch { }
                 RefreshActiveBrainBadge();
-                SetFooterStatus("Блокировка OpenAI Codex CLI сброшена — выполняю живую проверку…");
+                SetFooterStatus("Проверяю OpenAI Codex CLI…");
             }
             if (_probeCodexBtn != null) _probeCodexBtn.SetDisabled(true);
             SetCliCardStatus(_codexBadge, _codexBadgeText, _codexMetaText, false, false, false, "Проверка…", "Проверяю OpenAI Codex CLI…");
@@ -3405,18 +3694,18 @@ namespace DeskDiveTray
             if (remainingSec >= 3600)
             {
                 int hrs = (remainingSec + 1800) / 3600;
-                return "Блокировка · " + hrs.ToString(CultureInfo.InvariantCulture) + "ч";
+                return "Пауза · " + hrs.ToString(CultureInfo.InvariantCulture) + "ч";
             }
             if (remainingSec >= 60)
             {
                 int mins = (remainingSec + 30) / 60;
-                return "Блокировка · " + mins.ToString(CultureInfo.InvariantCulture) + "м";
+                return "Пауза · " + mins.ToString(CultureInfo.InvariantCulture) + "м";
             }
             if (remainingSec > 0)
             {
                 return "Пауза · " + remainingSec.ToString(CultureInfo.InvariantCulture) + "с";
             }
-            return "Блокировка";
+            return "Пауза";
         }
 
         private static void UpdateRailCliFromStatus(
@@ -3427,11 +3716,11 @@ namespace DeskDiveTray
         {
             if (IsCliBridgeOnCooldown(bridgeName))
             {
-                UpdateRailCliVisual(dot, stateText, "Блокировка", StudioTokens.CoralBright);
+                UpdateRailCliVisual(dot, stateText, "Пауза", StudioTokens.RoleBackupInk);
             }
             else if (status != null && status.Installed && status.LoggedIn)
             {
-                UpdateRailCliVisual(dot, stateText, "Активен", StudioTokens.EmeraldBright);
+                UpdateRailCliVisual(dot, stateText, "Активен", StudioTokens.RolePrimaryInk);
             }
             else if (status != null && status.Installed)
             {
@@ -3439,17 +3728,15 @@ namespace DeskDiveTray
             }
             else
             {
-                UpdateRailCliVisual(dot, stateText, "Не найден", StudioTokens.InkMuted);
+                UpdateRailCliVisual(dot, stateText, "Не найден", StudioTokens.AppInkMuted);
             }
         }
 
         private void RefreshCliNavBadge()
         {
-            if (_navButtons[1] == null) return;
+            if (_navButtons[TabIdxCli] == null) return;
             int activeCount = (_claudeLoggedIn ? 1 : 0) + (_codexLoggedIn ? 1 : 0);
-            _navButtons[1].SetBadge(activeCount > 0
-                ? (activeCount.ToString(CultureInfo.InvariantCulture) + " CLI")
-                : "CLI");
+            _navButtons[TabIdxCli].SetBadge(activeCount > 0 ? activeCount.ToString(CultureInfo.InvariantCulture) : string.Empty);
         }
 
         private static void ApplyCliStatusToCard(
@@ -3466,25 +3753,18 @@ namespace DeskDiveTray
             int cbRemSec;
             bool onCooldown = TryGetCliCooldown(bridgeName, out cbReason, out cbNotice, out cbRemSec);
 
-            if (resetBtn != null)
-            {
-                resetBtn.Visibility = onCooldown ? Visibility.Visible : Visibility.Collapsed;
-            }
+            if (resetBtn != null) resetBtn.Visibility = onCooldown ? Visibility.Visible : Visibility.Collapsed;
 
             if (status == null || !status.Installed)
             {
-                string notInstalledMsg = displayName + " не найден в системе. Установите официальный CLI и нажмите «Проверить».";
+                string notInstalledMsg = displayName + " не найден на этом ПК. Установите официальное приложение и нажмите «Проверить».";
                 if (onCooldown && !string.IsNullOrWhiteSpace(cbNotice))
                 {
                     notInstalledMsg = cbNotice + "\n" + notInstalledMsg;
                 }
                 SetCliCardStatus(
-                    badge,
-                    badgeText,
-                    metaText,
-                    false,
-                    false,
-                    onCooldown,
+                    badge, badgeText, metaText,
+                    false, false, onCooldown,
                     onCooldown ? FormatCircuitCooldownBadge(cbRemSec) : "Не установлен",
                     notInstalledMsg);
                 return;
@@ -3500,18 +3780,9 @@ namespace DeskDiveTray
             {
                 string noticeLine = !string.IsNullOrWhiteSpace(cbNotice)
                     ? cbNotice
-                    : ("Временная блокировка (" + (string.IsNullOrWhiteSpace(cbReason) ? "cooldown" : cbReason) + ").");
-                string fullMsg = "Автообход активен: " + noticeLine +
-                    "\nНажмите «Сбросить блокировку» или «Проверить» после исправления." + pathPart;
-                SetCliCardStatus(
-                    badge,
-                    badgeText,
-                    metaText,
-                    true,
-                    false,
-                    true,
-                    FormatCircuitCooldownBadge(cbRemSec),
-                    fullMsg);
+                    : "Включена защитная пауза после временного сбоя.";
+                string fullMsg = noticeLine + "\nНажмите «Сбросить паузу» или «Проверить» для повторного подключения." + pathPart;
+                SetCliCardStatus(badge, badgeText, metaText, true, false, true, FormatCircuitCooldownBadge(cbRemSec), fullMsg);
                 return;
             }
 
@@ -3541,15 +3812,15 @@ namespace DeskDiveTray
 
             if (isCircuitBroken)
             {
-                badge.Background = StudioTokens.Brush(StudioTokens.CoralSurface);
+                badge.Background = StudioTokens.Brush(StudioTokens.RoleBackupSurface);
                 badge.BorderBrush = StudioTokens.Brush(StudioTokens.CoralBorder);
-                badgeText.Foreground = StudioTokens.Brush(StudioTokens.CoralBright);
+                badgeText.Foreground = StudioTokens.Brush(StudioTokens.RoleBackupInk);
             }
             else if (installed && loggedIn)
             {
-                badge.Background = StudioTokens.Brush(StudioTokens.EmeraldSurface);
+                badge.Background = StudioTokens.Brush(StudioTokens.RolePrimarySurface);
                 badge.BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder);
-                badgeText.Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright);
+                badgeText.Foreground = StudioTokens.Brush(StudioTokens.RolePrimaryInk);
             }
             else if (installed)
             {
@@ -3559,20 +3830,15 @@ namespace DeskDiveTray
             }
             else
             {
-                badge.Background = StudioTokens.Brush(StudioTokens.BadgeBg);
-                badge.BorderBrush = StudioTokens.Brush(StudioTokens.BadgeBorder);
-                badgeText.Foreground = StudioTokens.Brush(StudioTokens.InkMuted);
+                badge.Background = StudioTokens.Brush(StudioTokens.AppSurfaceSubtle);
+                badge.BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderHairline);
+                badgeText.Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted);
             }
         }
 
         private void OnResetCliCircuitBreakerClicked(string bridgeName)
         {
-            try
-            {
-                CliBridgeProvider.ResetBridgeCircuitBreaker(bridgeName);
-            }
-            catch { }
-
+            try { CliBridgeProvider.ResetBridgeCircuitBreaker(bridgeName); } catch { }
             RefreshActiveBrainBadge();
             if (string.Equals(bridgeName, CliBridgeProvider.BridgeClaude, StringComparison.OrdinalIgnoreCase))
             {
@@ -3591,30 +3857,15 @@ namespace DeskDiveTray
 
             try
             {
-                if (claudeTripped || !codexTripped)
-                {
-                    CliBridgeProvider.ResetBridgeCircuitBreaker(CliBridgeProvider.BridgeClaude);
-                }
-                if (codexTripped || !claudeTripped)
-                {
-                    CliBridgeProvider.ResetBridgeCircuitBreaker(CliBridgeProvider.BridgeCodex);
-                }
+                if (claudeTripped || !codexTripped) CliBridgeProvider.ResetBridgeCircuitBreaker(CliBridgeProvider.BridgeClaude);
+                if (codexTripped || !claudeTripped) CliBridgeProvider.ResetBridgeCircuitBreaker(CliBridgeProvider.BridgeCodex);
             }
             catch { }
 
             RefreshActiveBrainBadge();
-            if (claudeTripped)
-            {
-                ProbeClaudeAsync(false);
-            }
-            if (codexTripped)
-            {
-                ProbeCodexAsync(false);
-            }
-            if (!claudeTripped && !codexTripped)
-            {
-                SetFooterStatus("Блокировки CLI сброшены.");
-            }
+            if (claudeTripped) ProbeClaudeAsync(false);
+            if (codexTripped) ProbeCodexAsync(false);
+            if (!claudeTripped && !codexTripped) SetFooterStatus("Защитные паузы подписок сняты.");
         }
 
         private void LaunchCliLoginTerminal(string cliName, string loginArgs)
@@ -3629,21 +3880,22 @@ namespace DeskDiveTray
                     ? ("\"" + exe + "\" " + loginArgs)
                     : (cliName + " " + loginArgs);
 
-                var psi = new ProcessStartInfo
+                Process.Start(new ProcessStartInfo
                 {
                     FileName = "cmd.exe",
                     Arguments = "/k " + command,
                     UseShellExecute = true
-                };
-                Process.Start(psi);
-                SetFooterStatus("Открыто окно терминала для входа в " + cliName + ". После входа нажмите «Проверить».");
+                });
+                SetFooterStatus("Открыто окно входа для " + cliName + ". После завершения нажмите «Проверить».");
             }
             catch (Exception ex)
             {
-                TrayLogger.Log("SETTINGS_CLI_LOGIN_ERR: " + ex.Message);
-                SetFooterStatus("Не удалось запустить терминал для входа в " + cliName + ".");
+                TrayLogger.Log("SETTINGS_CLI_LOGIN_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
+                SetFooterStatus("Не удалось открыть терминал для входа в " + cliName + ".");
             }
         }
+
+        // ---- Tab 5: Updates Logic ----
 
         private void OnCheckUpdatesClicked()
         {
@@ -3652,7 +3904,11 @@ namespace DeskDiveTray
                 _checkUpdateBtn.SetDisabled(true);
                 _checkUpdateBtn.SetLabel("Проверка…");
             }
-            if (_installUpdateBtn != null) _installUpdateBtn.SetDisabled(true);
+            if (_installUpdateBtn != null)
+            {
+                _installUpdateBtn.SetDisabled(true);
+                _installUpdateBtn.SetTone(false, false);
+            }
             if (_updateProgressTrack != null) _updateProgressTrack.Visibility = Visibility.Collapsed;
 
             string candidateUrl = _manifestUrlBox != null ? _manifestUrlBox.Text.Trim() : string.Empty;
@@ -3671,7 +3927,7 @@ namespace DeskDiveTray
                         _checkUpdateBtn.SetDisabled(false);
                         _checkUpdateBtn.SetLabel("Проверить обновления");
                     }
-                    UpdateStatusDisplay(false, "Недопустимый URL манифеста.", "Разрешены только доверенные HTTPS-адреса GitHub и Cloudflare Workers.");
+                    UpdateStatusDisplay(false, "Неподходящий адрес обновлений.", "Разрешены только доверенные защищённые адреса релизов.");
                     return;
                 }
             }
@@ -3708,15 +3964,25 @@ namespace DeskDiveTray
                     if (manifest != null)
                     {
                         string notes = string.IsNullOrWhiteSpace(manifest.ReleaseNotesRu)
-                            ? "Нажмите «Установить» для загрузки, проверки SHA-256 и безопасного обновления."
+                            ? "Нажмите «Установить» для безопасной загрузки и обновления."
                             : manifest.ReleaseNotesRu;
                         UpdateStatusDisplay(true, statusRu, notes);
-                        if (_installUpdateBtn != null) _installUpdateBtn.SetDisabled(false);
+                        if (_checkUpdateBtn != null) _checkUpdateBtn.SetTone(false, false);
+                        if (_installUpdateBtn != null)
+                        {
+                            _installUpdateBtn.SetDisabled(false);
+                            _installUpdateBtn.SetTone(true, false);
+                        }
                     }
                     else
                     {
-                        UpdateStatusDisplay(true, statusRu, "Текущая версия: v" + AutoUpdater.CurrentVersion + ".");
-                        if (_installUpdateBtn != null) _installUpdateBtn.SetDisabled(true);
+                        UpdateStatusDisplay(true, statusRu, "Установлена актуальная версия: v" + AutoUpdater.CurrentVersion + ".");
+                        if (_checkUpdateBtn != null) _checkUpdateBtn.SetTone(true, false);
+                        if (_installUpdateBtn != null)
+                        {
+                            _installUpdateBtn.SetDisabled(true);
+                            _installUpdateBtn.SetTone(false, false);
+                        }
                     }
                 }));
             });
@@ -3735,7 +4001,7 @@ namespace DeskDiveTray
             }
             if (_updateProgressTrack != null) _updateProgressTrack.Visibility = Visibility.Visible;
             SetUpdateProgressPercent(5);
-            UpdateStatusDisplay(true, "Загрузка Skydive v" + target.Version + "…", "Проверка контрольной суммы SHA-256 и целостности файла.");
+            UpdateStatusDisplay(true, "Загрузка Skydive v" + target.Version + "…", "Проверка подлинности и целостности файла.");
 
             CancellationToken token = _liveOpCts != null ? _liveOpCts.Token : CancellationToken.None;
 
@@ -3786,10 +4052,7 @@ namespace DeskDiveTray
                         Close();
                         try
                         {
-                            if (Application.Current != null)
-                            {
-                                Application.Current.Shutdown();
-                            }
+                            if (Application.Current != null) Application.Current.Shutdown();
                         }
                         catch { }
                     }
@@ -3840,14 +4103,78 @@ namespace DeskDiveTray
             catch { }
         }
 
-        // ---- Tab 4 (index 3): Profile & Personal Knowledge Base Logic ----
+        // ---- Tab 4: Мой ПК и аккаунты Logic ----
+
+        private bool CheckLocalAsrAvailableSafe()
+        {
+            if (_isQaSnapshotMode) return true;
+            Func<bool> fn = IsLocalOfflineAsrReady;
+            if (fn != null)
+            {
+                try { return fn(); } catch { }
+            }
+            return LocalOfflineTranscriber != null;
+        }
+
+        private void UpdateKbAsrModePillVisual(bool isLocal)
+        {
+            if (_kbAsrModePill == null || _kbAsrModeText == null) return;
+            if (isLocal)
+            {
+                _kbAsrModeText.Text = "Локально на ПК";
+                _kbAsrModeText.Foreground = StudioTokens.Brush(StudioTokens.RolePrimaryInk);
+                _kbAsrModePill.Background = StudioTokens.Brush(StudioTokens.RolePrimarySurface);
+                _kbAsrModePill.BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder);
+                if (_kbDictationSubtitleText != null)
+                {
+                    _kbDictationSubtitleText.Text =
+                        "Надиктуйте простым языком про ваши программы и аккаунты с телефонами\u00A0— пароли сразу перехватываются и шифруются в локальный сейф Windows.";
+                }
+            }
+            else
+            {
+                _kbAsrModeText.Text = "Облачное распознавание";
+                _kbAsrModeText.Foreground = StudioTokens.Brush(StudioTokens.RoleTelegramInk);
+                _kbAsrModePill.Background = StudioTokens.Brush(StudioTokens.RoleTelegramSurface);
+                _kbAsrModePill.BorderBrush = StudioTokens.Brush(StudioTokens.SkyBorder);
+                if (_kbDictationSubtitleText != null)
+                {
+                    _kbDictationSubtitleText.Text =
+                        "Распознавание речи идёт через облако\u00A0— надиктуйте программы и логины, а пароли лучше впишите текстом или в блок ниже (они шифруются локально).";
+                }
+            }
+        }
+
+        private void OnKbSearchTextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (_isQaSnapshotMode)
+            {
+                RenderKbListItems();
+                return;
+            }
+            if (_kbSearchDebounceTimer == null)
+            {
+                _kbSearchDebounceTimer = new DispatcherTimer
+                {
+                    Interval = TimeSpan.FromMilliseconds(120.0)
+                };
+                _kbSearchDebounceTimer.Tick += delegate
+                {
+                    if (_kbSearchDebounceTimer != null) _kbSearchDebounceTimer.Stop();
+                    if (!_isClosed) RenderKbListItems();
+                };
+            }
+            _kbSearchDebounceTimer.Stop();
+            _kbSearchDebounceTimer.Start();
+        }
 
         private void LoadKbDocumentSafe()
         {
             if (_isQaSnapshotMode) return;
             try
             {
-                _kbCachedDoc = PersonalKnowledgeBase.Load();
+                PersonalKbDocument doc = PersonalKnowledgeBase.Load();
+                _kbCachedDoc = doc ?? new PersonalKbDocument();
             }
             catch (Exception ex)
             {
@@ -3863,9 +4190,38 @@ namespace DeskDiveTray
             RefreshProceduralSkillsCountUi();
         }
 
+        private void RefreshKbListFromDiskAsync()
+        {
+            if (_isQaSnapshotMode) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                PersonalKbDocument doc = new PersonalKbDocument();
+                try
+                {
+                    PersonalKbDocument loaded = PersonalKnowledgeBase.Load();
+                    if (loaded != null) doc = loaded;
+                }
+                catch { }
+
+                int skillsCnt = 0;
+                try { skillsCnt = ProceduralSkillMemory.GetCount(); } catch { skillsCnt = 0; }
+
+                if (_isClosed) return;
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_isClosed) return;
+                    _kbCachedDoc = doc;
+                    _cachedSkillsCount = skillsCnt;
+                    RenderKbListItems();
+                    ApplyCachedProceduralSkillsCountUi();
+                }));
+            });
+        }
+
         private void OnWindowsAutoStartToggled(bool enable)
         {
             if (_isQaSnapshotMode || _suppressAutoStartToggle) return;
+            _autoStartTouchedByUser = true;
 
             string err;
             bool ok = false;
@@ -3880,8 +4236,9 @@ namespace DeskDiveTray
 
             if (ok)
             {
+                _cachedAutoStartEnabled = enable;
                 SetFooterStatus(enable
-                    ? "Автозапуск с Windows включён (независимо от AntiGravity/IDE)."
+                    ? "Автозапуск с Windows включён."
                     : "Автозапуск с Windows отключён.");
             }
             else
@@ -3893,26 +4250,28 @@ namespace DeskDiveTray
                     finally { _suppressAutoStartToggle = false; }
                 }
                 SetFooterStatus("Не удалось изменить автозапуск: " +
-                    (string.IsNullOrWhiteSpace(err) ? "ошибка реестра" : SecurityPolicy.ScrubSecretsForLog(err)));
+                    (string.IsNullOrWhiteSpace(err) ? "ошибка доступа" : SecurityPolicy.ScrubSecretsForLog(err)));
+            }
+        }
+
+        private void ApplyCachedProceduralSkillsCountUi()
+        {
+            if (_skillsCountBadgeText != null)
+            {
+                _skillsCountBadgeText.Text = FormatSkillsCountRu(_cachedSkillsCount);
             }
         }
 
         private void RefreshProceduralSkillsCountUi()
         {
-            int count = 0;
-            if (_isQaSnapshotMode)
+            int count = _cachedSkillsCount;
+            if (!_isQaSnapshotMode)
             {
-                count = 2;
-            }
-            else
-            {
-                try { count = ProceduralSkillMemory.GetCount(); } catch { count = 0; }
+                try { count = ProceduralSkillMemory.GetCount(); } catch { count = _cachedSkillsCount; }
+                _cachedSkillsCount = count;
             }
 
-            if (_skillsCountBadgeText != null)
-            {
-                _skillsCountBadgeText.Text = FormatSkillsCountRu(count);
-            }
+            ApplyCachedProceduralSkillsCountUi();
         }
 
         private static string FormatSkillsCountRu(int count)
@@ -3920,18 +4279,9 @@ namespace DeskDiveTray
             if (count <= 0) return "0 алгоритмов";
             int mod100 = count % 100;
             int mod10 = count % 10;
-            if (mod100 >= 11 && mod100 <= 14)
-            {
-                return count.ToString(CultureInfo.InvariantCulture) + " алгоритмов";
-            }
-            if (mod10 == 1)
-            {
-                return count.ToString(CultureInfo.InvariantCulture) + " алгоритм";
-            }
-            if (mod10 >= 2 && mod10 <= 4)
-            {
-                return count.ToString(CultureInfo.InvariantCulture) + " алгоритма";
-            }
+            if (mod100 >= 11 && mod100 <= 14) return count.ToString(CultureInfo.InvariantCulture) + " алгоритмов";
+            if (mod10 == 1) return count.ToString(CultureInfo.InvariantCulture) + " алгоритм";
+            if (mod10 >= 2 && mod10 <= 4) return count.ToString(CultureInfo.InvariantCulture) + " алгоритма";
             return count.ToString(CultureInfo.InvariantCulture) + " алгоритмов";
         }
 
@@ -3955,12 +4305,12 @@ namespace DeskDiveTray
 
             if (ok)
             {
-                ShowKbStatusBanner(true, "Выученные алгоритмы полностью очищены.");
+                ShowKbStatusBanner(true, "Выученные алгоритмы очищены.");
                 SetFooterStatus("Память выученных алгоритмов очищена.");
             }
             else
             {
-                ShowKbStatusBanner(false, "Ошибка очистки алгоритмов: " +
+                ShowKbStatusBanner(false, "Не удалось очистить алгоритмы: " +
                     (string.IsNullOrWhiteSpace(err) ? "неизвестная ошибка" : SecurityPolicy.ScrubSecretsForLog(err)));
             }
         }
@@ -3982,18 +4332,9 @@ namespace DeskDiveTray
             if (count <= 0) return "Пусто";
             int mod100 = count % 100;
             int mod10 = count % 10;
-            if (mod100 >= 11 && mod100 <= 14)
-            {
-                return count.ToString(CultureInfo.InvariantCulture) + " записей";
-            }
-            if (mod10 == 1)
-            {
-                return count.ToString(CultureInfo.InvariantCulture) + " запись";
-            }
-            if (mod10 >= 2 && mod10 <= 4)
-            {
-                return count.ToString(CultureInfo.InvariantCulture) + " записи";
-            }
+            if (mod100 >= 11 && mod100 <= 14) return count.ToString(CultureInfo.InvariantCulture) + " записей";
+            if (mod10 == 1) return count.ToString(CultureInfo.InvariantCulture) + " запись";
+            if (mod10 >= 2 && mod10 <= 4) return count.ToString(CultureInfo.InvariantCulture) + " записи";
             return count.ToString(CultureInfo.InvariantCulture) + " записей";
         }
 
@@ -4017,10 +4358,7 @@ namespace DeskDiveTray
             for (int i = 0; i < fields.Length; i++)
             {
                 string f = fields[i];
-                if (!string.IsNullOrEmpty(f) && f.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    return true;
-                }
+                if (!string.IsNullOrEmpty(f) && f.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0) return true;
             }
             return false;
         }
@@ -4061,6 +4399,16 @@ namespace DeskDiveTray
             return category.Trim();
         }
 
+        private static int DefaultPriorityForAccountRole(string role)
+        {
+            string r = (role ?? string.Empty).Trim().ToLowerInvariant();
+            if (r == KbAccountEntry.RolePrimary) return 100;
+            if (r == KbAccountEntry.RoleTelegram) return 70;
+            if (r == KbAccountEntry.RoleWork) return 60;
+            if (r == KbAccountEntry.RoleBackupDoNotUse) return 10;
+            return 50;
+        }
+
         private void RenderKbListItems()
         {
             PersonalKbDocument doc = _kbCachedDoc;
@@ -4084,6 +4432,25 @@ namespace DeskDiveTray
 
             if (doc != null)
             {
+                // Show accounts first so primary / Telegram / backup roles are immediately scannable
+                if ((filter == "all" || filter == "account") && doc.Accounts != null)
+                {
+                    for (int i = 0; i < doc.Accounts.Count; i++)
+                    {
+                        KbAccountEntry acc = doc.Accounts[i];
+                        if (acc == null) continue;
+                        string svcText = JoinCompactList(acc.Services, 3);
+                        string title = string.IsNullOrWhiteSpace(acc.Alias) ? (acc.Login ?? "(аккаунт)") : acc.Alias.Trim();
+                        string roleStr = (acc.AccountRole ?? string.Empty).Trim().ToLowerInvariant();
+                        if (!MatchesKbSearch(searchQuery, title, svcText, acc.Login, acc.PhoneNumber, acc.Notes, roleStr, "аккаунт", "сейф", "основной", "резерв", "telegram"))
+                        {
+                            continue;
+                        }
+                        _kbListView.Items.Add(BuildKbAccountRowItem(acc, title, svcText));
+                        shownCount++;
+                    }
+                }
+
                 if ((filter == "all" || filter == "app") && doc.Apps != null)
                 {
                     for (int i = 0; i < doc.Apps.Count; i++)
@@ -4101,18 +4468,10 @@ namespace DeskDiveTray
                         string details = JoinNonEmpty(" · ",
                             string.IsNullOrEmpty(aliasSummary) ? string.Empty : ("синонимы: " + aliasSummary),
                             app.TargetPath,
-                            app.WindowTitleHint,
                             app.Notes);
                         _kbListView.Items.Add(BuildKbListRowItem(
-                            "app",
-                            app.Id,
-                            "Приложение",
-                            StudioTokens.EmeraldBright,
-                            title,
-                            details,
-                            kindLabel,
-                            StudioTokens.InkSecondary,
-                            false));
+                            "app", app.Id, "Приложение", StudioTokens.RolePrimarySurface, StudioTokens.RolePrimaryInk,
+                            title, details, kindLabel, StudioTokens.AppInkSecondary));
                         shownCount++;
                     }
                 }
@@ -4130,21 +4489,10 @@ namespace DeskDiveTray
                         {
                             continue;
                         }
-                        string launchDetail = FormatPluginLaunchDetail(plg.HowToOpen, plg.PathOrCommand);
-                        string details = JoinNonEmpty(" · ",
-                            launchDetail,
-                            plg.Purpose,
-                            aliasSummary);
+                        string details = JoinNonEmpty(" · ", FormatPluginLaunchDetail(plg.HowToOpen, plg.PathOrCommand), plg.Purpose, aliasSummary);
                         _kbListView.Items.Add(BuildKbListRowItem(
-                            "plugin",
-                            plg.Id,
-                            "Плагин",
-                            StudioTokens.SkyBright,
-                            title,
-                            details,
-                            tool,
-                            StudioTokens.SkyBright,
-                            false));
+                            "plugin", plg.Id, "Плагин", StudioTokens.RoleTelegramSurface, StudioTokens.RoleTelegramInk,
+                            title, details, tool, StudioTokens.RoleTelegramInk));
                         shownCount++;
                     }
                 }
@@ -4162,49 +4510,10 @@ namespace DeskDiveTray
                         {
                             continue;
                         }
-                        string details = JoinNonEmpty(" · ",
-                            cnt.HandleOrChatName,
-                            cnt.AccountHint,
-                            cnt.Notes,
-                            aliasSummary);
+                        string details = JoinNonEmpty(" · ", cnt.HandleOrChatName, cnt.AccountHint, cnt.Notes);
                         _kbListView.Items.Add(BuildKbListRowItem(
-                            "contact",
-                            cnt.Id,
-                            "Контакт",
-                            StudioTokens.WakeTealBright,
-                            title,
-                            details,
-                            messenger,
-                            StudioTokens.WakeTealBright,
-                            false));
-                        shownCount++;
-                    }
-                }
-
-                if ((filter == "all" || filter == "account") && doc.Accounts != null)
-                {
-                    for (int i = 0; i < doc.Accounts.Count; i++)
-                    {
-                        KbAccountEntry acc = doc.Accounts[i];
-                        if (acc == null) continue;
-                        string svcText = JoinCompactList(acc.Services, 3);
-                        string title = string.IsNullOrWhiteSpace(acc.Alias) ? (acc.Login ?? "(аккаунт)") : acc.Alias.Trim();
-                        if (!MatchesKbSearch(searchQuery, title, svcText, acc.Login, acc.Notes, "аккаунт", "сейф"))
-                        {
-                            continue;
-                        }
-                        string pwDisplay = acc.HasPassword ? "пароль: ••••••" : "без пароля";
-                        string details = JoinNonEmpty(" · ", svcText, acc.Login, pwDisplay, acc.Notes);
-                        _kbListView.Items.Add(BuildKbListRowItem(
-                            "account",
-                            acc.Id,
-                            "Аккаунт",
-                            StudioTokens.AmberBright,
-                            title,
-                            details,
-                            acc.HasPassword ? "•••••• Сейф" : "логин",
-                            acc.HasPassword ? StudioTokens.EmeraldBright : StudioTokens.InkMuted,
-                            acc.HasPassword));
+                            "contact", cnt.Id, "Контакт", StudioTokens.RoleWorkSurface, StudioTokens.RoleWorkInk,
+                            title, details, messenger, StudioTokens.AppInkSecondary));
                         shownCount++;
                     }
                 }
@@ -4225,15 +4534,8 @@ namespace DeskDiveTray
                         }
                         string details = JoinNonEmpty(" · ", fact.Value, tagSummary);
                         _kbListView.Items.Add(BuildKbListRowItem(
-                            "fact",
-                            fact.Id,
-                            "Факт",
-                            StudioTokens.CalmHintInk,
-                            title,
-                            details,
-                            categoryLabel,
-                            StudioTokens.InkMuted,
-                            false));
+                            "fact", fact.Id, "Факт", StudioTokens.AppSurfaceSubtle, StudioTokens.AppInkSecondary,
+                            title, details, categoryLabel, StudioTokens.AppInkMuted));
                         shownCount++;
                     }
                 }
@@ -4252,7 +4554,7 @@ namespace DeskDiveTray
                 string emptyMsg;
                 if (totalCount == 0)
                 {
-                    emptyMsg = "База знаний пуста. Расскажите о себе выше и нажмите «Собрать базу ИИ» или «Сканировать ПК».";
+                    emptyMsg = "База пока пуста. Нажмите «Надиктовать всё», опишите аккаунты или нажмите «Сканировать ПК».";
                 }
                 else if (!string.IsNullOrEmpty(searchQuery))
                 {
@@ -4270,13 +4572,247 @@ namespace DeskDiveTray
                     {
                         Text = emptyMsg,
                         FontFamily = StudioTokens.UiFont,
-                        FontSize = 11.5,
-                        Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
+                        FontSize = 12.5,
+                        Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted),
                         TextWrapping = TextWrapping.Wrap,
                         HorizontalAlignment = HorizontalAlignment.Center,
-                        Margin = new Thickness(8, 28, 8, 28)
+                        Margin = new Thickness(12, 32, 12, 32)
                     }
                 });
+            }
+        }
+
+        private ListViewItem BuildKbAccountRowItem(KbAccountEntry acc, string title, string svcText)
+        {
+            string role = (acc.AccountRole ?? KbAccountEntry.RoleSecondary).Trim().ToLowerInvariant();
+            bool isBackup = acc.DoNotUseByDefault || role == KbAccountEntry.RoleBackupDoNotUse;
+            bool isPrimary = !isBackup && role == KbAccountEntry.RolePrimary;
+            bool isTelegram = !isBackup && role == KbAccountEntry.RoleTelegram;
+            bool isWork = !isBackup && role == KbAccountEntry.RoleWork;
+
+            Color badgeBg;
+            Color badgeInk;
+            string roleLabel;
+            Geometry roleIcon = null;
+
+            if (isPrimary)
+            {
+                badgeBg = StudioTokens.RolePrimarySurface;
+                badgeInk = StudioTokens.RolePrimaryInk;
+                roleLabel = "Основной";
+                roleIcon = StudioTokens.StarPrimaryGeometry;
+            }
+            else if (isBackup)
+            {
+                badgeBg = StudioTokens.RoleBackupSurface;
+                badgeInk = StudioTokens.RoleBackupInk;
+                roleLabel = "Резерв";
+                roleIcon = StudioTokens.BanBackupGeometry;
+            }
+            else if (isTelegram)
+            {
+                badgeBg = StudioTokens.RoleTelegramSurface;
+                badgeInk = StudioTokens.RoleTelegramInk;
+                roleLabel = "Telegram";
+            }
+            else if (isWork)
+            {
+                badgeBg = StudioTokens.RoleWorkSurface;
+                badgeInk = StudioTokens.RoleWorkInk;
+                roleLabel = "Рабочий";
+            }
+            else
+            {
+                badgeBg = StudioTokens.AppSurfaceSubtle;
+                badgeInk = StudioTokens.AppInkSecondary;
+                roleLabel = "Аккаунт";
+            }
+
+            var grid = new Grid { MinHeight = 40.0, Margin = new Thickness(2, 2, 2, 2) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(114.0) }); // Role badge
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(154.0) }); // Alias
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) }); // Login / Phone / Services
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // Vault lock pill
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(92.0) }); // Inline role switch
+
+            // Role badge with vector icon
+            var roleStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            if (roleIcon != null)
+            {
+                roleStack.Children.Add(new System.Windows.Shapes.Path
+                {
+                    Data = roleIcon,
+                    Stroke = StudioTokens.Brush(badgeInk),
+                    StrokeThickness = 1.4,
+                    Width = 11.0,
+                    Height = 11.0,
+                    Margin = new Thickness(0, 0, 5, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+            }
+            roleStack.Children.Add(new TextBlock
+            {
+                Text = roleLabel,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 12.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(badgeInk),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            var rolePill = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                Background = StudioTokens.Brush(badgeBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.ColorFromHex(0x55, badgeInk.R, badgeInk.G, badgeInk.B)),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8, 3, 8, 3),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = roleStack
+            };
+            Grid.SetColumn(rolePill, 0);
+            grid.Children.Add(rolePill);
+
+            var titleText = new TextBlock
+            {
+                Text = title ?? string.Empty,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 13.0,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = StudioTokens.Brush(isBackup ? StudioTokens.AppInkMuted : StudioTokens.AppInkPrimary),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 0, 10, 0)
+            };
+            Grid.SetColumn(titleText, 1);
+            grid.Children.Add(titleText);
+
+            string detailLine = JoinNonEmpty(" · ", acc.Login, acc.PhoneNumber, svcText);
+            var detailGrid = new Grid
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 10, 0)
+            };
+            detailGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            detailGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+            if (!string.IsNullOrWhiteSpace(acc.PhoneNumber))
+            {
+                var phoneIcon = new System.Windows.Shapes.Path
+                {
+                    Data = StudioTokens.PhoneIconGeometry,
+                    Stroke = StudioTokens.Brush(StudioTokens.AppInkMuted),
+                    StrokeThickness = 1.3,
+                    Width = 12.0,
+                    Height = 12.0,
+                    Margin = new Thickness(0, 0, 5, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                Grid.SetColumn(phoneIcon, 0);
+                detailGrid.Children.Add(phoneIcon);
+            }
+            var detailText = new TextBlock
+            {
+                Text = detailLine,
+                FontFamily = StudioTokens.UiFont,
+                FontSize = 12.5,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            Grid.SetColumn(detailText, 1);
+            detailGrid.Children.Add(detailText);
+            Grid.SetColumn(detailGrid, 2);
+            grid.Children.Add(detailGrid);
+
+            if (acc.HasPassword)
+            {
+                var vaultStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                vaultStack.Children.Add(new System.Windows.Shapes.Path
+                {
+                    Data = StudioTokens.LockVaultGeometry,
+                    Stroke = StudioTokens.Brush(StudioTokens.RolePrimaryInk),
+                    StrokeThickness = 1.4,
+                    Width = 11.0,
+                    Height = 11.0,
+                    Margin = new Thickness(0, 0, 4, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                vaultStack.Children.Add(new TextBlock
+                {
+                    Text = "Сейф",
+                    FontFamily = StudioTokens.UiFont,
+                    FontSize = 12.0,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = StudioTokens.Brush(StudioTokens.RolePrimaryInk)
+                });
+                var vaultPill = new Border
+                {
+                    CornerRadius = new CornerRadius(6),
+                    Background = StudioTokens.Brush(StudioTokens.RolePrimarySurface),
+                    BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder),
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(8, 3, 8, 3),
+                    Margin = new Thickness(0, 0, 8, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = vaultStack
+                };
+                Grid.SetColumn(vaultPill, 3);
+                grid.Children.Add(vaultPill);
+            }
+
+            // Inline 1-click role toggle (Primary <-> Backup)
+            string accId = acc.Id ?? string.Empty;
+            string toggleLabel = isPrimary ? "В резерв" : "Основной";
+            string targetRole = isPrimary ? KbAccountEntry.RoleBackupDoNotUse : KbAccountEntry.RolePrimary;
+            bool targetDoNotUse = isPrimary;
+
+            var roleToggleBtn = new SettingsPillButton(toggleLabel, false, false);
+            roleToggleBtn.MinHeight = 26.0;
+            roleToggleBtn.MinWidth = 88.0;
+            roleToggleBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
+            roleToggleBtn.Padding = new Thickness(9, 3, 9, 3);
+            roleToggleBtn.ToolTip = isPrimary
+                ? "Перевести в резерв\u00A0— Skydive не будет использовать аккаунт без прямого запроса"
+                : "Сделать основным аккаунтом по умолчанию";
+            roleToggleBtn.Clicked += delegate { OnToggleAccountRoleClicked(accId, title, targetRole, targetDoNotUse); };
+            Grid.SetColumn(roleToggleBtn, 4);
+            grid.Children.Add(roleToggleBtn);
+
+            return new ListViewItem
+            {
+                Tag = new KbRowTag { Category = "account", Id = acc.Id, DisplayName = title },
+                Content = grid
+            };
+        }
+
+        private void OnToggleAccountRoleClicked(string accountId, string displayName, string nextRole, bool doNotUseByDefault)
+        {
+            if (_isQaSnapshotMode || string.IsNullOrWhiteSpace(accountId)) return;
+            DisarmKbWipeConfirm();
+
+            string err;
+            bool ok = false;
+            try
+            {
+                ok = PersonalKnowledgeBase.SetAccountRoleAndPriority(accountId, nextRole, doNotUseByDefault, out err);
+            }
+            catch (Exception ex)
+            {
+                err = SecurityPolicy.ScrubSecretsForLog(ex.Message);
+            }
+
+            RefreshKbListFromDisk();
+            if (ok)
+            {
+                string msg = doNotUseByDefault
+                    ? ("Аккаунт «" + displayName + "» переведён в резерв (не используется по умолчанию).")
+                    : ("Аккаунт «" + displayName + "» назначен основным по умолчанию.");
+                ShowKbStatusBanner(true, msg);
+                SetFooterStatus(msg);
+            }
+            else
+            {
+                ShowKbStatusBanner(false, "Не удалось обновить роль: " + (string.IsNullOrWhiteSpace(err) ? "ошибка" : err));
             }
         }
 
@@ -4284,35 +4820,35 @@ namespace DeskDiveTray
             string categoryKey,
             string entryId,
             string categoryLabelRu,
-            Color categoryAccent,
+            Color badgeBg,
+            Color badgeInk,
             string title,
             string details,
             string rightTag,
-            Color rightTagAccent,
-            bool highlightRightPill)
+            Color rightTagAccent)
         {
-            var grid = new Grid { Margin = new Thickness(2, 1, 2, 1) };
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(82.0) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(160.0) });
+            var grid = new Grid { MinHeight = 38.0, Margin = new Thickness(2, 2, 2, 2) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(114.0) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(154.0) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var catPill = new Border
             {
-                CornerRadius = new CornerRadius(5),
-                Background = StudioTokens.Brush(StudioTokens.ColorFromHex(0x28, categoryAccent.R, categoryAccent.G, categoryAccent.B)),
-                BorderBrush = StudioTokens.Brush(StudioTokens.ColorFromHex(0x66, categoryAccent.R, categoryAccent.G, categoryAccent.B)),
+                CornerRadius = new CornerRadius(6),
+                Background = StudioTokens.Brush(badgeBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.ColorFromHex(0x48, badgeInk.R, badgeInk.G, badgeInk.B)),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(6, 1, 6, 1),
+                Padding = new Thickness(8, 3, 8, 3),
                 HorizontalAlignment = HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = new TextBlock
                 {
                     Text = categoryLabelRu ?? string.Empty,
                     FontFamily = StudioTokens.UiFont,
-                    FontSize = 10.0,
+                    FontSize = 12.0,
                     FontWeight = FontWeights.SemiBold,
-                    Foreground = StudioTokens.Brush(categoryAccent)
+                    Foreground = StudioTokens.Brush(badgeInk)
                 }
             };
             Grid.SetColumn(catPill, 0);
@@ -4322,12 +4858,12 @@ namespace DeskDiveTray
             {
                 Text = title ?? string.Empty,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
+                FontSize = 13.0,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                Margin = new Thickness(0, 0, 8, 0)
+                Margin = new Thickness(0, 0, 10, 0)
             };
             Grid.SetColumn(titleText, 1);
             grid.Children.Add(titleText);
@@ -4336,11 +4872,11 @@ namespace DeskDiveTray
             {
                 Text = details ?? string.Empty,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.0,
-                Foreground = StudioTokens.Brush(StudioTokens.InkSecondary),
+                FontSize = 12.5,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkSecondary),
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                Margin = new Thickness(0, 0, 8, 0)
+                Margin = new Thickness(0, 0, 10, 0)
             };
             Grid.SetColumn(detailText, 2);
             grid.Children.Add(detailText);
@@ -4349,21 +4885,19 @@ namespace DeskDiveTray
             {
                 var rightPill = new Border
                 {
-                    CornerRadius = new CornerRadius(5),
-                    Background = StudioTokens.Brush(highlightRightPill ? StudioTokens.EmeraldSurface : StudioTokens.BadgeBg),
-                    BorderBrush = StudioTokens.Brush(highlightRightPill
-                        ? StudioTokens.EmeraldBorder
-                        : StudioTokens.ColorFromHex(0x48, rightTagAccent.R, rightTagAccent.G, rightTagAccent.B)),
+                    CornerRadius = new CornerRadius(6),
+                    Background = StudioTokens.Brush(StudioTokens.AppSurfaceSubtle),
+                    BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderHairline),
                     BorderThickness = new Thickness(1),
-                    Padding = new Thickness(6, 1, 6, 1),
+                    Padding = new Thickness(8, 3, 8, 3),
                     HorizontalAlignment = HorizontalAlignment.Right,
                     VerticalAlignment = VerticalAlignment.Center,
                     Child = new TextBlock
                     {
                         Text = rightTag.Trim(),
                         FontFamily = StudioTokens.MonoFont,
-                        FontSize = 10.0,
-                        FontWeight = FontWeights.SemiBold,
+                        FontSize = 12.0,
+                        FontWeight = FontWeights.Medium,
                         Foreground = StudioTokens.Brush(rightTagAccent)
                     }
                 };
@@ -4373,12 +4907,7 @@ namespace DeskDiveTray
 
             return new ListViewItem
             {
-                Tag = new KbRowTag
-                {
-                    Category = categoryKey,
-                    Id = entryId,
-                    DisplayName = title
-                },
+                Tag = new KbRowTag { Category = categoryKey, Id = entryId, DisplayName = title },
                 Content = grid
             };
         }
@@ -4415,15 +4944,15 @@ namespace DeskDiveTray
 
             if (ok)
             {
-                _kbStatusBanner.Background = StudioTokens.Brush(StudioTokens.EmeraldSurface);
+                _kbStatusBanner.Background = StudioTokens.Brush(StudioTokens.RolePrimarySurface);
                 _kbStatusBanner.BorderBrush = StudioTokens.Brush(StudioTokens.EmeraldBorder);
-                _kbStatusBannerText.Foreground = StudioTokens.Brush(StudioTokens.EmeraldBright);
+                _kbStatusBannerText.Foreground = StudioTokens.Brush(StudioTokens.RolePrimaryInk);
             }
             else
             {
-                _kbStatusBanner.Background = StudioTokens.Brush(StudioTokens.CoralSurface);
+                _kbStatusBanner.Background = StudioTokens.Brush(StudioTokens.RoleBackupSurface);
                 _kbStatusBanner.BorderBrush = StudioTokens.Brush(StudioTokens.CoralBorder);
-                _kbStatusBannerText.Foreground = StudioTokens.Brush(StudioTokens.CoralBright);
+                _kbStatusBannerText.Foreground = StudioTokens.Brush(StudioTokens.RoleBackupInk);
             }
         }
 
@@ -4432,7 +4961,7 @@ namespace DeskDiveTray
             if (_kbCompileBtn != null)
             {
                 _kbCompileBtn.SetDisabled(busy);
-                _kbCompileBtn.SetLabel(string.IsNullOrEmpty(compileLabel) ? "Собрать базу ИИ" : compileLabel);
+                _kbCompileBtn.SetLabel(string.IsNullOrEmpty(compileLabel) ? "Разобрать и сохранить" : compileLabel);
             }
             if (_kbScanPcBtn != null)
             {
@@ -4454,10 +4983,7 @@ namespace DeskDiveTray
                 try { _kbWipeResetTimer.Stop(); } catch { }
                 _kbWipeResetTimer = null;
             }
-            if (_kbWipeBtn != null)
-            {
-                _kbWipeBtn.SetLabel("Очистить");
-            }
+            if (_kbWipeBtn != null) _kbWipeBtn.SetLabel("Очистить");
         }
 
         private void OnKbCompileClicked()
@@ -4467,12 +4993,12 @@ namespace DeskDiveTray
             string rawPrompt = (_kbPromptBox != null ? _kbPromptBox.Text : string.Empty).Trim();
             if (string.IsNullOrEmpty(rawPrompt))
             {
-                ShowKbStatusBanner(false, "Опишите приложения, плагины, контакты или аккаунты перед сборкой базы.");
+                ShowKbStatusBanner(false, "Надиктуйте или напишите текст о своих аккаунтах, программах или контактах.");
                 return;
             }
 
-            SetKbButtonsBusy(true, "Сборка ИИ…", "Сканировать ПК");
-            ShowKbStatusBanner(true, "Перехватываю пароли локально в сейф Windows и собираю базу знаний через ИИ…");
+            SetKbButtonsBusy(true, "Разбираю…", "Сканировать ПК");
+            ShowKbStatusBanner(true, "Перехватываю пароли в локальный сейф Windows и разбираю записи…");
 
             UserSettings settingsSnap = CloneSettings(_workingSettings);
             CancellationToken token = _liveOpCts != null ? _liveOpCts.Token : CancellationToken.None;
@@ -4489,20 +5015,33 @@ namespace DeskDiveTray
                     res = new KbCompileResult
                     {
                         Ok = false,
-                        SummaryRu = "Ошибка сборки базы знаний.",
+                        SummaryRu = "Не удалось подключиться к модели.",
                         ErrorDetail = SecurityPolicy.ScrubSecretsForLog(ex.Message)
                     };
+                }
+
+                // Automatic offline deterministic fallback when no LLM key/bridge is available
+                if (res == null || !res.Ok)
+                {
+                    try
+                    {
+                        KbCompileResult localRes = PersonalKnowledgeBase.CompileFromDictationLocalOnly(rawPrompt);
+                        if (localRes != null && localRes.Ok)
+                        {
+                            res = localRes;
+                        }
+                    }
+                    catch { }
                 }
 
                 if (_isClosed) return;
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     if (_isClosed) return;
-                    SetKbButtonsBusy(false, "Собрать базу ИИ", "Сканировать ПК");
+                    SetKbButtonsBusy(false, "Разобрать и сохранить", "Сканировать ПК");
 
                     if (res != null && res.Ok)
                     {
-                        // Immediately wipe raw prompt so any typed password never lingers in UI memory
                         if (_kbPromptBox != null) _kbPromptBox.Text = string.Empty;
                         RefreshKbListFromDisk();
 
@@ -4510,25 +5049,20 @@ namespace DeskDiveTray
                             ? res.SummaryRu
                             : string.Format(
                                 CultureInfo.InvariantCulture,
-                                "База обновлена · Прил: {0}, плагины: {1}, контакты: {2}, аккаунты: {3} (в сейфе: {4}), факты: {5}",
-                                res.AddedOrUpdatedApps,
-                                res.AddedOrUpdatedPlugins,
-                                res.AddedOrUpdatedContacts,
+                                "Сохранено · Аккаунтов: {0} (в сейфе: {1}), приложений: {2}, контактов: {3}, фактов: {4}",
                                 res.AddedOrUpdatedAccounts,
                                 res.VaultedPasswordsCount,
+                                res.AddedOrUpdatedApps,
+                                res.AddedOrUpdatedContacts,
                                 res.AddedOrUpdatedFacts);
-                        if (!string.IsNullOrWhiteSpace(res.UsedModel))
-                        {
-                            summary = summary + " · " + res.UsedModel.Trim();
-                        }
                         ShowKbStatusBanner(true, summary);
-                        SetFooterStatus("Персональная база знаний обновлена и сохранена локально.");
+                        SetFooterStatus("Данные сохранены локально на этом ПК.");
                     }
                     else
                     {
                         string errMsg = (res != null && !string.IsNullOrWhiteSpace(res.SummaryRu))
                             ? res.SummaryRu
-                            : "Не удалось собрать базу знаний через ИИ.";
+                            : "Не удалось разобрать текст. Попробуйте добавить аккаунт через форму ниже.";
                         if (res != null && !string.IsNullOrWhiteSpace(res.ErrorDetail))
                         {
                             errMsg = errMsg + " (" + SecurityPolicy.ScrubSecretsForLog(res.ErrorDetail) + ")";
@@ -4543,8 +5077,8 @@ namespace DeskDiveTray
         {
             if (_isQaSnapshotMode) return;
             DisarmKbWipeConfirm();
-            SetKbButtonsBusy(true, "Собрать базу ИИ", "Сканирование…");
-            ShowKbStatusBanner(true, "Сканирую ярлыки меню Пуск, рабочий стол, браузеры и открытые окна…");
+            SetKbButtonsBusy(true, "Разобрать и сохранить", "Сканирование…");
+            ShowKbStatusBanner(true, "Ищу установленные программы и открытые браузеры на этом ПК…");
 
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -4566,7 +5100,7 @@ namespace DeskDiveTray
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     if (_isClosed) return;
-                    SetKbButtonsBusy(false, "Собрать базу ИИ", "Сканировать ПК");
+                    SetKbButtonsBusy(false, "Разобрать и сохранить", "Сканировать ПК");
                     RefreshKbListFromDisk();
 
                     if (res != null && res.Ok)
@@ -4579,7 +5113,7 @@ namespace DeskDiveTray
                                 res.DiscoveredTotal,
                                 res.AddedCount);
                         ShowKbStatusBanner(true, msg);
-                        SetFooterStatus("Сканирование окружения ПК завершено.");
+                        SetFooterStatus("Программы этого ПК добавлены в базу.");
                     }
                     else
                     {
@@ -4587,7 +5121,7 @@ namespace DeskDiveTray
                             false,
                             (res != null && !string.IsNullOrWhiteSpace(res.SummaryRu))
                                 ? res.SummaryRu
-                                : "Не удалось просканировать окружение ПК.");
+                                : "Не удалось просканировать программы ПК.");
                     }
                 }));
             });
@@ -4601,7 +5135,7 @@ namespace DeskDiveTray
             {
                 var dlg = new Microsoft.Win32.OpenFileDialog
                 {
-                    Title = "Импорт персональной базы знаний (JSON)",
+                    Title = "Импорт базы знаний (JSON)",
                     Filter = "JSON файлы (*.json)|*.json|Все файлы (*.*)|*.*",
                     CheckFileExists = true,
                     Multiselect = false
@@ -4613,14 +5147,14 @@ namespace DeskDiveTray
                 string fullPath = Path.GetFullPath(dlg.FileName);
                 if (SecurityPolicy.HasReparsePointInHierarchy(fullPath))
                 {
-                    ShowKbStatusBanner(false, "Импорт отклонён: путь содержит символическую ссылку или junction.");
+                    ShowKbStatusBanner(false, "Импорт отклонён: путь содержит символическую ссылку.");
                     return;
                 }
 
                 var fi = new FileInfo(fullPath);
                 if (!fi.Exists || fi.Length <= 0L || fi.Length > 4L * 1024L * 1024L)
                 {
-                    ShowKbStatusBanner(false, "Файл импорта пустой или превышает допустимый размер (4 МБ).");
+                    ShowKbStatusBanner(false, "Файл пустой или больше 4 МБ.");
                     return;
                 }
 
@@ -4631,18 +5165,18 @@ namespace DeskDiveTray
 
                 if (ok)
                 {
-                    ShowKbStatusBanner(true, "Импорт завершён: данные из «" + Path.GetFileName(fullPath) + "» объединены с базой.");
-                    SetFooterStatus("Записи импортированы в локальную базу знаний.");
+                    ShowKbStatusBanner(true, "Записи из «" + Path.GetFileName(fullPath) + "» добавлены в базу.");
+                    SetFooterStatus("Импорт базы выполнен.");
                 }
                 else
                 {
-                    ShowKbStatusBanner(false, "Ошибка импорта: " + (string.IsNullOrWhiteSpace(err) ? "некорректный JSON" : SecurityPolicy.ScrubSecretsForLog(err)));
+                    ShowKbStatusBanner(false, "Ошибка импорта: " + (string.IsNullOrWhiteSpace(err) ? "некорректный файл" : SecurityPolicy.ScrubSecretsForLog(err)));
                 }
             }
             catch (Exception ex)
             {
                 TrayLogger.Log("SETTINGS_KB_IMPORT_ERR: " + SecurityPolicy.ScrubSecretsForLog(ex.Message));
-                ShowKbStatusBanner(false, "Не удалось прочитать файл импорта.");
+                ShowKbStatusBanner(false, "Не удалось открыть файл импорта.");
             }
         }
 
@@ -4655,7 +5189,7 @@ namespace DeskDiveTray
                 string safeJson = PersonalKnowledgeBase.ExportSafeJsonWithoutPasswords();
                 var dlg = new Microsoft.Win32.SaveFileDialog
                 {
-                    Title = "Экспорт персональной базы знаний без паролей",
+                    Title = "Экспорт базы без паролей",
                     Filter = "JSON файлы (*.json)|*.json|Все файлы (*.*)|*.*",
                     FileName = "skydive_personal_kb_safe.json",
                     AddExtension = true,
@@ -4668,13 +5202,13 @@ namespace DeskDiveTray
                 string fullPath = Path.GetFullPath(dlg.FileName);
                 if (SecurityPolicy.HasReparsePointInHierarchy(fullPath))
                 {
-                    ShowKbStatusBanner(false, "Экспорт отклонён: путь содержит символическую ссылку или junction.");
+                    ShowKbStatusBanner(false, "Экспорт отклонён: путь содержит символическую ссылку.");
                     return;
                 }
 
                 File.WriteAllText(fullPath, safeJson ?? "{}", new System.Text.UTF8Encoding(false));
-                ShowKbStatusBanner(true, "Безопасный экспорт без паролей сохранён: " + Path.GetFileName(fullPath));
-                SetFooterStatus("База знаний экспортирована без паролей.");
+                ShowKbStatusBanner(true, "Копия без паролей сохранена: " + Path.GetFileName(fullPath));
+                SetFooterStatus("База сохранена в файл без паролей.");
             }
             catch (Exception ex)
             {
@@ -4687,28 +5221,18 @@ namespace DeskDiveTray
         {
             if (_isQaSnapshotMode) return;
 
-            // Dark-mode inline 2-click confirmation (no jarring light-mode Win32 MessageBox)
             if (!_kbWipeConfirmArmed)
             {
                 _kbWipeConfirmArmed = true;
-                if (_kbWipeBtn != null)
-                {
-                    _kbWipeBtn.SetLabel("Точно очистить?");
-                }
-                ShowKbStatusBanner(false, "Нажмите «Точно очистить?» ещё раз в течение 5 сек для удаления всей базы и сохранённых паролей.");
+                if (_kbWipeBtn != null) _kbWipeBtn.SetLabel("Точно очистить?");
+                ShowKbStatusBanner(false, "Нажмите «Точно очистить?» ещё раз в течение 5 сек для удаления базы и сохранённых паролей.");
 
                 if (_kbWipeResetTimer != null)
                 {
                     try { _kbWipeResetTimer.Stop(); } catch { }
                 }
-                _kbWipeResetTimer = new DispatcherTimer
-                {
-                    Interval = TimeSpan.FromSeconds(5.0)
-                };
-                _kbWipeResetTimer.Tick += delegate
-                {
-                    DisarmKbWipeConfirm();
-                };
+                _kbWipeResetTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5.0) };
+                _kbWipeResetTimer.Tick += delegate { DisarmKbWipeConfirm(); };
                 _kbWipeResetTimer.Start();
                 return;
             }
@@ -4733,12 +5257,12 @@ namespace DeskDiveTray
 
             if (ok)
             {
-                ShowKbStatusBanner(true, "Персональная база знаний и локальный сейф паролей полностью очищены.");
-                SetFooterStatus("Персональная база знаний очищена.");
+                ShowKbStatusBanner(true, "База и локальный сейф паролей полностью очищены.");
+                SetFooterStatus("Персональная база очищена.");
             }
             else
             {
-                ShowKbStatusBanner(false, "Ошибка очистки базы: " + (string.IsNullOrWhiteSpace(err) ? "неизвестная ошибка" : err));
+                ShowKbStatusBanner(false, "Не удалось очистить базу: " + (string.IsNullOrWhiteSpace(err) ? "ошибка" : err));
             }
         }
 
@@ -4747,19 +5271,22 @@ namespace DeskDiveTray
             if (_isQaSnapshotMode) return;
             DisarmKbWipeConfirm();
 
+            var roleOpt = _kbAccRoleCombo != null ? _kbAccRoleCombo.SelectedItem as OptionItem : null;
+            string role = roleOpt != null ? roleOpt.Value : KbAccountEntry.RolePrimary;
             string alias = (_kbAccAliasBox != null ? _kbAccAliasBox.Text : string.Empty).Trim();
             string servicesRaw = (_kbAccServicesBox != null ? _kbAccServicesBox.Text : string.Empty).Trim();
+            string phone = (_kbAccPhoneBox != null ? _kbAccPhoneBox.Text : string.Empty).Trim();
             string login = (_kbAccLoginBox != null ? _kbAccLoginBox.Text : string.Empty).Trim();
             string plainPassword = _kbAccPasswordBox != null ? _kbAccPasswordBox.Password : string.Empty;
 
-            if (string.IsNullOrEmpty(alias) && string.IsNullOrEmpty(login))
+            if (string.IsNullOrEmpty(alias) && string.IsNullOrEmpty(login) && string.IsNullOrEmpty(phone))
             {
-                ShowKbStatusBanner(false, "Укажите название или логин аккаунта для сохранения.");
+                ShowKbStatusBanner(false, "Укажите название, логин или телефон аккаунта.");
                 return;
             }
             if (string.IsNullOrEmpty(alias))
             {
-                alias = login;
+                alias = !string.IsNullOrEmpty(login) ? login : phone;
             }
 
             var servicesList = new List<string>();
@@ -4769,20 +5296,27 @@ namespace DeskDiveTray
                 for (int i = 0; i < parts.Length; i++)
                 {
                     string svc = parts[i].Trim();
-                    if (!string.IsNullOrEmpty(svc) && !servicesList.Contains(svc))
-                    {
-                        servicesList.Add(svc);
-                    }
+                    if (!string.IsNullOrEmpty(svc) && !servicesList.Contains(svc)) servicesList.Add(svc);
                 }
+            }
+            if (servicesList.Count == 0 && string.Equals(role, KbAccountEntry.RoleTelegram, StringComparison.OrdinalIgnoreCase))
+            {
+                servicesList.Add("telegram");
             }
 
             bool hasPw = !string.IsNullOrEmpty(plainPassword);
+            bool isBackup = string.Equals(role, KbAccountEntry.RoleBackupDoNotUse, StringComparison.OrdinalIgnoreCase);
+
             var entry = new KbAccountEntry
             {
                 Id = "acc_" + Guid.NewGuid().ToString("N").Substring(0, 8),
                 Alias = alias,
                 Services = servicesList,
                 Login = login,
+                PhoneNumber = phone,
+                AccountRole = role,
+                Priority = DefaultPriorityForAccountRole(role),
+                DoNotUseByDefault = isBackup,
                 Notes = string.Empty,
                 HasPassword = hasPw
             };
@@ -4798,24 +5332,24 @@ namespace DeskDiveTray
                 err = SecurityPolicy.ScrubSecretsForLog(ex.Message);
             }
 
-            // Always wipe PasswordBox immediately after save attempt (ZERO secret retention in UI)
             if (_kbAccPasswordBox != null) _kbAccPasswordBox.Clear();
 
             if (!ok)
             {
-                ShowKbStatusBanner(false, "Не удалось сохранить аккаунт: " + (string.IsNullOrWhiteSpace(err) ? "ошибка локального сейфа" : err));
+                ShowKbStatusBanner(false, "Не удалось сохранить аккаунт: " + (string.IsNullOrWhiteSpace(err) ? "ошибка сейфа" : err));
                 return;
             }
 
             if (_kbAccAliasBox != null) _kbAccAliasBox.Text = string.Empty;
             if (_kbAccServicesBox != null) _kbAccServicesBox.Text = string.Empty;
+            if (_kbAccPhoneBox != null) _kbAccPhoneBox.Text = string.Empty;
             if (_kbAccLoginBox != null) _kbAccLoginBox.Text = string.Empty;
 
             RefreshKbListFromDisk();
             ShowKbStatusBanner(
                 true,
-                "Аккаунт «" + alias + "» сохранён" + (hasPw ? " · пароль зашифрован в локальном сейфе Windows (••••••)." : " (без пароля)."));
-            SetFooterStatus("Аккаунт добавлен в локальный сейф Windows.");
+                "Аккаунт «" + alias + "» добавлен" + (hasPw ? " · пароль зашифрован в сейфе Windows." : "."));
+            SetFooterStatus("Аккаунт сохранён.");
         }
 
         private void OnKbDeleteSelectedClicked()
@@ -4827,7 +5361,7 @@ namespace DeskDiveTray
             KbRowTag tag = item != null ? item.Tag as KbRowTag : null;
             if (tag == null || string.IsNullOrEmpty(tag.Id))
             {
-                ShowKbStatusBanner(false, "Выберите запись в списке «Сохранённые знания» для удаления.");
+                ShowKbStatusBanner(false, "Выберите запись в списке для удаления.");
                 return;
             }
 
@@ -4835,14 +5369,9 @@ namespace DeskDiveTray
             bool ok = false;
             try
             {
-                if (string.Equals(tag.Category, "account", StringComparison.OrdinalIgnoreCase))
-                {
-                    ok = PersonalKnowledgeBase.DeleteAccount(tag.Id, out err);
-                }
-                else
-                {
-                    ok = PersonalKnowledgeBase.DeleteEntryById(tag.Category, tag.Id, out err);
-                }
+                ok = string.Equals(tag.Category, "account", StringComparison.OrdinalIgnoreCase)
+                    ? PersonalKnowledgeBase.DeleteAccount(tag.Id, out err)
+                    : PersonalKnowledgeBase.DeleteEntryById(tag.Category, tag.Id, out err);
             }
             catch (Exception ex)
             {
@@ -4850,14 +5379,8 @@ namespace DeskDiveTray
             }
 
             RefreshKbListFromDisk();
-            if (ok)
-            {
-                ShowKbStatusBanner(true, "Запись «" + (tag.DisplayName ?? tag.Id) + "» удалена.");
-            }
-            else
-            {
-                ShowKbStatusBanner(false, "Не удалось удалить запись: " + (string.IsNullOrWhiteSpace(err) ? "ошибка" : err));
-            }
+            if (ok) ShowKbStatusBanner(true, "Запись «" + (tag.DisplayName ?? tag.Id) + "» удалена.");
+            else ShowKbStatusBanner(false, "Не удалось удалить запись: " + (string.IsNullOrWhiteSpace(err) ? "ошибка" : err));
         }
 
         private void SetMicPaused(bool paused)
@@ -4878,6 +5401,50 @@ namespace DeskDiveTray
             }
         }
 
+        private void StartKbDictationElapsedTimer()
+        {
+            StopKbDictationElapsedTimer();
+            _kbDictationWatch = Stopwatch.StartNew();
+            _kbDictationTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500.0) };
+            _kbDictationTimer.Tick += delegate
+            {
+                if (!_kbDictationActive || _isClosed || _kbDictateBtn == null || _kbDictationWatch == null) return;
+                TimeSpan el = _kbDictationWatch.Elapsed;
+                int mins = (int)el.TotalMinutes;
+                int secs = el.Seconds;
+                _kbDictateBtn.SetLabel(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Остановить запись · {0:00}:{1:00}",
+                    mins, secs));
+            };
+            _kbDictationTimer.Start();
+        }
+
+        private void StopKbDictationElapsedTimer()
+        {
+            if (_kbDictationTimer != null)
+            {
+                try { _kbDictationTimer.Stop(); } catch { }
+                _kbDictationTimer = null;
+            }
+            if (_kbDictationWatch != null)
+            {
+                try { _kbDictationWatch.Stop(); } catch { }
+                _kbDictationWatch = null;
+            }
+        }
+
+        private void RestoreDictateButtonIdle()
+        {
+            StopKbDictationElapsedTimer();
+            if (_kbDictateBtn != null)
+            {
+                _kbDictateBtn.SetDisabled(false);
+                _kbDictateBtn.SetTone(true, false);
+                _kbDictateBtn.SetLabel("Надиктовать всё");
+            }
+        }
+
         private void OnKbDictateClicked()
         {
             if (_isQaSnapshotMode) return;
@@ -4886,15 +5453,17 @@ namespace DeskDiveTray
             if (_kbDictationActive)
             {
                 _kbDictationActive = false;
+                StopKbDictationElapsedTimer();
                 WaveInRecorder activeRec = _kbDictationRecorder;
                 _kbDictationRecorder = null;
 
                 if (_kbDictateBtn != null)
                 {
                     _kbDictateBtn.SetDisabled(true);
+                    _kbDictateBtn.SetTone(false, false);
                     _kbDictateBtn.SetLabel("Распознаю…");
                 }
-                ShowKbStatusBanner(true, "Завершаю запись и распознаю финальный фрагмент…");
+                ShowKbStatusBanner(true, "Завершаю запись и добираю последний фрагмент…");
 
                 ThreadPool.QueueUserWorkItem(delegate
                 {
@@ -4909,16 +5478,10 @@ namespace DeskDiveTray
                     lock (_kbDictationQueueLock)
                     {
                         _kbDictationStopFinalized = true;
-                        if (!_kbDictationDrainRunning)
-                        {
-                            shouldFinishNow = true;
-                        }
+                        if (!_kbDictationDrainRunning) shouldFinishNow = true;
                     }
 
-                    if (shouldFinishNow)
-                    {
-                        FinishKbDictationUiOnDispatcher();
-                    }
+                    if (shouldFinishNow) FinishKbDictationUiOnDispatcher();
                 });
                 return;
             }
@@ -4932,18 +5495,26 @@ namespace DeskDiveTray
                 _kbDictationUsedLocal = false;
             }
 
+            bool localReady = CheckLocalAsrAvailableSafe();
+            UpdateKbAsrModePillVisual(localReady);
+
             _kbDictationActive = true;
             SetMicPaused(true);
-            SetKbButtonsBusy(true, "Собрать базу ИИ", "Сканировать ПК");
+            SetKbButtonsBusy(true, "Разобрать и сохранить", "Сканировать ПК");
 
             if (_kbDictateBtn != null)
             {
                 _kbDictateBtn.SetDisabled(false);
-                _kbDictateBtn.SetLabel("Стоп запись");
+                _kbDictateBtn.SetTone(false, true);
+                _kbDictateBtn.SetLabel("Остановить запись · 00:00");
             }
+            StartKbDictationElapsedTimer();
+
             ShowKbStatusBanner(
                 true,
-                "Запись голоса (непрерывно)… Делайте паузы спокойно — запись завершится только по «Стоп запись». Не диктуйте пароли вслух!");
+                localReady
+                    ? "Идёт локальная запись… Говорите спокойно с паузами, затем нажмите «Остановить запись»."
+                    : "Распознавание через облако\u00A0— пароли лучше не диктовать вслух, а вписать текстом или в блок ниже. Идёт запись…");
 
             var rec = new WaveInRecorder();
             rec.ContinuousMode = true;
@@ -4955,7 +5526,6 @@ namespace DeskDiveTray
 
             ThreadPool.QueueUserWorkItem(delegate
             {
-                // Brief pause lets tray WaveInRecorder release hWaveIn cleanly without MMSYSERR_ALLOCATED
                 Thread.Sleep(120);
                 if (_isClosed || !_kbDictationActive || !object.ReferenceEquals(_kbDictationRecorder, rec))
                 {
@@ -4965,31 +5535,20 @@ namespace DeskDiveTray
                 }
 
                 bool started = false;
-                try
-                {
-                    started = rec.Start();
-                }
-                catch { }
+                try { started = rec.Start(); } catch { }
 
                 if (!started)
                 {
                     try { rec.Dispose(); } catch { }
-                    if (object.ReferenceEquals(_kbDictationRecorder, rec))
-                    {
-                        _kbDictationRecorder = null;
-                    }
+                    if (object.ReferenceEquals(_kbDictationRecorder, rec)) _kbDictationRecorder = null;
                     SetMicPaused(false);
                     if (_isClosed) return;
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
                         if (_isClosed) return;
                         _kbDictationActive = false;
-                        SetKbButtonsBusy(false, "Собрать базу ИИ", "Сканировать ПК");
-                        if (_kbDictateBtn != null)
-                        {
-                            _kbDictateBtn.SetDisabled(false);
-                            _kbDictateBtn.SetLabel("Надиктовать");
-                        }
+                        SetKbButtonsBusy(false, "Разобрать и сохранить", "Сканировать ПК");
+                        RestoreDictateButtonIdle();
                         ShowKbStatusBanner(false, "Не удалось открыть микрофон для диктовки.");
                     }));
                 }
@@ -5021,12 +5580,8 @@ namespace DeskDiveTray
             Dispatcher.BeginInvoke(new Action(delegate
             {
                 if (_isClosed) return;
-                SetKbButtonsBusy(false, "Собрать базу ИИ", "Сканировать ПК");
-                if (_kbDictateBtn != null)
-                {
-                    _kbDictateBtn.SetDisabled(false);
-                    _kbDictateBtn.SetLabel("Надиктовать");
-                }
+                SetKbButtonsBusy(false, "Разобрать и сохранить", "Сканировать ПК");
+                RestoreDictateButtonIdle();
                 ShowKbStatusBanner(false, "Ошибка микрофона: " + SecurityPolicy.ScrubSecretsForLog(errMsg ?? string.Empty));
             }));
         }
@@ -5079,10 +5634,7 @@ namespace DeskDiveTray
 
                 if (nextWav == null)
                 {
-                    if (doneAfterDrain)
-                    {
-                        FinishKbDictationUiOnDispatcher();
-                    }
+                    if (doneAfterDrain) FinishKbDictationUiOnDispatcher();
                     return;
                 }
 
@@ -5090,7 +5642,6 @@ namespace DeskDiveTray
                 long asrMs = 0L;
                 string transcript = string.Empty;
 
-                // 1. Prefer 100% local offline ASR first (zero audio upload to cloud)
                 Func<byte[], CancellationToken, string> localFn = LocalOfflineTranscriber;
                 if (localFn != null)
                 {
@@ -5113,19 +5664,23 @@ namespace DeskDiveTray
                     }
                 }
 
-                // 2. Fall back to cloud Gemini/OpenAI ASR only when local offline ASR is unavailable
                 if (string.IsNullOrEmpty(transcript) && !_isClosed && !token.IsCancellationRequested)
                 {
+                    // SEC-V17-R1-05: Immediately flip pill off "Локально на ПК" when falling back to cloud ASR
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (_isClosed) return;
+                        UpdateKbAsrModePillVisual(false);
+                        ShowKbStatusBanner(true, "Распознавание через облако\u00A0— пароли лучше вписать текстом или в блок ниже");
+                    }));
+
                     try
                     {
                         using (var asrClient = new GeminiClient())
                         {
                             asrClient.ActiveSettings = settingsSnap;
                             string cloudRes = asrClient.TranscribeRussianAudio(nextWav, token, out asrMs);
-                            if (!string.IsNullOrWhiteSpace(cloudRes))
-                            {
-                                transcript = cloudRes.Trim();
-                            }
+                            if (!string.IsNullOrWhiteSpace(cloudRes)) transcript = cloudRes.Trim();
                         }
                     }
                     catch (Exception ex)
@@ -5149,6 +5704,10 @@ namespace DeskDiveTray
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
                         if (_isClosed) return;
+                        if (!capturedLocal)
+                        {
+                            UpdateKbAsrModePillVisual(false);
+                        }
                         if (_kbPromptBox != null)
                         {
                             string existing = (_kbPromptBox.Text ?? string.Empty).TrimEnd();
@@ -5158,17 +5717,13 @@ namespace DeskDiveTray
                             _kbPromptBox.CaretIndex = _kbPromptBox.Text.Length;
                         }
 
-                        if (_kbDictationActive)
+                        if (!capturedLocal)
                         {
-                            string liveMsg = capturedLocal
-                                ? string.Format(
-                                    CultureInfo.InvariantCulture,
-                                    "Распознано локально ({0} мс) · запись продолжается, нажмите «Стоп запись» по завершении.",
-                                    capturedMs)
-                                : string.Format(
-                                    CultureInfo.InvariantCulture,
-                                    "Распознано через облако ({0} мс) · запись продолжается. Не диктуйте пароли вслух!",
-                                    capturedMs);
+                            ShowKbStatusBanner(true, "Распознавание через облако\u00A0— пароли лучше вписать текстом или в блок ниже");
+                        }
+                        else if (_kbDictationActive)
+                        {
+                            string liveMsg = string.Format(CultureInfo.InvariantCulture, "Распознано локально ({0} мс) · запись продолжается.", capturedMs);
                             ShowKbStatusBanner(true, liveMsg);
                         }
                     }));
@@ -5193,33 +5748,29 @@ namespace DeskDiveTray
             {
                 if (_isClosed) return;
                 _kbDictationActive = false;
-                SetKbButtonsBusy(false, "Собрать базу ИИ", "Сканировать ПК");
-                if (_kbDictateBtn != null)
+                SetKbButtonsBusy(false, "Разобрать и сохранить", "Сканировать ПК");
+                RestoreDictateButtonIdle();
+
+                if (usedCloud)
                 {
-                    _kbDictateBtn.SetDisabled(false);
-                    _kbDictateBtn.SetLabel("Надиктовать");
+                    UpdateKbAsrModePillVisual(false);
                 }
 
                 if (appended > 0)
                 {
-                    string modeText;
-                    if (usedLocal && !usedCloud)
+                    if (usedCloud)
                     {
-                        modeText = "Распознано локально";
-                    }
-                    else if (usedCloud && !usedLocal)
-                    {
-                        modeText = "Распознано через облако (не диктуйте пароли вслух)";
+                        ShowKbStatusBanner(true, "Распознавание через облако\u00A0— пароли лучше вписать текстом или в блок ниже. Нажмите «Разобрать и сохранить».");
                     }
                     else
                     {
-                        modeText = "Распознано локально и через облако";
+                        string modeText = usedLocal ? "Распознано локально" : "Запись распознана";
+                        ShowKbStatusBanner(true, modeText + ". Нажмите «Разобрать и сохранить», чтобы обновить базу и сейф.");
                     }
-                    ShowKbStatusBanner(true, modeText + ". Проверьте текст и нажмите «Собрать базу ИИ».");
                 }
                 else
                 {
-                    ShowKbStatusBanner(false, "Речь не обнаружена. Проверьте микрофон, локальный ASR или API-ключ.");
+                    ShowKbStatusBanner(false, "Речь не обнаружена. Проверьте микрофон или подключение модели.");
                 }
             }));
         }
@@ -5227,6 +5778,7 @@ namespace DeskDiveTray
         private void StopAndCleanupKbDictationOnClose()
         {
             _kbDictationActive = false;
+            StopKbDictationElapsedTimer();
             lock (_kbDictationQueueLock)
             {
                 _kbDictationPendingWavs.Clear();
@@ -5263,22 +5815,16 @@ namespace DeskDiveTray
                         !SecurityPolicy.IsAllowedUpdateUri(parsed))
                     {
                         SelectTab(TabIdxUpdates);
-                        UpdateStatusDisplay(false, "Недопустимый URL манифеста.", "Укажите доверенный HTTPS-адрес GitHub или Cloudflare Workers.");
-                        SetFooterStatus("Сохранение отменено: проверьте URL манифеста обновлений.");
+                        UpdateStatusDisplay(false, "Неподходящий адрес обновлений.", "Укажите доверенный защищённый адрес релизов.");
+                        SetFooterStatus("Сохранение отменено: проверьте адрес обновлений.");
                         return;
                     }
                     _workingSettings.UpdateManifestUrl = parsed.AbsoluteUri;
                 }
             }
 
-            if (_addKeyPasswordBox != null)
-            {
-                _addKeyPasswordBox.Clear();
-            }
-            if (_kbAccPasswordBox != null)
-            {
-                _kbAccPasswordBox.Clear();
-            }
+            if (_addKeyPasswordBox != null) _addKeyPasswordBox.Clear();
+            if (_kbAccPasswordBox != null) _kbAccPasswordBox.Clear();
 
             SyncEffectivePreferredModelsToWorkingSettings();
             _workingSettings.Normalize();
@@ -5297,6 +5843,8 @@ namespace DeskDiveTray
             Close();
         }
 
+        // ---- Failover Banner & CLI Model Resolution ----
+
         private Border BuildFailoverBanner()
         {
             var banner = new Border
@@ -5305,8 +5853,8 @@ namespace DeskDiveTray
                 Background = StudioTokens.Brush(StudioTokens.AmberSurface),
                 BorderBrush = StudioTokens.Brush(StudioTokens.AmberBorder),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(12, 8, 12, 8),
-                Margin = new Thickness(16, 10, 16, 0),
+                Padding = new Thickness(14, 8, 14, 8),
+                Margin = new Thickness(24, 12, 24, 0),
                 Visibility = Visibility.Collapsed
             };
 
@@ -5332,19 +5880,18 @@ namespace DeskDiveTray
             {
                 Text = string.Empty,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
-                LineHeight = 16.5,
+                FontSize = 12.5,
+                LineHeight = 18.0,
                 FontWeight = FontWeights.Medium,
                 Foreground = StudioTokens.Brush(StudioTokens.AmberBright),
                 TextWrapping = TextWrapping.Wrap,
-                TextTrimming = TextTrimming.None,
                 VerticalAlignment = VerticalAlignment.Center
             };
             Grid.SetColumn(_failoverBannerText, 1);
             row.Children.Add(_failoverBannerText);
 
-            var resetBtn = new SettingsPillButton("Сбросить блокировку", false, false);
-            resetBtn.Margin = new Thickness(10, 0, 0, 0);
+            var resetBtn = new SettingsPillButton("Сбросить паузу", false, false);
+            resetBtn.Margin = new Thickness(12, 0, 0, 0);
             resetBtn.VerticalAlignment = VerticalAlignment.Center;
             resetBtn.Clicked += OnResetAllFailoverBreakersClicked;
             Grid.SetColumn(resetBtn, 2);
@@ -5369,10 +5916,7 @@ namespace DeskDiveTray
         private static string InitClaudeModelChoice(string smartModel)
         {
             string cur = (smartModel ?? string.Empty).Trim().ToLowerInvariant();
-            if (cur == "claude-sonnet-5-6" || cur == "claude-haiku-5-5" || cur == "claude-opus-5-5")
-            {
-                return cur;
-            }
+            if (cur == "claude-sonnet-5-6" || cur == "claude-haiku-5-5" || cur == "claude-opus-5-5") return cur;
             return "claude-sonnet-5-6";
         }
 
@@ -5380,14 +5924,8 @@ namespace DeskDiveTray
         {
             string curSmart = (smartModel ?? string.Empty).Trim().ToLowerInvariant();
             string curFast = (fastModel ?? string.Empty).Trim().ToLowerInvariant();
-            if (curSmart == "gpt-6.3-astra" && (curFast == "gpt-6.3-astra" || curFast.Length == 0))
-            {
-                return "gpt-6.3-astra";
-            }
-            if (curSmart == "gpt-6.2-astra")
-            {
-                return "gpt-6.2-astra";
-            }
+            if (curSmart == "gpt-6.3-astra" && (curFast == "gpt-6.3-astra" || curFast.Length == 0)) return "gpt-6.3-astra";
+            if (curSmart == "gpt-6.2-astra") return "gpt-6.2-astra";
             return "auto";
         }
 
@@ -5561,17 +6099,17 @@ namespace DeskDiveTray
         {
             if (_activeBrainPill != null)
             {
-                _activeBrainPill.Background = StudioTokens.Brush(isFailover ? StudioTokens.AmberSurface : StudioTokens.EmeraldSurface);
+                _activeBrainPill.Background = StudioTokens.Brush(isFailover ? StudioTokens.AmberSurface : StudioTokens.RolePrimarySurface);
                 _activeBrainPill.BorderBrush = StudioTokens.Brush(isFailover ? StudioTokens.AmberBorder : StudioTokens.EmeraldBorder);
                 _activeBrainPill.ToolTip = string.IsNullOrWhiteSpace(tooltip) ? null : tooltip;
             }
             if (_activeBrainDot != null)
             {
-                _activeBrainDot.Fill = StudioTokens.Brush(isFailover ? StudioTokens.AmberBright : StudioTokens.EmeraldBright);
+                _activeBrainDot.Fill = StudioTokens.Brush(isFailover ? StudioTokens.AmberBright : StudioTokens.RolePrimaryInk);
             }
             if (_activeBrainBadgeText != null)
             {
-                _activeBrainBadgeText.Foreground = StudioTokens.Brush(isFailover ? StudioTokens.AmberBright : StudioTokens.EmeraldBright);
+                _activeBrainBadgeText.Foreground = StudioTokens.Brush(isFailover ? StudioTokens.AmberBright : StudioTokens.RolePrimaryInk);
             }
         }
 
@@ -5609,14 +6147,8 @@ namespace DeskDiveTray
             }
             catch
             {
-                try
-                {
-                    badge = ProviderRouter.GetActiveBrainBadgeText(_workingSettings);
-                }
-                catch
-                {
-                    badge = "Авто";
-                }
+                try { badge = ProviderRouter.GetActiveBrainBadgeText(_workingSettings); }
+                catch { badge = "Авто"; }
             }
 
             try
@@ -5637,13 +6169,10 @@ namespace DeskDiveTray
 
         private void SetFooterStatus(string text)
         {
-            if (_footerStatusText != null)
-            {
-                _footerStatusText.Text = text ?? string.Empty;
-            }
+            if (_footerStatusText != null) _footerStatusText.Text = text ?? string.Empty;
         }
 
-        // ---- Studio Forge Obsidian Dark WPF Control Builders ----
+        // ---- Studio Forge v5.2 Flat Hairline Control Builders (>= 12.0 DIP Floor) ----
 
         private static Border CreateSectionCard(string headerTitle, double bottomMargin)
         {
@@ -5654,20 +6183,20 @@ namespace DeskDiveTray
                 {
                     Text = headerTitle,
                     FontFamily = StudioTokens.UiFont,
-                    FontSize = 12.5,
+                    FontSize = 15.0,
                     FontWeight = FontWeights.SemiBold,
-                    Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
-                    Margin = new Thickness(0, 0, 0, 8)
+                    Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
+                    Margin = new Thickness(0, 0, 0, 10)
                 });
             }
 
             return new Border
             {
-                CornerRadius = new CornerRadius(10),
-                Background = StudioTokens.Brush(StudioTokens.ElevatedBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
+                CornerRadius = new CornerRadius(12),
+                Background = StudioTokens.Brush(StudioTokens.AppSurfaceBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderHairline),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(12, 9, 12, 9),
+                Padding = new Thickness(16, 14, 16, 14),
                 Margin = new Thickness(0, 0, 0, bottomMargin),
                 Child = stack
             };
@@ -5680,9 +6209,9 @@ namespace DeskDiveTray
             {
                 Text = label ?? string.Empty,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.0,
-                Foreground = StudioTokens.Brush(StudioTokens.InkMuted),
-                Margin = new Thickness(0, 0, 0, 4)
+                FontSize = 12.0,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted),
+                Margin = new Thickness(0, 0, 0, 5)
             });
             stack.Children.Add(control);
             return stack;
@@ -5692,16 +6221,16 @@ namespace DeskDiveTray
         {
             return new TextBox
             {
-                Height = 31.0,
-                Background = StudioTokens.Brush(StudioTokens.ConfirmCodeBg),
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
-                CaretBrush = StudioTokens.Brush(StudioTokens.EmeraldBright),
+                Height = 34.0,
+                Background = StudioTokens.Brush(StudioTokens.AppCanvasBg),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
+                CaretBrush = StudioTokens.Brush(StudioTokens.RolePrimaryInk),
                 SelectionBrush = StudioTokens.Brush(StudioTokens.SelectionEmerald),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderControl),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(8, 0, 8, 0),
+                Padding = new Thickness(10, 0, 10, 0),
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 12.0,
+                FontSize = 13.0,
                 VerticalContentAlignment = VerticalAlignment.Center,
                 ToolTip = tooltipHint,
                 Template = BuildRoundedInputTemplate(typeof(TextBox))
@@ -5713,15 +6242,15 @@ namespace DeskDiveTray
             var tb = new TextBox
             {
                 Height = height,
-                Background = StudioTokens.Brush(StudioTokens.ConfirmCodeBg),
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
-                CaretBrush = StudioTokens.Brush(StudioTokens.EmeraldBright),
+                Background = StudioTokens.Brush(StudioTokens.AppCanvasBg),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
+                CaretBrush = StudioTokens.Brush(StudioTokens.RolePrimaryInk),
                 SelectionBrush = StudioTokens.Brush(StudioTokens.SelectionEmerald),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderControl),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(8, 6, 8, 6),
+                Padding = new Thickness(10, 8, 10, 8),
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
+                FontSize = 13.0,
                 AcceptsReturn = true,
                 TextWrapping = TextWrapping.Wrap,
                 VerticalContentAlignment = VerticalAlignment.Top,
@@ -5741,10 +6270,11 @@ namespace DeskDiveTray
             {
                 Text = placeholder ?? string.Empty,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.0,
-                LineHeight = 15.5,
-                Foreground = StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x7D, 0x85, 0x96)),
-                Margin = new Thickness(10, 7, 10, 6),
+                FontSize = 12.5,
+                LineHeight = 18.0,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted),
+                Opacity = 0.72,
+                Margin = new Thickness(12, 9, 12, 8),
                 VerticalAlignment = VerticalAlignment.Top,
                 TextWrapping = TextWrapping.Wrap,
                 IsHitTestVisible = false,
@@ -5762,7 +6292,7 @@ namespace DeskDiveTray
         {
             var ct = new ControlTemplate(typeof(TextBox));
             var bd = new FrameworkElementFactory(typeof(Border), "InputBd");
-            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
             bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
             bd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
             bd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
@@ -5778,7 +6308,7 @@ namespace DeskDiveTray
             ct.VisualTree = bd;
 
             var focusTrigger = new Trigger { Property = UIElement.IsKeyboardFocusedProperty, Value = true };
-            focusTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.EmeraldBorder), "InputBd"));
+            focusTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.FocusRing), "InputBd"));
             ct.Triggers.Add(focusTrigger);
 
             ct.Seal();
@@ -5789,18 +6319,18 @@ namespace DeskDiveTray
         {
             return new PasswordBox
             {
-                Height = 31.0,
-                Background = StudioTokens.Brush(StudioTokens.ConfirmCodeBg),
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
-                CaretBrush = StudioTokens.Brush(StudioTokens.EmeraldBright),
+                Height = 34.0,
+                Background = StudioTokens.Brush(StudioTokens.AppCanvasBg),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
+                CaretBrush = StudioTokens.Brush(StudioTokens.RolePrimaryInk),
                 SelectionBrush = StudioTokens.Brush(StudioTokens.SelectionEmerald),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderControl),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(8, 0, 8, 0),
+                Padding = new Thickness(10, 0, 10, 0),
                 FontFamily = StudioTokens.MonoFont,
-                FontSize = 12.0,
+                FontSize = 13.0,
                 VerticalContentAlignment = VerticalAlignment.Center,
-                ToolTip = "Секретный ключ API (хранится в защищённом хранилище Windows)",
+                ToolTip = "Секретное поле (шифруется в локальном сейфе Windows)",
                 Template = BuildRoundedInputTemplate(typeof(PasswordBox))
             };
         }
@@ -5814,9 +6344,10 @@ namespace DeskDiveTray
             {
                 Text = placeholder ?? string.Empty,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
-                Foreground = StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x7D, 0x85, 0x96)),
-                Margin = new Thickness(10, 0, 8, 0),
+                FontSize = 12.5,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted),
+                Opacity = 0.72,
+                Margin = new Thickness(12, 0, 10, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 IsHitTestVisible = false,
@@ -5839,9 +6370,10 @@ namespace DeskDiveTray
             {
                 Text = placeholder ?? string.Empty,
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 11.5,
-                Foreground = StudioTokens.Brush(StudioTokens.ColorFromHex(0xFF, 0x7D, 0x85, 0x96)),
-                Margin = new Thickness(10, 0, 8, 0),
+                FontSize = 12.5,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkMuted),
+                Opacity = 0.72,
+                Margin = new Thickness(12, 0, 10, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 IsHitTestVisible = false,
@@ -5859,7 +6391,7 @@ namespace DeskDiveTray
         {
             var ct = new ControlTemplate(targetType);
             var bd = new FrameworkElementFactory(typeof(Border), "InputBd");
-            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
             bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
             bd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
             bd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
@@ -5875,7 +6407,7 @@ namespace DeskDiveTray
             ct.VisualTree = bd;
 
             var focusTrigger = new Trigger { Property = UIElement.IsKeyboardFocusedProperty, Value = true };
-            focusTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.EmeraldBorder), "InputBd"));
+            focusTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.FocusRing), "InputBd"));
             ct.Triggers.Add(focusTrigger);
 
             ct.Seal();
@@ -5884,18 +6416,17 @@ namespace DeskDiveTray
 
         private static CheckBox CreateDarkCheckBox(string label, bool isChecked)
         {
-            var cb = new CheckBox
+            return new CheckBox
             {
                 Content = label ?? string.Empty,
                 IsChecked = isChecked,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 12.0,
+                FontSize = 13.0,
                 Cursor = Cursors.Hand,
                 VerticalContentAlignment = VerticalAlignment.Center,
                 Template = BuildDarkCheckBoxTemplate()
             };
-            return cb;
         }
 
         private static ControlTemplate BuildDarkCheckBoxTemplate()
@@ -5907,13 +6438,13 @@ namespace DeskDiveTray
             panel.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
 
             var box = new FrameworkElementFactory(typeof(Border), "CheckBoxOuter");
-            box.SetValue(FrameworkElement.WidthProperty, 16.0);
-            box.SetValue(FrameworkElement.HeightProperty, 16.0);
-            box.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
+            box.SetValue(FrameworkElement.WidthProperty, 17.0);
+            box.SetValue(FrameworkElement.HeightProperty, 17.0);
+            box.SetValue(Border.CornerRadiusProperty, new CornerRadius(5));
             box.SetValue(Border.BorderThicknessProperty, new Thickness(1));
-            box.SetValue(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ConfirmCodeBg));
-            box.SetValue(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.BorderTranslucentHover));
-            box.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 8, 0));
+            box.SetValue(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.AppCanvasBg));
+            box.SetValue(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.AppBorderControl));
+            box.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 9, 0));
             box.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
 
             var mark = new FrameworkElementFactory(typeof(System.Windows.Shapes.Path), "CheckMark");
@@ -5940,26 +6471,29 @@ namespace DeskDiveTray
             checkedTrigger.Setters.Add(new Setter(UIElement.VisibilityProperty, Visibility.Visible, "CheckMark"));
             ct.Triggers.Add(checkedTrigger);
 
+            var focusTrigger = new Trigger { Property = UIElement.IsKeyboardFocusedProperty, Value = true };
+            focusTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.FocusRing), "CheckBoxOuter"));
+            ct.Triggers.Add(focusTrigger);
+
             ct.Seal();
             return ct;
         }
 
         private static ComboBox CreateDarkComboBox()
         {
-            var combo = new ComboBox
+            return new ComboBox
             {
-                Height = 31.0,
-                Foreground = StudioTokens.Brush(StudioTokens.InkPrimary),
-                Background = StudioTokens.Brush(StudioTokens.ConfirmCodeBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.BorderTranslucent),
+                Height = 34.0,
+                Foreground = StudioTokens.Brush(StudioTokens.AppInkPrimary),
+                Background = StudioTokens.Brush(StudioTokens.AppCanvasBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderControl),
                 BorderThickness = new Thickness(1),
                 FontFamily = StudioTokens.UiFont,
-                FontSize = 12.0,
+                FontSize = 13.0,
                 Cursor = Cursors.Hand,
                 Template = BuildDarkComboBoxTemplate(),
                 ItemContainerStyle = BuildDarkComboBoxItemStyle()
             };
-            return combo;
         }
 
         private static ControlTemplate BuildDarkComboBoxTemplate()
@@ -5970,6 +6504,7 @@ namespace DeskDiveTray
             var toggle = new FrameworkElementFactory(typeof(ToggleButton), "ToggleButton");
             toggle.SetValue(ToggleButton.FocusableProperty, false);
             toggle.SetValue(ToggleButton.ClickModeProperty, ClickMode.Press);
+            toggle.SetValue(Control.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
             toggle.SetBinding(
                 ToggleButton.IsCheckedProperty,
                 new System.Windows.Data.Binding("IsDropDownOpen")
@@ -6000,11 +6535,11 @@ namespace DeskDiveTray
             dropBorder.SetValue(FrameworkElement.MinWidthProperty, new TemplateBindingExtension(FrameworkElement.ActualWidthProperty));
             dropBorder.SetValue(FrameworkElement.MaxHeightProperty, 240.0);
             dropBorder.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
-            dropBorder.SetValue(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ContextMenuBg));
-            dropBorder.SetValue(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.ContextMenuBorder));
+            dropBorder.SetValue(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.AppSidebarBg));
+            dropBorder.SetValue(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.AppBorderControl));
             dropBorder.SetValue(Border.BorderThicknessProperty, new Thickness(1));
             dropBorder.SetValue(Border.PaddingProperty, new Thickness(4));
-            dropBorder.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 3, 0, 0));
+            dropBorder.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 4, 0, 0));
 
             var sv = new FrameworkElementFactory(typeof(ScrollViewer));
             sv.SetValue(ScrollViewer.VerticalScrollBarVisibilityProperty, ScrollBarVisibility.Auto);
@@ -6016,6 +6551,11 @@ namespace DeskDiveTray
             root.AppendChild(popup);
 
             ct.VisualTree = root;
+
+            var focusTrigger = new Trigger { Property = UIElement.IsKeyboardFocusedProperty, Value = true };
+            focusTrigger.Setters.Add(new Setter(Control.BorderBrushProperty, StudioTokens.Brush(StudioTokens.FocusRing), "ToggleButton"));
+            ct.Triggers.Add(focusTrigger);
+
             ct.Seal();
             return ct;
         }
@@ -6024,14 +6564,14 @@ namespace DeskDiveTray
         {
             var ct = new ControlTemplate(typeof(ToggleButton));
             var border = new FrameworkElementFactory(typeof(Border), "ComboBorder");
-            border.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
-            border.SetValue(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ConfirmCodeBg));
-            border.SetValue(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.BorderTranslucent));
+            border.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
+            border.SetValue(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.AppCanvasBg));
+            border.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
             border.SetValue(Border.BorderThicknessProperty, new Thickness(1));
 
             var chevron = new FrameworkElementFactory(typeof(System.Windows.Shapes.Path));
             chevron.SetValue(System.Windows.Shapes.Path.DataProperty, StudioTokens.ChevronDownSmallGeometry);
-            chevron.SetValue(System.Windows.Shapes.Shape.StrokeProperty, StudioTokens.Brush(StudioTokens.InkSecondary));
+            chevron.SetValue(System.Windows.Shapes.Shape.StrokeProperty, StudioTokens.Brush(StudioTokens.AppInkSecondary));
             chevron.SetValue(System.Windows.Shapes.Shape.StrokeThicknessProperty, 1.5);
             chevron.SetValue(FrameworkElement.WidthProperty, 10.0);
             chevron.SetValue(FrameworkElement.HeightProperty, 10.0);
@@ -6043,8 +6583,12 @@ namespace DeskDiveTray
             ct.VisualTree = border;
 
             var hoverTrigger = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-            hoverTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.BorderTranslucentHover), "ComboBorder"));
+            hoverTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.AppBorderControlHover), "ComboBorder"));
             ct.Triggers.Add(hoverTrigger);
+
+            var toggleFocusTrigger = new Trigger { Property = UIElement.IsKeyboardFocusedProperty, Value = true };
+            toggleFocusTrigger.Setters.Add(new Setter(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.FocusRing), "ComboBorder"));
+            ct.Triggers.Add(toggleFocusTrigger);
 
             ct.Seal();
             return ct;
@@ -6053,13 +6597,14 @@ namespace DeskDiveTray
         private static Style BuildDarkComboBoxItemStyle()
         {
             var style = new Style(typeof(ComboBoxItem));
-            style.Setters.Add(new Setter(Control.ForegroundProperty, StudioTokens.Brush(StudioTokens.InkPrimary)));
-            style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(8, 6, 8, 6)));
+            style.Setters.Add(new Setter(Control.ForegroundProperty, StudioTokens.Brush(StudioTokens.AppInkPrimary)));
+            style.Setters.Add(new Setter(Control.FontSizeProperty, 13.0));
+            style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(9, 7, 9, 7)));
             style.Setters.Add(new Setter(Control.CursorProperty, Cursors.Hand));
 
             var ct = new ControlTemplate(typeof(ComboBoxItem));
             var bd = new FrameworkElementFactory(typeof(Border), "ItemBd");
-            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(5));
+            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
             bd.SetValue(Border.BackgroundProperty, Brushes.Transparent);
             bd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
 
@@ -6068,12 +6613,12 @@ namespace DeskDiveTray
             ct.VisualTree = bd;
 
             var hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-            hover.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ContextMenuHover), "ItemBd"));
+            hover.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.AppSurfaceHover), "ItemBd"));
             ct.Triggers.Add(hover);
 
             var sel = new Trigger { Property = ListBoxItem.IsSelectedProperty, Value = true };
-            sel.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.EmeraldSurface), "ItemBd"));
-            sel.Setters.Add(new Setter(Control.ForegroundProperty, StudioTokens.Brush(StudioTokens.EmeraldBright)));
+            sel.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.RolePrimarySurface), "ItemBd"));
+            sel.Setters.Add(new Setter(Control.ForegroundProperty, StudioTokens.Brush(StudioTokens.RolePrimaryInk)));
             ct.Triggers.Add(sel);
 
             ct.Seal();
@@ -6130,32 +6675,38 @@ namespace DeskDiveTray
         private static ListView CreateDarkKbListView()
         {
             ListView lv = CreateDarkKeyListView();
-            lv.Padding = new Thickness(4, 3, 4, 3);
+            lv.Padding = new Thickness(0);
 
+            VirtualizingPanel.SetIsVirtualizing(lv, true);
+            VirtualizingPanel.SetVirtualizationMode(lv, VirtualizationMode.Recycling);
+            ScrollViewer.SetCanContentScroll(lv, true);
+            lv.ItemsPanel = new ItemsPanelTemplate(new FrameworkElementFactory(typeof(VirtualizingStackPanel)));
+
+            // Flat hairline rows (ZERO boxed-cards-inside-a-card soup!)
             var itemStyle = new Style(typeof(ListViewItem));
             itemStyle.Setters.Add(new Setter(Control.HorizontalContentAlignmentProperty, HorizontalAlignment.Stretch));
             itemStyle.Setters.Add(new Setter(Control.CursorProperty, Cursors.Hand));
-            itemStyle.Setters.Add(new Setter(FrameworkElement.MarginProperty, new Thickness(0, 1, 0, 1)));
+            itemStyle.Setters.Add(new Setter(FrameworkElement.MinHeightProperty, 44.0));
+            itemStyle.Setters.Add(new Setter(FrameworkElement.MarginProperty, new Thickness(0)));
 
             var ct = new ControlTemplate(typeof(ListViewItem));
             var bd = new FrameworkElementFactory(typeof(Border), "RowBd");
-            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
-            bd.SetValue(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ElevatedBg));
-            bd.SetValue(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.DividerHairline));
-            bd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
-            bd.SetValue(Border.PaddingProperty, new Thickness(8, 3, 8, 3));
+            bd.SetValue(Border.BackgroundProperty, Brushes.Transparent);
+            bd.SetValue(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.AppBorderHairline));
+            bd.SetValue(Border.BorderThicknessProperty, new Thickness(0, 0, 0, 1));
+            bd.SetValue(Border.PaddingProperty, new Thickness(10, 4, 10, 4));
 
             var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            cp.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
             bd.AppendChild(cp);
             ct.VisualTree = bd;
 
             var hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-            hover.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ElevatedHover), "RowBd"));
+            hover.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.AppSurfaceHover), "RowBd"));
             ct.Triggers.Add(hover);
 
             var sel = new Trigger { Property = ListBoxItem.IsSelectedProperty, Value = true };
-            sel.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.EmeraldSurface), "RowBd"));
-            sel.Setters.Add(new Setter(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.EmeraldBorder), "RowBd"));
+            sel.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.RolePrimarySurface), "RowBd"));
             ct.Triggers.Add(sel);
 
             ct.Seal();
@@ -6168,15 +6719,17 @@ namespace DeskDiveTray
         {
             var lv = new ListView
             {
-                Background = StudioTokens.Brush(StudioTokens.ConfirmCodeBg),
-                BorderBrush = StudioTokens.Brush(StudioTokens.ConfirmCodeBorder),
+                Background = StudioTokens.Brush(StudioTokens.AppCanvasBg),
+                BorderBrush = StudioTokens.Brush(StudioTokens.AppBorderHairline),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(4),
+                Padding = new Thickness(0),
                 SelectionMode = SelectionMode.Single,
                 HorizontalContentAlignment = HorizontalAlignment.Stretch
             };
             lv.Resources.Add(typeof(ScrollBar), BuildDarkScrollBarStyle());
             ScrollViewer.SetHorizontalScrollBarVisibility(lv, ScrollBarVisibility.Disabled);
+            VirtualizingPanel.SetIsVirtualizing(lv, true);
+            VirtualizingPanel.SetVirtualizationMode(lv, VirtualizationMode.Recycling);
 
             var listCt = new ControlTemplate(typeof(ListView));
             var listBd = new FrameworkElementFactory(typeof(Border));
@@ -6185,9 +6738,11 @@ namespace DeskDiveTray
             listBd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
             listBd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
             listBd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
+            listBd.SetValue(UIElement.ClipToBoundsProperty, true);
             var sv = new FrameworkElementFactory(typeof(ScrollViewer));
             sv.SetValue(ScrollViewer.HorizontalScrollBarVisibilityProperty, ScrollBarVisibility.Disabled);
             sv.SetValue(ScrollViewer.VerticalScrollBarVisibilityProperty, ScrollBarVisibility.Auto);
+            sv.SetValue(ScrollViewer.CanContentScrollProperty, true);
             var ip = new FrameworkElementFactory(typeof(ItemsPresenter));
             sv.AppendChild(ip);
             listBd.AppendChild(sv);
@@ -6198,27 +6753,27 @@ namespace DeskDiveTray
             var itemStyle = new Style(typeof(ListViewItem));
             itemStyle.Setters.Add(new Setter(Control.HorizontalContentAlignmentProperty, HorizontalAlignment.Stretch));
             itemStyle.Setters.Add(new Setter(Control.CursorProperty, Cursors.Hand));
-            itemStyle.Setters.Add(new Setter(FrameworkElement.MarginProperty, new Thickness(0, 1, 0, 2)));
+            itemStyle.Setters.Add(new Setter(FrameworkElement.MinHeightProperty, 42.0));
+            itemStyle.Setters.Add(new Setter(FrameworkElement.MarginProperty, new Thickness(0)));
 
             var ct = new ControlTemplate(typeof(ListViewItem));
             var bd = new FrameworkElementFactory(typeof(Border), "RowBd");
-            bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(7));
-            bd.SetValue(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ElevatedBg));
-            bd.SetValue(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.DividerHairline));
-            bd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
-            bd.SetValue(Border.PaddingProperty, new Thickness(8, 5, 8, 5));
+            bd.SetValue(Border.BackgroundProperty, Brushes.Transparent);
+            bd.SetValue(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.AppBorderHairline));
+            bd.SetValue(Border.BorderThicknessProperty, new Thickness(0, 0, 0, 1));
+            bd.SetValue(Border.PaddingProperty, new Thickness(10, 4, 10, 4));
 
             var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+            cp.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
             bd.AppendChild(cp);
             ct.VisualTree = bd;
 
             var hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
-            hover.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ElevatedHover), "RowBd"));
+            hover.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.AppSurfaceHover), "RowBd"));
             ct.Triggers.Add(hover);
 
             var sel = new Trigger { Property = ListBoxItem.IsSelectedProperty, Value = true };
-            sel.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.EmeraldSurface), "RowBd"));
-            sel.Setters.Add(new Setter(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.EmeraldBorder), "RowBd"));
+            sel.Setters.Add(new Setter(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.RolePrimarySurface), "RowBd"));
             ct.Triggers.Add(sel);
 
             ct.Seal();
@@ -6253,18 +6808,8 @@ namespace DeskDiveTray
                     Focusable = false,
                     Template = thumbCt
                 };
-                DecreaseRepeatButton = new RepeatButton
-                {
-                    Command = Slider.DecreaseLarge,
-                    Focusable = false,
-                    Template = repeatCt
-                };
-                IncreaseRepeatButton = new RepeatButton
-                {
-                    Command = Slider.IncreaseLarge,
-                    Focusable = false,
-                    Template = repeatCt
-                };
+                DecreaseRepeatButton = new RepeatButton { Command = Slider.DecreaseLarge, Focusable = false, Template = repeatCt };
+                IncreaseRepeatButton = new RepeatButton { Command = Slider.IncreaseLarge, Focusable = false, Template = repeatCt };
             }
         }
 
@@ -6279,8 +6824,8 @@ namespace DeskDiveTray
             var rail = new FrameworkElementFactory(typeof(Border));
             rail.SetValue(FrameworkElement.HeightProperty, 4.0);
             rail.SetValue(Border.CornerRadiusProperty, new CornerRadius(2));
-            rail.SetValue(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.ConfirmCodeBg));
-            rail.SetValue(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.BorderTranslucent));
+            rail.SetValue(Border.BackgroundProperty, StudioTokens.Brush(StudioTokens.AppCanvasBg));
+            rail.SetValue(Border.BorderBrushProperty, StudioTokens.Brush(StudioTokens.AppBorderControl));
             rail.SetValue(Border.BorderThicknessProperty, new Thickness(1));
             rail.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
             root.AppendChild(rail);
@@ -6313,11 +6858,11 @@ namespace DeskDiveTray
         private static Color ResolveProviderAccent(string provider)
         {
             string p = (provider ?? string.Empty).Trim().ToLowerInvariant();
-            if (p == ProviderVault.ProviderGemini) return StudioTokens.EmeraldBright;
-            if (p == ProviderVault.ProviderOpenAi) return StudioTokens.SkyBright;
+            if (p == ProviderVault.ProviderGemini) return StudioTokens.RolePrimaryInk;
+            if (p == ProviderVault.ProviderOpenAi) return StudioTokens.RoleTelegramInk;
             if (p == ProviderVault.ProviderAnthropic) return StudioTokens.AmberBright;
             if (p == ProviderVault.ProviderOpenRouter) return StudioTokens.WakeTealBright;
-            return StudioTokens.InkSecondary;
+            return StudioTokens.AppInkSecondary;
         }
 
         private static string FormatProviderShortName(string provider)
@@ -6327,7 +6872,7 @@ namespace DeskDiveTray
             if (p == ProviderVault.ProviderOpenAi) return "OpenAI";
             if (p == ProviderVault.ProviderAnthropic) return "Claude";
             if (p == ProviderVault.ProviderOpenRouter) return "OpenRouter";
-            if (p == ProviderVault.ProviderCustom) return "Custom";
+            if (p == ProviderVault.ProviderCustom) return "Свой";
             return string.IsNullOrEmpty(p) ? "AI" : p;
         }
 
